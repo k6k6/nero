@@ -73,14 +73,14 @@ impl SearchGlobalState {
     pub const fn new() -> Self {
         Self {
             search_global: crate::r#match::SearchState {
-                hl_match: std::cell::Cell::new(false),
-                match_lines: std::cell::Cell::new(0),
-                match_endcol: std::cell::Cell::new(0),
-                first_line: std::cell::Cell::new(0),
-                last_line: std::cell::Cell::new(crate::buffer::MAXLNUM),
-                no_smartcase: std::cell::Cell::new(false),
-                cmdlen: std::cell::Cell::new(0),
-                no_hlsearch: std::cell::Cell::new(false),
+                hl_match: crate::lua::ffi_globals::FfiCell::new(false),
+                match_lines: crate::lua::ffi_globals::FfiCell::new(0),
+                match_endcol: crate::lua::ffi_globals::FfiCell::new(0),
+                first_line: crate::lua::ffi_globals::FfiCell::new(0),
+                last_line: crate::lua::ffi_globals::FfiCell::new(crate::buffer::MAXLNUM),
+                no_smartcase: crate::lua::ffi_globals::FfiCell::new(false),
+                cmdlen: crate::lua::ffi_globals::FfiCell::new(0),
+                no_hlsearch: crate::lua::ffi_globals::FfiCell::new(false),
             },
             screen_search_hl: std::cell::RefCell::new(crate::r#match::SynMatch {
                 rm: crate::regexp::Regmmatch {

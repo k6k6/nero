@@ -109,14 +109,14 @@ impl Drop for Matchitem {
 }
 
 pub struct SearchState {
-    pub hl_match: std::cell::Cell<bool>,
-    pub match_lines: std::cell::Cell<Linenr>,
-    pub match_endcol: std::cell::Cell<Colnr>,
-    pub first_line: std::cell::Cell<Linenr>,
-    pub last_line: std::cell::Cell<Linenr>,
-    pub no_smartcase: std::cell::Cell<bool>,
-    pub cmdlen: std::cell::Cell<i32>,
-    pub no_hlsearch: std::cell::Cell<bool>,
+    pub hl_match: crate::lua::ffi_globals::FfiCell<bool>,
+    pub match_lines: crate::lua::ffi_globals::FfiCell<Linenr>,
+    pub match_endcol: crate::lua::ffi_globals::FfiCell<Colnr>,
+    pub first_line: crate::lua::ffi_globals::FfiCell<Linenr>,
+    pub last_line: crate::lua::ffi_globals::FfiCell<Linenr>,
+    pub no_smartcase: crate::lua::ffi_globals::FfiCell<bool>,
+    pub cmdlen: crate::lua::ffi_globals::FfiCell<i32>,
+    pub no_hlsearch: crate::lua::ffi_globals::FfiCell<bool>,
 }
 
 use crate::highlight::win_hl_attr;

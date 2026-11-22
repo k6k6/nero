@@ -20,6 +20,7 @@ use crate::ex_getln::Disptick;
 use crate::grid::{GridTarget, ScreenGrid};
 use crate::highlight::HLF_COUNT;
 use crate::lua::converter::NluaRefState;
+use crate::lua::ffi_globals::CellAccess;
 use crate::window::{Frame, TabPageInfo, WinInfoInfo};
 
 pub(crate) const IOSIZE: usize = 1024 + 1;
@@ -29,20 +30,20 @@ pub(crate) const PROF_NONE: i32 = 0;
 
 /// RAII guard that adds `delta` to a `Cell<i32>` on creation and subtracts `delta` on `Drop`.
 #[must_use = "if unused, the scoped counter will be decremented immediately"]
-pub struct ScopedCellDeltaGuard {
-    cell: &'static std::cell::Cell<i32>,
+pub struct ScopedCellDeltaGuard<C: CellAccess<i32> + 'static = std::cell::Cell<i32>> {
+    cell: &'static C,
     delta: i32,
 }
 
-impl ScopedCellDeltaGuard {
+impl<C: CellAccess<i32> + 'static> ScopedCellDeltaGuard<C> {
     #[inline]
-    pub fn new(cell: &'static std::cell::Cell<i32>, delta: i32) -> Self {
+    pub fn new(cell: &'static C, delta: i32) -> Self {
         cell.set(cell.get() + delta);
         Self { cell, delta }
     }
 }
 
-impl Drop for ScopedCellDeltaGuard {
+impl<C: CellAccess<i32> + 'static> Drop for ScopedCellDeltaGuard<C> {
     #[inline]
     fn drop(&mut self) {
         self.cell.set(self.cell.get() - self.delta);
@@ -51,20 +52,21 @@ impl Drop for ScopedCellDeltaGuard {
 
 /// RAII guard that replaces a `Cell<T>` with `new_val` and restores the previous value on `Drop`.
 #[must_use = "if unused, the previous Cell value will be restored immediately"]
-pub struct ScopedCellValueGuard<T: Copy + 'static> {
-    cell: &'static std::cell::Cell<T>,
+pub struct ScopedCellValueGuard<T: Copy + 'static, C: CellAccess<T> + 'static = std::cell::Cell<T>>
+{
+    cell: &'static C,
     prev: T,
 }
 
-impl<T: Copy + 'static> ScopedCellValueGuard<T> {
+impl<T: Copy + 'static, C: CellAccess<T> + 'static> ScopedCellValueGuard<T, C> {
     #[inline]
-    pub fn new(cell: &'static std::cell::Cell<T>, new_val: T) -> Self {
+    pub fn new(cell: &'static C, new_val: T) -> Self {
         let prev = cell.replace(new_val);
         Self { cell, prev }
     }
 }
 
-impl<T: Copy + 'static> Drop for ScopedCellValueGuard<T> {
+impl<T: Copy + 'static, C: CellAccess<T> + 'static> Drop for ScopedCellValueGuard<T, C> {
     #[inline]
     fn drop(&mut self) {
         self.cell.set(self.prev);

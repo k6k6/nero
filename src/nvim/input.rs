@@ -69,7 +69,7 @@ pub struct InputGlobalState {
     pub reg_executing: std::cell::Cell<i32>,
     pub pending_end_reg_executing: std::cell::Cell<bool>,
     pub reg_recorded: std::cell::Cell<i32>,
-    pub no_mapping: std::cell::Cell<i32>,
+    pub no_mapping: crate::lua::ffi_globals::FfiCell<i32>,
     pub no_zero_mapping: std::cell::Cell<i32>,
     pub allow_keys: std::cell::Cell<i32>,
     pub state_waiting: std::cell::Cell<bool>,
@@ -91,7 +91,7 @@ pub struct InputGlobalState {
     pub mouse_col: std::cell::Cell<i32>,
     pub mouse_dragging: std::cell::Cell<i32>,
     pub secure: std::cell::Cell<i32>,
-    pub textlock: std::cell::Cell<i32>,
+    pub textlock: crate::lua::ffi_globals::FfiCell<i32>,
     pub allbuf_lock: std::cell::Cell<i32>,
     pub sandbox: std::cell::Cell<i32>,
 }
@@ -108,7 +108,7 @@ impl InputGlobalState {
             reg_executing: std::cell::Cell::new(0),
             pending_end_reg_executing: std::cell::Cell::new(false),
             reg_recorded: std::cell::Cell::new(0),
-            no_mapping: std::cell::Cell::new(0),
+            no_mapping: crate::lua::ffi_globals::FfiCell::new(0),
             no_zero_mapping: std::cell::Cell::new(0),
             allow_keys: std::cell::Cell::new(0),
             state_waiting: std::cell::Cell::new(false),
@@ -130,19 +130,22 @@ impl InputGlobalState {
             mouse_col: std::cell::Cell::new(0),
             mouse_dragging: std::cell::Cell::new(0),
             secure: std::cell::Cell::new(0),
-            textlock: std::cell::Cell::new(0),
+            textlock: crate::lua::ffi_globals::FfiCell::new(0),
             allbuf_lock: std::cell::Cell::new(0),
             sandbox: std::cell::Cell::new(0),
         }
     }
 
     #[inline]
-    pub fn lock_text(&'static self) -> ScopedCellDeltaGuard {
+    pub fn lock_text(&'static self) -> ScopedCellDeltaGuard<crate::lua::ffi_globals::FfiCell<i32>> {
         ScopedCellDeltaGuard::new(&self.textlock, 1)
     }
 
     #[inline]
-    pub fn override_textlock(&'static self, val: i32) -> ScopedCellValueGuard<i32> {
+    pub fn override_textlock(
+        &'static self,
+        val: i32,
+    ) -> ScopedCellValueGuard<i32, crate::lua::ffi_globals::FfiCell<i32>> {
         ScopedCellValueGuard::new(&self.textlock, val)
     }
 
