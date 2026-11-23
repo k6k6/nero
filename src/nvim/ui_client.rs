@@ -434,6 +434,19 @@ pub fn ui_client_event_grid_line(_args: Array) {
     std::process::abort()
 }
 
+fn ui_client_raw_line_snapshot(
+    ncells: usize,
+) -> (Vec<crate::grid::Schar>, Vec<crate::grid::Sattr>) {
+    // The unpacker validates and fills exactly this prefix. Keep the snapshot
+    // owned, and release the buffer borrows before calling into the TUI.
+    UIC_STATE.with(|s| {
+        (
+            s.grid_line_buf_char.borrow()[..ncells].to_vec(),
+            s.grid_line_buf_attr.borrow()[..ncells].to_vec(),
+        )
+    })
+}
+
 pub fn ui_client_event_raw_line(g: &GridLineEvent) {
     let grid = g.args[0];
     let row = g.args[1];
@@ -442,12 +455,7 @@ pub fn ui_client_event_raw_line(g: &GridLineEvent) {
     let clearcol = endcol + Integer::from(g.clear_width);
     let lineflags = if g.wrap { K_LINE_FLAG_WRAP } else { 0 };
 
-    let (chars, attrs) = UIC_STATE.with(|s| {
-        (
-            s.grid_line_buf_char.borrow().clone(),
-            s.grid_line_buf_attr.borrow().clone(),
-        )
-    });
+    let (chars, attrs) = ui_client_raw_line_snapshot(g.coloff as usize);
     with_tui_mut(|tui| {
         tui_raw_line(
             tui,
@@ -1070,4 +1078,43 @@ pub fn ui_client_get_redraw_handler(name: &[u8]) -> UIClientHandler {
         },
         |hash| EVENT_HANDLERS[hash],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_line_snapshot_copies_decoded_prefix_and_releases_borrows() {
+        UIC_STATE.with(|s| {
+            *s.grid_line_buf_char.borrow_mut() = vec![11, 22, 0, 33, 99, 99, 99];
+            *s.grid_line_buf_attr.borrow_mut() = vec![1, 2, 2, 3, 99, 99, 99];
+        });
+        let (chars, attrs) = ui_client_raw_line_snapshot(4);
+        assert_eq!(chars, vec![11, 22, 0, 33]);
+        assert_eq!(attrs, vec![1, 2, 2, 3]);
+
+        // The decoder may overwrite or resize its buffers after dispatch.
+        UIC_STATE.with(|s| {
+            s.grid_line_buf_char.borrow_mut().clear();
+            s.grid_line_buf_attr.borrow_mut().clear();
+        });
+        assert_eq!(chars, vec![11, 22, 0, 33]);
+        assert_eq!(attrs, vec![1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn raw_line_snapshot_handles_clear_only_and_full_width_updates() {
+        UIC_STATE.with(|s| {
+            *s.grid_line_buf_char.borrow_mut() = vec![99; 8];
+            *s.grid_line_buf_attr.borrow_mut() = vec![9; 8];
+        });
+        let (chars, attrs) = ui_client_raw_line_snapshot(0);
+        assert!(chars.is_empty());
+        assert!(attrs.is_empty());
+
+        let (chars, attrs) = ui_client_raw_line_snapshot(8);
+        assert_eq!(chars, vec![99; 8]);
+        assert_eq!(attrs, vec![9; 8]);
+    }
 }

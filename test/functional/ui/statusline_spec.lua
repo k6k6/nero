@@ -1669,3 +1669,90 @@ describe("'statusline' in floatwin", function()
     ]])
   end)
 end)
+
+describe('laststatus=4', function()
+  local screen
+
+  before_each(function()
+    clear()
+    screen = Screen.new(40, 8)
+    command('set laststatus=0 statusline=HIDDEN_STATUSLINE')
+  end)
+
+  it(
+    'hides every window statusline and horizontal separator across splits and option changes',
+    function()
+      local function horizontal_gap()
+        local top_row = math.huge
+        local top_height = 0
+        local bottom_row = 0
+        for _, win in ipairs(fn.getwininfo()) do
+          if win.winrow < top_row then
+            top_row = win.winrow
+            top_height = win.height
+          elseif win.winrow == top_row then
+            top_height = math.max(top_height, win.height)
+          end
+          bottom_row = math.max(bottom_row, win.winrow)
+        end
+        return bottom_row - (top_row + top_height)
+      end
+
+      command('split')
+      local visible_statuslines = 0
+      for _, win in ipairs(fn.getwininfo()) do
+        if win.status_height > 0 then
+          visible_statuslines = visible_statuslines + 1
+        end
+      end
+      eq(1, visible_statuslines)
+
+      command('set laststatus=4')
+      for _, win in ipairs(fn.getwininfo()) do
+        eq(0, win.status_height)
+      end
+      screen:expect([[
+        ^                                        |
+        {1:~                                       }|*3
+                                                |
+        {1:~                                       }|*2
+                                                |
+      ]])
+
+      eq(0, horizontal_gap())
+
+      command('set laststatus=3')
+      eq(1, horizontal_gap())
+      for _, win in ipairs(fn.getwininfo()) do
+        eq(0, win.status_height)
+      end
+
+      command('set laststatus=4')
+      eq(0, horizontal_gap())
+      for _, win in ipairs(fn.getwininfo()) do
+        eq(0, win.status_height)
+      end
+
+      command('set laststatus=0')
+      eq(1, horizontal_gap())
+      visible_statuslines = 0
+      for _, win in ipairs(fn.getwininfo()) do
+        if win.status_height > 0 then
+          visible_statuslines = visible_statuslines + 1
+        end
+      end
+      eq(true, visible_statuslines > 0)
+
+      command('set laststatus=4')
+      local float = api.nvim_open_win(0, false, {
+        relative = 'editor',
+        row = 1,
+        col = 1,
+        height = 2,
+        width = 20,
+      })
+      api.nvim_set_option_value('statusline', 'FLOAT_STATUSLINE_MARKER', { win = float })
+      eq(0, fn.getwininfo(float)[1].status_height)
+    end
+  )
+end)

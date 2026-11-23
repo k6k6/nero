@@ -4237,7 +4237,7 @@ pub fn intro_message(colon: bool) {
 
     let lines_size = lines.len() as i32;
     let mut blanklines = screen_state().rows_global.get() - (lines_size - 1);
-    if opt_vars().p_ls.get() > 1 {
+    if opt_vars().p_ls.get() > 1 && opt_vars().p_ls.get() != 4 {
         blanklines -= screen_state().rows_global.get() - crate::globals::topframe().fr_height.get();
     }
     if blanklines < 0 {

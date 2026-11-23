@@ -130,6 +130,7 @@ when the last window also has a status line:
 	'laststatus' = 2	always a status line
 	'laststatus' = 3	have a global statusline at the bottom instead
 				of one for each window
+	'laststatus' = 4	never a status line or horizontal separator
 
 You can change the contents of the status line with the 'statusline' option.
 This option can be local to the window, so that you can have a different

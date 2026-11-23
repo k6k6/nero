@@ -535,6 +535,22 @@ pub fn ui_set_ext_option(
     }
 }
 
+// Own the cells across UI dispatch, which may re-enter the editor.
+fn ui_line_snapshot(
+    grid: &ScreenGrid,
+    row: i32,
+    startcol: i32,
+    endcol: i32,
+) -> (Vec<Schar>, Vec<Sattr>) {
+    let off = grid.line_offset.borrow()[row as usize] + startcol as usize;
+    // Consumers synthesize the cleared cells between endcol and clearcol.
+    let ncells = (endcol - startcol) as usize;
+    (
+        grid.chars.borrow()[off..off + ncells].to_vec(),
+        grid.attrs.borrow()[off..off + ncells].to_vec(),
+    )
+}
+
 pub fn ui_line(
     grid: &ScreenGrid,
     row: i32,
@@ -553,9 +569,7 @@ pub fn ui_line(
 
     ui_may_set_default_colors();
 
-    let off = grid.line_offset.borrow()[row as usize] + startcol as usize;
-    let chars_slice = grid.chars.borrow()[off..].to_vec();
-    let attrs_slice = grid.attrs.borrow()[off..].to_vec();
+    let (chars_slice, attrs_slice) = ui_line_snapshot(grid, row, startcol, endcol);
     ui_call_raw_line(
         Integer::from(grid.handle.get()),
         Integer::from(row),
@@ -1608,4 +1622,67 @@ pub fn ui_call_set_restart_on_crash_exit(progpath: NvimString, argv: Array) {
     ui_call_loop!(true, c"_set_restart_on_crash_exit", |ui| {
         remote_ui_set_restart_on_crash_exit(ui, progpath.clone(), argv.clone())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_grid() -> ScreenGrid {
+        ScreenGrid {
+            chars: std::cell::RefCell::new((10..25).collect()),
+            attrs: std::cell::RefCell::new((100..115).collect()),
+            // Scrolling can reorder the physical rows.
+            line_offset: std::cell::RefCell::new(vec![10, 0, 5]),
+            rows: std::cell::Cell::new(3),
+            cols: std::cell::Cell::new(5),
+            ..ScreenGrid::default()
+        }
+    }
+
+    #[test]
+    fn line_snapshot_copies_only_dirty_cells_and_releases_borrows() {
+        let grid = snapshot_grid();
+        let (chars, attrs) = ui_line_snapshot(&grid, 1, 2, 4);
+        assert_eq!(chars, vec![12, 13]);
+        assert_eq!(attrs, vec![102, 103]);
+
+        // Model callback-side changes while the dispatched snapshot is alive.
+        grid.chars.borrow_mut().fill(0);
+        grid.attrs.borrow_mut().fill(-1);
+        grid.line_offset.borrow_mut().reverse();
+        assert_eq!(chars, vec![12, 13]);
+        assert_eq!(attrs, vec![102, 103]);
+    }
+
+    #[test]
+    fn line_snapshot_handles_clear_only_and_last_cell_updates() {
+        let grid = snapshot_grid();
+        let (chars, attrs) = ui_line_snapshot(&grid, 0, 2, 2);
+        assert!(chars.is_empty());
+        assert!(attrs.is_empty());
+
+        let (chars, attrs) = ui_line_snapshot(&grid, 0, 4, 5);
+        assert_eq!(chars, vec![24]);
+        assert_eq!(attrs, vec![114]);
+        let (chars, attrs) = ui_line_snapshot(&grid, 0, 5, 5);
+        assert!(chars.is_empty());
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn line_snapshot_preserves_wide_and_composed_cells() {
+        let grid = snapshot_grid();
+        let cells = [
+            crate::grid::schar_from_bytes("漢".as_bytes()),
+            0,
+            crate::grid::schar_from_bytes("é".as_bytes()),
+            crate::grid::schar_from_bytes("🧑‍🌾".as_bytes()),
+            0,
+        ];
+        grid.chars.borrow_mut()[..5].copy_from_slice(&cells);
+        let (chars, attrs) = ui_line_snapshot(&grid, 1, 0, 5);
+        assert_eq!(chars, cells);
+        assert_eq!(attrs, vec![100, 101, 102, 103, 104]);
+    }
 }

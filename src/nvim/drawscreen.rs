@@ -1661,7 +1661,9 @@ fn get_corner_sep_connector(wp: &WinInfoInfo, corner: WindowCorner) -> Schar {
 }
 
 fn draw_sep_connectors_win(wp: &WinInfoInfo) {
-    if global_stl_height() == 0 || !(wp.w_hsep_height.get() == 1 || wp.w_vsep_width.get() == 1) {
+    if !crate::window::has_hsep_separators()
+        || !(wp.w_hsep_height.get() == 1 || wp.w_vsep_width.get() == 1)
+    {
         return;
     }
 

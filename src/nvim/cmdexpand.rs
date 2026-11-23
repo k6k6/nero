@@ -2478,7 +2478,10 @@ fn redraw_wildmenu(xp: &ExpandCtx, matches: &[CString], mut match_idx: i32, show
                 }
                 cmdline_state().wild_menu_showing.set(WM_SCROLLED);
             } else {
-                if lastwin().w_status_height.get() == 0 && global_stl_height() == 0 {
+                if opt_vars().p_ls.get() != 4
+                    && lastwin().w_status_height.get() == 0
+                    && global_stl_height() == 0
+                {
                     CMDEXP_STATE.with(|s| {
                         s.save_p_ls.set(opt_vars().p_ls.get() as i32);
                         s.save_p_wmh.set(opt_vars().p_wmh.get() as i32);

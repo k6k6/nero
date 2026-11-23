@@ -1383,18 +1383,31 @@ fn merge_node(b: &mut MarkTree, p: usize, i: i32) -> usize {
 
     let meta_inc = meta_describe_key(b.nodes[x].key[xn]);
 
-    let y_keys: Vec<MTKey> = b.nodes[y].key[..yn].to_vec();
-    b.nodes[x].key[(xn + 1)..(xn + 1 + yn)].copy_from_slice(&y_keys);
+    // Siblings occupy distinct slots, including when freed slots have been
+    // reused in reverse index order. Copy directly between their arrays and
+    // end these borrows before updating IDs or walking child nodes.
+    {
+        let (x_node, y_node) = if x < y {
+            let (before, after) = b.nodes.split_at_mut(y);
+            (&mut before[x], &after[0])
+        } else {
+            let (before, after) = b.nodes.split_at_mut(x);
+            (&mut after[0], &before[y])
+        };
+        x_node.key[(xn + 1)..(xn + 1 + yn)].copy_from_slice(&y_node.key[..yn]);
+        if x_node.level != 0 {
+            let x_inner = x_node.inner.as_deref_mut().expect("internal merge node");
+            let y_inner = y_node.inner.as_deref().expect("internal merge node");
+            x_inner.i_ptr[(xn + 1)..(xn + 2 + yn)].copy_from_slice(&y_inner.i_ptr[..(yn + 1)]);
+            x_inner.i_meta[(xn + 1)..(xn + 2 + yn)].copy_from_slice(&y_inner.i_meta[..(yn + 1)]);
+        }
+    }
     let mid_pos = b.nodes[x].key[xn].pos;
     for k in 0..(yn as i32) {
         refkey(b, x, (xn as i32) + 1 + k);
         unrelative(mid_pos, &mut b.nodes[x].key[xn + 1 + k as usize].pos);
     }
     if b.nodes[x].level != 0 {
-        let y_ptrs: Vec<Option<usize>> = node_inner(b, y).i_ptr[..(yn + 1)].to_vec();
-        let y_metas: Vec<[u32; K_MTMETA_COUNT]> = node_inner(b, y).i_meta[..(yn + 1)].to_vec();
-        node_inner_mut(b, x).i_ptr[(xn + 1)..(xn + 2 + yn)].copy_from_slice(&y_ptrs);
-        node_inner_mut(b, x).i_meta[(xn + 1)..(xn + 2 + yn)].copy_from_slice(&y_metas);
         let x_inter = b.nodes[x].intersect.clone();
         for c_idx in 0..(xn + 1) {
             let child = node_ptr(b, x)[c_idx].unwrap();
@@ -2927,6 +2940,97 @@ fn mt_inspect_dotfile_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_leaf_and_internal_nodes_preserves_reversed_slot_layout() {
+        for reverse_slots in [false, true] {
+            let mut tree = MarkTree::new();
+            for id in 1..=600 {
+                marktree_put_test(
+                    &mut tree,
+                    1,
+                    id,
+                    (id / 4) as i32,
+                    (id % 7) as i32,
+                    id % 2 == 0,
+                    (id / 4 + 8) as i32,
+                    (id % 7 + 3) as i32,
+                    true,
+                    id % 3 == 0,
+                );
+            }
+            assert!(tree.nodes[tree.root.unwrap()].level >= 2);
+            if reverse_slots {
+                // Physical slot order is not sibling order: freed node slots
+                // may be reused. Relabel every slot to exercise x > y merges
+                // without changing any logical key, child order, or metadata.
+                let last = tree.nodes.len() - 1;
+                let relabel = |slot: usize| last - slot;
+                tree.nodes.reverse();
+                tree.root = tree.root.map(relabel);
+                for node in &mut tree.nodes {
+                    node.parent = node.parent.map(relabel);
+                    if let Some(inner) = &mut node.inner {
+                        for child in &mut inner.i_ptr {
+                            *child = child.map(relabel);
+                        }
+                    }
+                }
+                for node in tree.id2node.values_mut() {
+                    *node = relabel(*node);
+                }
+                for node in &mut tree.free_nodes {
+                    *node = relabel(*node);
+                }
+            }
+            let has_sibling_order = tree
+                .nodes
+                .iter()
+                .filter(|node| node.level != 0)
+                .any(|node| {
+                    node.inner.as_ref().is_some_and(|inner| {
+                        inner.i_ptr[..node.n as usize + 1]
+                            .windows(2)
+                            .any(|pair| (pair[0].unwrap() > pair[1].unwrap()) == reverse_slots)
+                    })
+                });
+            assert!(has_sibling_order);
+            marktree_check(&tree);
+            assert!(marktree_check_intersections(&mut tree));
+
+            for id in 1..=598 {
+                marktree_del_pair_test(&mut tree, 1, id);
+                if id % 31 == 0 {
+                    marktree_check(&tree);
+                    assert!(marktree_check_intersections(&mut tree));
+                }
+            }
+            marktree_check(&tree);
+            assert!(marktree_check_intersections(&mut tree));
+            assert_eq!(tree.n_keys, 4);
+            assert_eq!(tree.n_nodes, 1);
+            assert_eq!(tree.nodes[tree.root.unwrap()].level, 0);
+            assert!(tree.meta_root[K_MTMETA_INLINE] > 0);
+            for id in [599, 600] {
+                let start = marktree_lookup_ns(&tree, 1, id, false, None);
+                let end = marktree_lookup_ns(&tree, 1, id, true, None);
+                assert_eq!(
+                    start.pos,
+                    MTPos {
+                        row: (id / 4) as i32,
+                        col: (id % 7) as i32
+                    }
+                );
+                assert_eq!(
+                    end.pos,
+                    MTPos {
+                        row: (id / 4 + 8) as i32,
+                        col: (id % 7 + 3) as i32
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn marktree_put_splice_lookup_and_check() {

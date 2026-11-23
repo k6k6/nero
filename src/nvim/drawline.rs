@@ -2521,7 +2521,9 @@ pub fn win_line(
                     wlv.n_extra -= 1;
                 } else {
                     debug_assert!(wlv.p_extra().is_some());
-                    let ci = utf_slice2_str_char_info(wlv.p_extra().unwrap_or(c"").to_bytes());
+                    let ci = crate::mbyte::utf_slice2_str_char_info_no_nul(
+                        wlv.p_extra().unwrap_or(c"").to_bytes(),
+                    );
                     let cli = utf_cluster_info(ci);
                     let mut mb_l = (ci.ptr.len() - cli.next.ptr.len()) as i32;
                     mb_schar = schar_from_cluster(ci, cli);
@@ -2605,7 +2607,9 @@ pub fn win_line(
                     wlv.skip_cells = 0;
                 }
 
-                let ci = crate::mbyte::utf_slice2_str_char_info(ptr_slice!(ptr));
+                // ptr_slice! is a suffix of RcCStr::to_bytes(): its end is
+                // already known, so do not scan the remaining line per cell.
+                let ci = crate::mbyte::utf_slice2_str_char_info_no_nul(ptr_slice!(ptr));
                 let cli = utf_cluster_info(ci);
                 let mut mb_l = (ci.ptr.len() - cli.next.ptr.len()) as i32;
                 let mb_c = ci.chr.value;

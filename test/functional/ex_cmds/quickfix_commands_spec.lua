@@ -214,6 +214,33 @@ describe('quickfix', function()
   )
 end)
 
+it('pure single-line :vimgrep preserves repeated matches and limits across engines', function()
+  api.nvim_buf_set_name(0, file_base .. '.multimatch')
+  api.nvim_buf_set_lines(0, 0, -1, false, {
+    ('a-aa-漢漢-'):rep(32),
+    'a',
+    'b',
+    'AA aaaa 0123 45',
+  })
+  for _, pattern in ipairs({ [[a\+]], [[\(a\)\1]], [[\ca\+]], [[漢\+]], [[[0-9]\+]], [[a\nb]] }) do
+    for _, args in ipairs({ { '', 'gj' }, { '3', 'gj' }, { '', 'j' } }) do
+      local expected
+      for _, engine in ipairs({ 1, 2, 0 }) do
+        command('set regexpengine=' .. engine)
+        command(('silent %svimgrep /%s/%s %%'):format(args[1], pattern, args[2]))
+        local actual = vim.tbl_map(function(item)
+          return { item.lnum, item.col, item.end_lnum, item.end_col, item.text }
+        end, fn.getqflist())
+        if expected then
+          eq(expected, actual)
+        else
+          expected = actual
+        end
+      end
+    end
+  end
+end)
+
 it(':vimgrep can specify Unicode pattern without delimiters', function()
   eq(
     'Vim(vimgrep):E480: No match: →',

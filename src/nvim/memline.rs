@@ -3640,13 +3640,13 @@ pub fn ml_try_vimgrep_lines(
                     let str_bytes_with_nul = entry.text.to_bytes_with_nul();
                     let linelen = str_bytes_with_nul.len().saturating_sub(1) as Colnr;
                     let mut col: Colnr = 0;
-                    while let Some((s_col, e_col)) = crate::regexp::nfa_match_line_slice(
+                    let mut matcher = crate::regexp::NfaLineMatcher::new(
                         nfa,
                         str_bytes_with_nul,
-                        col,
                         rmm_ic,
                         rmm_maxcol,
-                    )? {
+                    );
+                    while let Some((s_col, e_col)) = matcher.find(col)? {
                         out.push(VgrFastMatch {
                             lnum,
                             end_lnum: lnum,
@@ -4896,6 +4896,33 @@ mod tests {
         let vgr_lit = ml_try_vimgrep_lines(&buf, &rmm, b"", false, true, 10).unwrap();
         assert_eq!(vgr_lit.len(), 10);
         assert_eq!(vgr_lit[0].lnum, 1);
+        rmm.free_prog();
+
+        // Nonliteral /g matches reuse each worker's line snapshot. Check
+        // byte columns, ordering, and truncation across chunk boundaries.
+        rmm.set_prog(crate::regexp::vim_regcomp(
+            b"[0-9]\\+",
+            crate::regexp::RE_MAGIC,
+        ));
+        let numbers = ml_try_vimgrep_lines(&buf, &rmm, b"", false, true, 700).unwrap();
+        assert_eq!(numbers.len(), 700);
+        for (idx, pair) in numbers.as_chunks::<2>().0.iter().enumerate() {
+            let lnum = idx as Linenr + 1;
+            assert_eq!((pair[0].lnum, pair[1].lnum), (lnum, lnum));
+            assert_eq!((pair[0].col, pair[0].end_col), (6, 11));
+            let text_len = pair[1].text.to_bytes().len() as Colnr;
+            let number_len = lnum.to_string().len() as Colnr;
+            assert_eq!(
+                (pair[1].col, pair[1].end_col),
+                (text_len - number_len + 1, text_len + 1)
+            );
+        }
+        let first_per_line = ml_try_vimgrep_lines(&buf, &rmm, b"", false, false, 700).unwrap();
+        assert_eq!(first_per_line.len(), 700);
+        for (idx, item) in first_per_line.iter().enumerate() {
+            assert_eq!(item.lnum, idx as Linenr + 1);
+            assert_eq!((item.col, item.end_col), (6, 11));
+        }
         rmm.free_prog();
 
         // 4. Test parallel ml_sync_swap_blocks (dirty_count = 23 chunks >= 8)

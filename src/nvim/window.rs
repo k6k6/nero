@@ -2805,7 +2805,9 @@ pub fn win_split_ins(
         frame_fix_width(oldwin);
         frame_fix_width(wp);
     } else {
-        let is_stl_global = global_stl_height() > 0;
+        let use_hsep = has_hsep_separators();
+        let hide_separators = opt_vars().p_ls.get() == 4;
+        let use_statusline = !use_hsep && !hide_separators;
         if toplevel {
             wp.w_wincol.set(0);
             win_new_width(wp, screen_state().columns_global.get());
@@ -2821,20 +2823,20 @@ pub fn win_split_ins(
         win_new_height(wp, new_size);
         let old_status_height = oldwin.w_status_height.get();
         if before {
-            wp.w_hsep_height.set(i32::from(is_stl_global));
+            wp.w_hsep_height.set(i32::from(use_hsep));
         } else {
             wp.w_hsep_height.set(oldwin.w_hsep_height.get());
-            oldwin.w_hsep_height.set(i32::from(is_stl_global));
+            oldwin.w_hsep_height.set(i32::from(use_hsep));
         }
         if toplevel {
             let mut new_fr_height = curfrp.fr_height.get() - new_size;
-            if is_stl_global {
+            if use_hsep {
                 if (flags & WSP_BOT) != 0 {
                     frame_add_hsep(curfrp.borrow());
                 } else {
                     new_fr_height -= 1;
                 }
-            } else {
+            } else if use_statusline {
                 if !((flags & WSP_BOT) != 0 && opt_vars().p_ls.get() == 0) {
                     new_fr_height -= STATUS_HEIGHT;
                 }
@@ -2851,26 +2853,42 @@ pub fn win_split_ins(
                 false,
             );
         } else {
-            win_new_height(oldwin, oldwin_height - (new_size + STATUS_HEIGHT));
+            let separator_height = if hide_separators { 0 } else { STATUS_HEIGHT };
+            win_new_height(oldwin, oldwin_height - (new_size + separator_height));
         }
 
         if before {
             wp.w_winrow.set(oldwin.w_winrow.get());
-            if is_stl_global {
+            if use_hsep {
                 wp.w_status_height.set(0);
                 oldwin
                     .w_winrow
                     .set(oldwin.w_winrow.get() + (wp.w_height.get() + 1));
+            } else if hide_separators {
+                wp.w_status_height.set(0);
+                wp.w_hsep_height.set(0);
+                oldwin.w_status_height.set(0);
+                oldwin.w_hsep_height.set(0);
+                oldwin
+                    .w_winrow
+                    .set(oldwin.w_winrow.get() + wp.w_height.get());
             } else {
                 wp.w_status_height.set(STATUS_HEIGHT);
                 oldwin
                     .w_winrow
                     .set(oldwin.w_winrow.get() + (wp.w_height.get() + STATUS_HEIGHT));
             }
-        } else if is_stl_global {
+        } else if use_hsep {
             wp.w_winrow
                 .set(oldwin.w_winrow.get() + oldwin.w_height.get() + 1);
             wp.w_status_height.set(0);
+        } else if hide_separators {
+            wp.w_winrow
+                .set(oldwin.w_winrow.get() + oldwin.w_height.get());
+            wp.w_status_height.set(0);
+            wp.w_hsep_height.set(0);
+            oldwin.w_status_height.set(0);
+            oldwin.w_hsep_height.set(0);
         } else {
             wp.w_winrow
                 .set(oldwin.w_winrow.get() + oldwin.w_height.get() + STATUS_HEIGHT);
@@ -3610,7 +3628,7 @@ fn win_equal_rec(
             let mut n = frame_minheight(topfr, nowin());
             if row + height >= cmdline_state().cmdline_row.get() && opt_vars().p_ls.get() == 0 {
                 extra_sep = STATUS_HEIGHT;
-            } else if global_stl_height() > 0 {
+            } else if has_hsep_separators() {
                 extra_sep = 1;
             } else {
                 extra_sep = 0;
@@ -4825,10 +4843,13 @@ pub fn winframe_restore(wp: &WinInfoInfo, dir: i32, unflat_altfr: &Frame) {
         frame_set_vsep(&frp.prev(), true);
     }
 
-    if frp.parent().fr_layout.get() == FR_COL && !frp.fr_prev.get().is_null() {
-        if global_stl_height() == 0 && wp.w_status_height.get() == 0 {
+    if frp.parent().fr_layout.get() == FR_COL
+        && !frp.fr_prev.get().is_null()
+        && opt_vars().p_ls.get() != 4
+    {
+        if !has_hsep_separators() && wp.w_status_height.get() == 0 {
             frame_add_statusline(&frp.prev());
-        } else if global_stl_height() > 0 && wp.w_hsep_height.get() == 0 {
+        } else if has_hsep_separators() && wp.w_hsep_height.get() == 0 {
             frame_add_hsep(&frp.prev());
         }
     }
@@ -8159,10 +8180,12 @@ fn frame_add_height(frp: &Frame, n: i32) {
 }
 
 pub fn last_status(morewin: bool) {
+    let hide_separators = opt_vars().p_ls.get() == 4;
     last_status_rec(
         &topframe(),
         last_stl_height(morewin) > 0,
-        global_stl_height() > 0,
+        has_hsep_separators(),
+        hide_separators,
     );
     win_float_anchor_laststatus();
 }
@@ -8235,15 +8258,22 @@ fn resize_frame_for_winbar(fr: &Frame) -> bool {
     true
 }
 
-fn last_status_rec(fr: &Frame, statusline: bool, is_stl_global: bool) {
+fn last_status_rec(fr: &Frame, statusline: bool, use_hsep: bool, hide_separators: bool) {
     if fr.fr_layout.get() == FR_LEAF {
         let wp = fr.win();
-        let is_last = is_bottom_win(&wp);
-
-        if is_last {
-            if wp.w_status_height.get() != 0 && (!statusline || is_stl_global) {
+        if hide_separators {
+            if wp.w_status_height.get() != 0 {
                 win_remove_status_line(&wp, false);
-            } else if wp.w_status_height.get() == 0 && !is_stl_global && statusline {
+            }
+            if wp.w_hsep_height.get() != 0 {
+                wp.w_hsep_height.set(0);
+                win_new_height(&wp, wp.w_height.get() + STATUS_HEIGHT);
+                comp_col();
+            }
+        } else if is_bottom_win(&wp) {
+            if wp.w_status_height.get() != 0 && (!statusline || use_hsep) {
+                win_remove_status_line(&wp, false);
+            } else if wp.w_status_height.get() == 0 && !use_hsep && statusline {
                 wp.w_status_height.set(STATUS_HEIGHT);
                 if !resize_frame_for_status(fr) {
                     return;
@@ -8253,16 +8283,24 @@ fn last_status_rec(fr: &Frame, statusline: bool, is_stl_global: bool) {
             if (wp.w_height.get() - wp.w_prev_height.get()).abs() == 1 {
                 wp.w_prev_height.set(wp.w_height.get());
             }
-        } else if wp.w_status_height.get() != 0 && is_stl_global {
+        } else if wp.w_status_height.get() != 0 && use_hsep {
             win_remove_status_line(&wp, true);
-        } else if wp.w_status_height.get() == 0 && !is_stl_global {
+        } else if wp.w_status_height.get() == 0 && use_hsep && wp.w_hsep_height.get() == 0 {
+            wp.w_hsep_height.set(1);
+            win_new_height(&wp, wp.w_height.get() - STATUS_HEIGHT);
+            comp_col();
+        } else if wp.w_status_height.get() == 0 && !use_hsep {
+            let had_hsep = wp.w_hsep_height.get() != 0;
             wp.w_status_height.set(STATUS_HEIGHT);
             wp.w_hsep_height.set(0);
+            if !had_hsep {
+                win_new_height(&wp, wp.w_height.get() - STATUS_HEIGHT);
+            }
             comp_col();
         }
     } else {
         for fp in frame_iter_ptr(fr.fr_child.get()) {
-            last_status_rec(&fp, statusline, is_stl_global);
+            last_status_rec(&fp, statusline, use_hsep, hide_separators);
         }
     }
 }
@@ -8352,9 +8390,14 @@ pub fn global_stl_height() -> i32 {
     }
 }
 
+pub fn has_hsep_separators() -> bool {
+    opt_vars().p_ls.get() == 3
+}
+
 pub fn last_stl_height(morewin: bool) -> i32 {
-    if opt_vars().p_ls.get() > 1
-        || (opt_vars().p_ls.get() == 1 && (morewin || !one_window(&firstwin(), None)))
+    let laststatus = opt_vars().p_ls.get();
+    if (laststatus > 1 && laststatus != 4)
+        || (laststatus == 1 && (morewin || !one_window(&firstwin(), None)))
     {
         STATUS_HEIGHT
     } else {

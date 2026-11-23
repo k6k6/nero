@@ -4928,7 +4928,7 @@ pub fn vim_regexec_multi(
     if result <= 0 { 0 } else { result }
 }
 
-pub(crate) use self::nfa::{find_match_text_in_bytes, nfa_match_line_slice};
+pub(crate) use self::nfa::{NfaLineMatcher, find_match_text_in_bytes, nfa_match_line_slice};
 
 #[inline]
 pub(crate) fn rex_in_use() -> bool {
@@ -5096,6 +5096,109 @@ mod tests {
         assert_eq!(rm.end_offset(0, &line_buf[..5]), 5);
         assert!(!vim_regexec(&mut rm, &line_buf[..4], 0));
         rm.free_prog();
+    }
+
+    #[test]
+    fn nfa_line_matcher_reuses_snapshot_and_recovers_after_slot_replacement() {
+        let _guard = crate::globals::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _editor = crate::main_init::test_editor();
+        let prog = RegprogPtr::from_box(vim_regcomp(b"\\%#=2a\\+", RE_MAGIC));
+        with_pure_nfa_prog(&prog, |nfa| {
+            let mut matcher = NfaLineMatcher::new(nfa, b"a-a-a-a\0", false, 0);
+            assert_eq!(matcher.find(0), Ok(Some((0, 1))));
+            let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
+            assert_eq!(matcher.find(2), Ok(Some((2, 3))));
+            assert_eq!(LINE_SLOTS.with(|cell| cell.borrow().cur_gen), generation);
+
+            // Another clean-line match resets the same slot. Reload our own
+            // immutable line, rather than matching against the replacement.
+            assert_eq!(
+                nfa_match_line_slice(nfa, b"aaa\0", 0, false, 0),
+                Ok(Some((0, 3)))
+            );
+            assert_eq!(matcher.find(4), Ok(Some((4, 5))));
+            let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
+
+            // Generic regex input can evict slot zero without changing the
+            // generation. Address/length validation must catch this too.
+            let other_lines: Vec<_> = (0..REG_LINE_SLOTS)
+                .map(|i| format!("other line {i}"))
+                .collect();
+            for line in &other_lines {
+                reg_line_from_bytes(line.as_bytes());
+            }
+            assert_eq!(LINE_SLOTS.with(|cell| cell.borrow().cur_gen), generation);
+            assert_eq!(matcher.find(6), Ok(Some((6, 7))));
+            assert_eq!(matcher.find(7), Ok(None));
+        })
+        .expect("expected pure NFA program");
+    }
+
+    #[test]
+    fn nfa_line_matcher_preserves_automatic_engine_failure_after_a_match() {
+        let _guard = crate::globals::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _editor = crate::main_init::test_editor();
+        let prog = RegprogPtr::from_box(vim_regcomp(b"\\%#=0a\\+", RE_MAGIC));
+        with_pure_nfa_prog(&prog, |nfa| {
+            assert_eq!(nfa.re_engine, AUTOMATIC_ENGINE as u32);
+            let mut text = b"a-".to_vec();
+            text.extend(std::iter::repeat_n(b'a', NFA_MAX_STATES as usize));
+            text.push(0);
+            let mut matcher = NfaLineMatcher::new(nfa, &text, false, 0);
+            assert_eq!(matcher.find(0), Ok(Some((0, 1))));
+            let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
+            // The deterministic state-count budget, not a wall-clock limit,
+            // asks the caller to discard partial results and retry with BT.
+            assert_eq!(matcher.find(2), Err(()));
+            assert_eq!(LINE_SLOTS.with(|cell| cell.borrow().cur_gen), generation);
+            assert_eq!(matcher.find(0), Ok(Some((0, 1))));
+        })
+        .expect("expected automatic pure NFA program");
+    }
+
+    #[test]
+    fn nfa_line_matcher_preserves_scalar_matching_and_limits() {
+        let _guard = crate::globals::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _editor = crate::main_init::test_editor();
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (b"a\\+", b"a-aa-ba", false),
+            (b"\\(a\\)\\1", b"a-aa-aaa", false),
+            (b"a*", b"ba-a", false),
+            (b"$", b"ab", false),
+            (b"^a", b"aa", false),
+            (b"a-", b"a-a-", false),
+            (b"\\ca\\+", b"AaBA", false),
+            (b"\\Ca\\+", b"AaBA", true),
+            ("漢\\+".as_bytes(), "x漢漢-漢".as_bytes(), false),
+            (b".", b"\xff\xe2\x82", false),
+        ];
+        for &(pattern, text, default_ic) in cases {
+            let prog = RegprogPtr::from_box(vim_regcomp(pattern, RE_MAGIC));
+            with_pure_nfa_prog(&prog, |nfa| {
+                let terminated = crate::memory::bytes_to_cstring(text);
+                for bytes in [text, terminated.as_bytes_with_nul()] {
+                    for maxcol in [0, 1, 3] {
+                        let mut matcher = NfaLineMatcher::new(nfa, bytes, default_ic, maxcol);
+                        for col in 0..=text.len() as Colnr {
+                            let expected =
+                                nfa_match_line_slice(nfa, bytes, col, default_ic, maxcol);
+                            assert_eq!(
+                                matcher.find(col),
+                                expected,
+                                "pattern {pattern:?}, col {col}"
+                            );
+                        }
+                    }
+                }
+            })
+            .expect("expected pure NFA program");
+        }
     }
 
     #[test]

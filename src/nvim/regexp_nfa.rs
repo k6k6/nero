@@ -5085,12 +5085,64 @@ impl NfaRegprog {
     }
 }
 
+/// A lazy line-slot snapshot for repeated matches in one immutable line.
+///
+/// This is only used with pure single-line programs. No slot borrow is held
+/// during matching; a snapshot overwritten by an intervening regex call is
+/// reloaded before use. Nonmatching and literal-only lines remain lazy.
+pub(crate) struct NfaLineMatcher<'a> {
+    prog: &'a NfaRegprog,
+    bytes: &'a [u8],
+    default_ic: bool,
+    maxcol: Colnr,
+    snapshot: Option<(RegLineSlice, u64)>,
+}
+
+impl<'a> NfaLineMatcher<'a> {
+    pub(crate) fn new(
+        prog: &'a NfaRegprog,
+        bytes: &'a [u8],
+        default_ic: bool,
+        maxcol: Colnr,
+    ) -> Self {
+        Self {
+            prog,
+            bytes,
+            default_ic,
+            maxcol,
+            snapshot: None,
+        }
+    }
+
+    pub(crate) fn find(&mut self, col: Colnr) -> Result<Option<(Colnr, Colnr)>, ()> {
+        nfa_match_line_slice_cached(
+            self.prog,
+            self.bytes,
+            col,
+            self.default_ic,
+            self.maxcol,
+            &mut self.snapshot,
+        )
+    }
+}
+
 pub(crate) fn nfa_match_line_slice(
+    prog: &NfaRegprog,
+    line_bytes_with_nul: &[u8],
+    col: Colnr,
+    default_ic: bool,
+    maxcol: Colnr,
+) -> Result<Option<(Colnr, Colnr)>, ()> {
+    NfaLineMatcher::new(prog, line_bytes_with_nul, default_ic, maxcol).find(col)
+}
+
+fn nfa_match_line_slice_cached(
     prog: &NfaRegprog,
     line_bytes_with_nul: &[u8],
     mut col: Colnr,
     default_ic: bool,
     maxcol: Colnr,
+    snapshot: &mut Option<(RegLineSlice, u64)>,
 ) -> Result<Option<(Colnr, Colnr)>, ()> {
     if prog.reganch && col > 0 {
         return Ok(None);
@@ -5137,10 +5189,30 @@ pub(crate) fn nfa_match_line_slice(
 
     RE_STATE.with(|re_s| {
         NFA_STATE.with(|nfa_s| {
-            let line = if line_bytes_with_nul.last() == Some(&0) {
-                crate::regexp::reg_line_from_clean_bytes_with_nul(re_s, line_bytes_with_nul)
+            // A pure run cannot re-enter the editor, but another regex may
+            // have used this thread's slots between find() calls. Validate
+            // the snapshot before reusing it, without rescanning its bytes.
+            let cached = (*snapshot).filter(|(line, generation)| {
+                LINE_SLOTS.with(|cell| {
+                    let st = cell.borrow();
+                    let slot = line.slot as usize;
+                    st.cur_gen == *generation
+                        && st.line_slot_gens[slot] == *generation
+                        && st.line_slot_addrs[slot] == line_bytes.as_ptr() as usize
+                        && st.line_slots[slot].len() == line_bytes.len() + 1
+                })
+            });
+            let line = if let Some((line, _)) = cached {
+                line
             } else {
-                crate::regexp::reg_line_from_bytes(line_bytes)
+                let line = if line_bytes_with_nul.last() == Some(&0) {
+                    crate::regexp::reg_line_from_clean_bytes_with_nul(re_s, line_bytes_with_nul)
+                } else {
+                    crate::regexp::reg_line_from_bytes(line_bytes)
+                };
+                let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
+                *snapshot = Some((line, generation));
+                line
             };
             re_s.rex.has_match.set(false);
             re_s.rex.has_mmatch.set(true);

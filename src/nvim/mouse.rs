@@ -890,7 +890,7 @@ pub fn do_mouse(
             && (wp.w_status_height.get() == 0
                 || click_row != wp.w_height.get() - wp.w_winbar_height.get())
         {
-            // Below the window but not on its statusline: cmdline or win separator (laststatus=3).
+            // Not on its statusline: cmdline or separator (laststatus=3 or 4).
             return false;
         }
 

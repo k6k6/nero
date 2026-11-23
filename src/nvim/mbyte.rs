@@ -1074,7 +1074,16 @@ pub fn utf_ptr2_char_info(bytes: impl AsMbyteSlice) -> CharInfo {
 
 #[inline(always)]
 pub fn utf_slice2_str_char_info(ptr: &[u8]) -> StrCharInfo<'_> {
-    let ptr = crate::memory::bytes_until_nul(ptr);
+    utf_slice2_str_char_info_no_nul(crate::memory::bytes_until_nul(ptr))
+}
+
+/// Decode text whose end is already known, without searching for a NUL.
+///
+/// `ptr` must exclude the terminating NUL and contain no embedded NULs. In
+/// particular, a `CStr::to_bytes()` slice and all its suffixes meet this
+/// contract. Keep the scanning entry point for arbitrary byte buffers.
+#[inline(always)]
+pub fn utf_slice2_str_char_info_no_nul(ptr: &[u8]) -> StrCharInfo<'_> {
     StrCharInfo {
         ptr,
         chr: utf_ptr2_char_info(ptr),
@@ -3593,6 +3602,43 @@ pub fn mb_strcmp_ic(ic: bool, s1: &[u8], s2: &[u8]) -> i32 {
 mod tests {
     use super::*;
     use crate::grid::schar_get;
+
+    #[test]
+    fn bounded_text_decoder_preserves_characters_and_graphemes() {
+        let _guard = crate::globals::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let samples: &[&[u8]] = &[
+            b"",
+            b"ascii\ttext",
+            "漢é🧑‍🌾काｶﾞ".as_bytes(),
+            "̊".as_bytes(),
+            b"\xff\xe2\x82",
+            b"\xf0\x9f\x91",
+        ];
+        for &sample in samples {
+            for offset in 0..=sample.len() {
+                let suffix = &sample[offset..];
+                let expected = utf_slice2_str_char_info(suffix);
+                let actual = utf_slice2_str_char_info_no_nul(suffix);
+                assert_eq!(actual.ptr, expected.ptr);
+                assert_eq!(actual.chr, expected.chr);
+                let expected_cluster = utf_cluster_info(expected);
+                let actual_cluster = utf_cluster_info(actual);
+                assert_eq!(actual_cluster.next.ptr, expected_cluster.next.ptr);
+                assert_eq!(actual_cluster.next.chr, expected_cluster.next.chr);
+                assert_eq!(actual_cluster.cells, expected_cluster.cells);
+                assert_eq!(actual_cluster.first_compose, expected_cluster.first_compose);
+            }
+        }
+
+        // Arbitrary buffers still stop at the first NUL, including before a
+        // truncated sequence. The bounded entry point is not used for these.
+        let ci = utf_slice2_str_char_info(b"\xe2\x82\0ignored");
+        assert_eq!(ci.ptr, b"\xe2\x82");
+        assert_eq!(ci.chr, CharInfo { value: -1, len: 1 });
+        assert!(utf_slice2_str_char_info(b"\0ignored").is_empty());
+    }
 
     #[test]
     fn utf8_char_encoding_and_bounds_work() {
