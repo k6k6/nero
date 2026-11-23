@@ -77,9 +77,9 @@ use crate::lua::executor::nlua_call_excmd;
 use crate::main_init::getout;
 use crate::mark::{mark_adjust, mark_adjust_nofold, set_last_cursor, setpcmark};
 use crate::regexp::{
-    MAXCOL, RE_MAGIC, REGSUB_BACKSLASH, REGSUB_COPY, REGSUB_MAGIC, Regmatch, Regmmatch,
-    re_multiline, regtilde, skip_regexp, skip_regexp_err, skip_regexp_ex, vim_regcomp, vim_regexec,
-    vim_regexec_multi, vim_regsub_multi,
+    MAXCOL, RE_MAGIC, REGSUB_BACKSLASH, REGSUB_MAGIC, Regmatch, Regmmatch, re_multiline, regtilde,
+    skip_regexp, skip_regexp_err, skip_regexp_ex, vim_regcomp, vim_regexec, vim_regexec_multi,
+    vim_regsub_multi,
 };
 use crate::runtime::SID_NONE;
 use crate::window::{
@@ -751,10 +751,10 @@ pub fn ex_sort(eap: &mut Exarg) {
             let mut end_col: Colnr = len;
             if !regmatch.regprog.is_null() && vim_regexec(&mut regmatch, s_bytes, 0) {
                 if EXCMDS_STATE.with(|s| s.sort_rx.get()) {
-                    start_col = regmatch.start_offset(0, s_bytes) as Colnr;
-                    end_col = regmatch.end_offset(0, s_bytes) as Colnr;
+                    start_col = regmatch.match_start() as Colnr;
+                    end_col = regmatch.match_end() as Colnr;
                 } else {
-                    start_col = regmatch.end_offset(0, s_bytes) as Colnr;
+                    start_col = regmatch.match_end() as Colnr;
                 }
             } else if !regmatch.regprog.is_null() {
                 end_col = 0;
@@ -1069,10 +1069,10 @@ pub fn ex_uniq(eap: &mut Exarg) {
             let mut end_col: Colnr = len;
             if !regmatch.regprog.is_null() && vim_regexec(&mut regmatch, s_bytes, 0) {
                 if EXCMDS_STATE.with(|s| s.sort_rx.get()) {
-                    start_col = regmatch.start_offset(0, s_bytes) as Colnr;
-                    end_col = regmatch.end_offset(0, s_bytes) as Colnr;
+                    start_col = regmatch.match_start() as Colnr;
+                    end_col = regmatch.match_end() as Colnr;
                 } else {
-                    start_col = regmatch.end_offset(0, s_bytes) as Colnr;
+                    start_col = regmatch.match_end() as Colnr;
                 }
             } else if !regmatch.regprog.is_null() {
                 end_col = 0;
@@ -4036,6 +4036,8 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
 
     let mut line2 = eap.line2;
     let mut timed_out: i32 = 0;
+    // What each match is replaced with.
+    let mut sub_text: Vec<u8> = Vec::new();
 
     let mut lnum = eap.line1;
     while lnum <= line2
@@ -4082,11 +4084,11 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                     pre_match: 0,
                 };
 
-                if regmatch.startpos[0].lnum > 0 {
+                if regmatch.match_start().lnum > 0 {
                     current_match.pre_match = lnum;
-                    lnum += regmatch.startpos[0].lnum;
-                    sub_firstlnum += regmatch.startpos[0].lnum;
-                    nmatch -= regmatch.startpos[0].lnum;
+                    lnum += regmatch.match_start().lnum;
+                    sub_firstlnum += regmatch.match_start().lnum;
+                    nmatch -= regmatch.match_start().lnum;
                     sub_firstline.clear();
                 }
 
@@ -4105,9 +4107,11 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                 do_again = false;
 
                 'skip: {
-                    if matchcol == prev_matchcol
-                        && regmatch.endpos[0].lnum == 0
-                        && matchcol == regmatch.endpos[0].col
+                    // An empty match counts only once, and a `\ze` in a look-behind can end a
+                    // match before the column the search started at: skip a character.
+                    if regmatch.match_end().lnum == 0
+                        && (regmatch.match_end().col < matchcol
+                            || (matchcol == prev_matchcol && matchcol == regmatch.match_end().col))
                     {
                         if sub_firstline.as_slice()[matchcol as usize] == 0 {
                             skip_match = true;
@@ -4121,7 +4125,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                         break 'skip;
                     }
 
-                    matchcol = regmatch.endpos[0].col;
+                    matchcol = regmatch.match_end().col;
                     prev_matchcol = matchcol;
 
                     if EXCMDS_STATE.with(|s| s.subflags.get()).do_count {
@@ -4147,7 +4151,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                     if EXCMDS_STATE.with(|s| s.subflags.get()).do_ask && cmdpreview_ns <= 0 {
                         let mut typed: i32 = 0;
                         let save_state = edit_state().state_global.get();
-                        curwin().w_cursor.set_col(regmatch.startpos[0].col);
+                        curwin().w_cursor.set_col(regmatch.match_start().col);
 
                         if curwin().w_onebuf_opt.wo_crb.get() {
                             do_check_cursorbind();
@@ -4194,14 +4198,13 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                                         );
                                     }
 
-                                    search_state()
-                                        .search_global
-                                        .match_lines
-                                        .set(regmatch.endpos[0].lnum - regmatch.startpos[0].lnum);
+                                    search_state().search_global.match_lines.set(
+                                        regmatch.match_end().lnum - regmatch.match_start().lnum,
+                                    );
                                     search_state()
                                         .search_global
                                         .match_endcol
-                                        .set(regmatch.endpos[0].col + len_change);
+                                        .set(regmatch.match_end().col + len_change);
                                     if search_state().search_global.match_lines.get() == 0
                                         && search_state().search_global.match_endcol.get() == 0
                                     {
@@ -4296,7 +4299,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                         }
                     }
 
-                    curwin().w_cursor.set_col(regmatch.startpos[0].col);
+                    curwin().w_cursor.set_col(regmatch.match_start().col);
 
                     if nmatch > curbuf().b_ml.ml_line_count.get() - sub_firstlnum + 1 {
                         nmatch = curbuf().b_ml.ml_line_count.get() - sub_firstlnum + 1;
@@ -4308,11 +4311,11 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                     }
 
                     if cmdpreview_ns > 0 && !has_second_delim {
-                        current_match.start.col = regmatch.startpos[0].col;
+                        current_match.start.col = regmatch.match_start().col;
                         if current_match.end.lnum == 0 {
                             current_match.end.lnum = sub_firstlnum + nmatch - 1;
                         }
-                        current_match.end.col = regmatch.endpos[0].col;
+                        current_match.end.col = regmatch.match_end().col;
 
                         if nmatch > 1 {
                             sub_firstlnum += nmatch - 1;
@@ -4348,25 +4351,26 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                         let subflags_save = EXCMDS_STATE.with(|s| s.subflags.get());
 
                         let sub_bytes = sub_owned.as_deref().map_or(&b""[..], CStr::to_bytes);
-                        let mut sublen = {
+                        sub_text.clear();
+                        let substituted = {
                             let _textlock = input_state().lock_text();
-                            let rel_lnum = sub_firstlnum - regmatch.startpos[0].lnum;
+                            let rel_lnum = sub_firstlnum - regmatch.match_start().lnum;
                             vim_regsub_multi(
-                                &mut regmatch,
+                                &regmatch,
                                 rel_lnum,
                                 sub_bytes,
-                                &mut [],
                                 REGSUB_BACKSLASH
                                     | if opt_vars().p_magic.get() {
                                         REGSUB_MAGIC
                                     } else {
                                         0
                                     },
-                            ) as usize
+                                &mut sub_text,
+                            )
                         };
 
                         EXCMDS_STATE.with(|s| s.subflags.set(subflags_save));
-                        if sublen == 0
+                        if !substituted
                             || aborting()
                             || EXCMDS_STATE.with(|s| s.subflags.get()).do_count
                         {
@@ -4374,6 +4378,8 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                             input_state().sandbox.set(save_sandbox);
                             break 'skip;
                         }
+                        // The length of the substitute with a NUL, as upstream counts it.
+                        let mut sublen = sub_text.len() + 1;
 
                         let tmp_size = if nmatch == 1 {
                             sub_firstline.size
@@ -4382,11 +4388,17 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                             nmatch_tl += nmatch - 1;
                             crate::memline::ml_get_len(lastlnum) as usize
                         };
-                        let copy_len = (regmatch.startpos[0].col - copycol) as usize;
+                        // A `\zs` in a look-behind can start the match inside text that was
+                        // already replaced: replace only the text after it.
+                        let start = Lpos {
+                            col: regmatch.match_start().col.max(copycol),
+                            ..regmatch.match_start()
+                        };
+                        let copy_len = (start.col - copycol) as usize;
                         sub_grow_buf(
                             &mut new_start,
                             &mut new_start_size,
-                            copy_len + (tmp_size - regmatch.endpos[0].col as usize) + sublen + 1,
+                            copy_len + (tmp_size - regmatch.match_end().col as usize) + sublen + 1,
                         );
 
                         let cc = copycol as usize;
@@ -4397,33 +4409,13 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
 
                         let new_end_idx = new_start.size;
 
-                        if new_start_size - copy_len < sublen {
-                            sublen = new_start_size - copy_len - 1;
-                        }
-
                         let start_col = new_start.size as i32;
                         current_match.start.col = start_col;
 
-                        let mut n = {
-                            let _textlock = input_state().lock_text();
-                            let rel_lnum = sub_firstlnum - regmatch.startpos[0].lnum;
-                            vim_regsub_multi(
-                                &mut regmatch,
-                                rel_lnum,
-                                sub_bytes,
-                                &mut new_start.as_mut_slice()[new_end_idx..new_end_idx + sublen],
-                                REGSUB_COPY
-                                    | REGSUB_BACKSLASH
-                                    | if opt_vars().p_magic.get() {
-                                        REGSUB_MAGIC
-                                    } else {
-                                        0
-                                    },
-                            ) as usize
-                        };
-                        if n > 0 {
-                            new_start.size += n - 1;
-                        }
+                        let new_end = new_end_idx + sub_text.len();
+                        new_start.as_mut_slice()[new_end_idx..new_end].copy_from_slice(&sub_text);
+                        new_start.as_mut_slice()[new_end] = 0;
+                        new_start.size = new_end;
                         search_state()
                             .sub_nsubs
                             .set(search_state().sub_nsubs.get() + (1));
@@ -4431,7 +4423,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
 
                         curwin().w_cursor.set_col(0);
 
-                        copycol = regmatch.endpos[0].col;
+                        copycol = regmatch.match_end().col;
 
                         if nmatch > 1 {
                             sub_firstlnum += nmatch - 1;
@@ -4453,8 +4445,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                         }
 
                         let mut replaced_bytes: Bcount = 0;
-                        let start = regmatch.startpos[0];
-                        let end = regmatch.endpos[0];
+                        let end = regmatch.match_end();
                         for j in 0..(nmatch - 1) {
                             replaced_bytes +=
                                 crate::memline::ml_get_slice(lnum_start + j).len() as Bcount + 1;
@@ -4469,7 +4460,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                             let p1_b1 = new_start.as_slice()[p1_idx + 1];
                             if p1_b0 == b'\\' && p1_b1 != 0 {
                                 sublen -= 1;
-                                n = new_start.size - p1_idx;
+                                let n = new_start.size - p1_idx;
                                 new_start
                                     .as_mut_slice()
                                     .copy_within(p1_idx + 1..p1_idx + 1 + n + 1, p1_idx);
@@ -4501,7 +4492,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                                     lnum += 1;
                                     line2 += 1;
                                     curwin().w_cursor.add_lnum(1);
-                                    n = new_start.size - plen as usize;
+                                    let n = new_start.size - plen as usize;
 
                                     new_start
                                         .as_mut_slice()
@@ -4568,7 +4559,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                         );
                         nmatch == 0
                     }
-                    || regmatch.startpos[0].lnum > 0
+                    || regmatch.match_start().lnum > 0
                 {
                     if !new_start.is_null() {
                         let cc = (copycol as usize).min(sub_firstline.size);
@@ -4659,7 +4650,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
 
                     if nmatch <= 0 {
                         if nmatch == -1 {
-                            lnum -= regmatch.startpos[0].lnum;
+                            lnum -= regmatch.match_start().lnum;
                         }
                         push_preview_lines(cmdpreview_ns, &mut preview_lines, current_match);
                         break;

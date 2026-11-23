@@ -58,7 +58,6 @@ pub const MAGIC_OFF: RegMagic = 2;
 pub const MAGIC_ON: RegMagic = 3;
 pub const MAGIC_ALL: RegMagic = 4;
 
-pub const REGSUB_COPY: i32 = 1;
 pub const REGSUB_MAGIC: i32 = 2;
 pub const REGSUB_BACKSLASH: i32 = 4;
 
@@ -212,6 +211,8 @@ pub struct RegprogInner {
     pub re_flags: u32,
     pub re_in_use: std::cell::Cell<bool>,
     pub(super) engine: std::cell::RefCell<RegProgEngine>,
+    /// The DFA of an NFA program, see `regexp_dfa.rs`.
+    dfa: DfaCache,
 }
 
 #[derive(Clone)]
@@ -225,6 +226,7 @@ impl Regprog {
             re_flags,
             re_in_use: std::cell::Cell::new(false),
             engine: std::cell::RefCell::new(engine),
+            dfa: DfaCache::new(),
         }))
     }
 
@@ -262,6 +264,7 @@ impl Regprog {
             RegProgEngine::Nfa(nfa) => RegProgEngine::Nfa(nfa.clone()),
         };
         *self.0.engine.borrow_mut() = new_eng;
+        self.0.dfa.clear();
     }
 
     #[inline(always)]
@@ -330,11 +333,14 @@ impl PartialEq for RegprogPtr {
 
 impl Eq for RegprogPtr {}
 
+/// The result of matching lines of a buffer. `startpos[i]` and `endpos[i]` are where group `i`
+/// (0 is the whole match) starts and ends, with line numbers counted from the line where matching
+/// started, or `None` when the group did not match.
 #[derive(Clone)]
 pub struct Regmmatch {
     pub regprog: RegprogPtr,
-    pub startpos: [Lpos; NSUBEXP],
-    pub endpos: [Lpos; NSUBEXP],
+    pub startpos: [Option<Lpos>; NSUBEXP],
+    pub endpos: [Option<Lpos>; NSUBEXP],
     pub rmm_matchcol: Colnr,
     pub rmm_ic: bool,
     pub rmm_maxcol: Colnr,
@@ -344,12 +350,24 @@ impl Regmmatch {
     pub const fn new() -> Self {
         Self {
             regprog: RegprogPtr::NULL,
-            startpos: [Lpos::new(); NSUBEXP],
-            endpos: [Lpos::new(); NSUBEXP],
+            startpos: [None; NSUBEXP],
+            endpos: [None; NSUBEXP],
             rmm_matchcol: 0,
             rmm_ic: false,
             rmm_maxcol: 0,
         }
+    }
+
+    /// Where a successful match starts.
+    #[inline(always)]
+    pub fn match_start(&self) -> Lpos {
+        self.startpos[0].expect("a successful match sets its start")
+    }
+
+    /// Where a successful match ends. A `\ze` before `\zs` can put it before the start.
+    #[inline(always)]
+    pub fn match_end(&self) -> Lpos {
+        self.endpos[0].expect("a successful match sets its end")
     }
 
     #[inline(always)]
@@ -375,339 +393,37 @@ impl Default for Regmmatch {
     }
 }
 
-const REG_LINE_SLOTS: usize = 64;
-
-#[derive(Clone, Copy, Default, Debug)]
-pub struct RegLineSlice {
-    slot: u8,
-    valid: u8,
-    off: u32,
-    b: [u8; 8],
+/// A line that a match or a substitution reads, without its NUL: the matched string, or a
+/// line of the buffer being searched.
+#[derive(Clone)]
+pub(super) enum RegLine<'a> {
+    Str(&'a [u8]),
+    Buf(crate::option_vars::RcCStr),
 }
 
-impl PartialEq for RegLineSlice {
+impl RegLine<'_> {
     #[inline(always)]
-    fn eq(&self, other: &Self) -> bool {
-        match (self.valid != 0, other.valid != 0) {
-            (false, false) => true,
-            (true, true) => {
-                if self.slot == other.slot {
-                    self.off == other.off
-                } else {
-                    self.addr() == other.addr()
-                }
-            }
-            _ => false,
+    pub(super) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Str(s) => s,
+            Self::Buf(s) => s.to_bytes(),
         }
     }
 }
 
-impl Eq for RegLineSlice {}
-
-pub const REG_LINE_NULL: RegLineSlice = RegLineSlice {
-    slot: 0,
-    valid: 0,
-    off: 0,
-    b: [0; 8],
-};
-
-impl RegLineSlice {
-    #[inline(always)]
-    pub const fn is_null(self) -> bool {
-        self.valid == 0
-    }
-
-    #[inline(always)]
-    pub fn addr(self) -> usize {
-        if self.valid == 0 {
-            0
-        } else {
-            LINE_SLOTS
-                .with(|cell| cell.borrow().line_slot_addrs[self.slot as usize])
-                .wrapping_add(self.off as usize)
-        }
-    }
-
-    #[inline(always)]
-    pub const fn first_byte(self) -> u8 {
-        self.b[0]
-    }
-
-    #[inline(always)]
-    pub const fn second_byte(self) -> u8 {
-        self.b[1]
-    }
-
-    #[inline(always)]
-    pub const fn lookahead_bytes(&self) -> &[u8] {
-        &self.b
-    }
-
-    #[inline(always)]
-    pub const fn valid_len(self) -> u8 {
-        self.valid
-    }
-
-    #[inline(always)]
-    pub const fn off(self) -> usize {
-        self.off as usize
-    }
-
-    #[inline(always)]
-    pub const fn is_empty(self) -> bool {
-        self.b[0] == 0
-    }
-
-    #[inline(always)]
-    pub fn with_raw_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        if self.valid == 0 {
-            return f(&[]);
-        }
-        LINE_SLOTS.with(|cell| {
-            let slots = cell.borrow();
-            let b = &slots.line_slots[self.slot as usize];
-            let start = (self.off as usize).min(b.len());
-            f(&b[start..])
-        })
-    }
-
-    #[inline(always)]
-    pub fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        if self.valid == 0 {
-            return f(&[]);
-        }
-        LINE_SLOTS.with(|cell| {
-            let slots = cell.borrow();
-            let b = &slots.line_slots[self.slot as usize];
-            let end = b.len().saturating_sub(1);
-            let start = (self.off as usize).min(end);
-            f(&b[start..end])
-        })
-    }
-
-    #[inline(always)]
-    pub fn with_slice<R>(self, len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
-        self.with_raw_bytes(|b| f(&b[..len.min(b.len())]))
-    }
-
-    #[inline(always)]
-    pub fn with_span<R>(self, end: Self, f: impl FnOnce(&[u8]) -> R) -> R {
-        self.with_slice(end.offset_from(self), f)
-    }
-
-    #[inline(always)]
-    pub fn span_to_cstring(self, end: Self) -> Option<std::ffi::CString> {
-        self.with_span(end, cstring_from_bytes)
-    }
-
-    pub fn win_linetabsize(self, wp: &WinInfoInfo, lnum: Linenr, col: Colnr) -> i32 {
-        let mut stack_buf = [0u8; 256];
-        let mut heap_buf: Vec<u8> = Vec::new();
-        let len = self.with_bytes(|b| {
-            let n = b.len();
-            if n <= stack_buf.len() {
-                stack_buf[..n].copy_from_slice(b);
-            } else {
-                heap_buf.extend_from_slice(b);
-            }
-            n
-        });
-        let slice = if len <= stack_buf.len() {
-            &stack_buf[..len]
-        } else {
-            &heap_buf[..len]
-        };
-        crate::plines::win_linetabsize_bytes(wp, lnum, slice, col)
-    }
-
-    #[inline(always)]
-    pub fn wrapping_add(self, n: usize) -> Self {
-        if self.valid == 0 {
-            return REG_LINE_NULL;
-        }
-        if n == 0 || self.b[0] == 0 {
-            return self;
-        }
-        if n == 1 && self.valid > 2 {
-            return Self {
-                slot: self.slot,
-                valid: self.valid - 1,
-                off: self.off + 1,
-                b: (u64::from_le_bytes(self.b) >> 8).to_le_bytes(),
-            };
-        }
-        if n < 7 && (self.valid as usize) > n + 1 {
-            let mut actual = 0usize;
-            while actual < n && self.b[actual] != 0 {
-                actual += 1;
-            }
-            return Self {
-                slot: self.slot,
-                valid: self.valid - actual as u8,
-                off: self.off + actual as u32,
-                b: (u64::from_le_bytes(self.b) >> (actual * 8)).to_le_bytes(),
-            };
-        }
-        LINE_SLOTS.with(|cell| {
-            let slots = cell.borrow();
-            let slice = &slots.line_slots[self.slot as usize];
-            let max_off = slice.len().saturating_sub(1);
-            let new_off = ((self.off as usize) + n).min(max_off);
-            let rem = &slice[new_off..];
-            let mut b = [0u8; 8];
-            let copy_len = rem.len().min(8);
-            b[..copy_len].copy_from_slice(&rem[..copy_len]);
-            Self {
-                slot: self.slot,
-                valid: 8,
-                off: new_off as u32,
-                b,
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub fn offset_from(self, base: Self) -> usize {
-        if self.valid == 0 || base.valid == 0 {
-            0
-        } else if self.slot == base.slot {
-            (self.off as usize).saturating_sub(base.off as usize)
-        } else {
-            self.addr().saturating_sub(base.addr())
-        }
-    }
-
-    #[inline(always)]
-    pub fn before(self, other: Self) -> bool {
-        self.valid != 0
-            && other.valid != 0
-            && if self.slot == other.slot {
-                self.off < other.off
-            } else {
-                self.addr() < other.addr()
-            }
+impl Default for RegLine<'_> {
+    fn default() -> Self {
+        Self::Str(b"")
     }
 }
 
-#[inline(always)]
-fn reg_line_from_bytes_inner(
-    fnum: i32,
-    tick: u64,
-    firstlnum: Linenr,
-    bytes: &[u8],
-    has_trailing_nul: bool,
-) -> RegLineSlice {
-    let clean = if has_trailing_nul {
-        &bytes[..bytes.len().saturating_sub(1)]
-    } else {
-        crate::memory::bytes_until_nul(bytes)
-    };
-    let len = clean.len() + 1;
-    let addr = clean.as_ptr() as usize;
-    let mut b = [0u8; 8];
-    let copy_len = clean.len().min(8);
-    b[..copy_len].copy_from_slice(&clean[..copy_len]);
-    let (slot, evicted) = LINE_SLOTS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        let cur_gen = st.cur_gen;
-        let cur = st.cur_line_slot;
-        for step in 0..8 {
-            let idx = (cur + REG_LINE_SLOTS - step) % REG_LINE_SLOTS;
-            if st.line_slot_addrs[idx] == addr
-                && st.line_slots[idx].len() == len
-                && (st.line_slot_gens[idx] == cur_gen
-                    || (fnum > 0
-                        && st.line_slot_fnums[idx] == fnum
-                        && st.line_slot_ticks[idx] == tick
-                        && st.line_slot_lnums[idx] == firstlnum)
-                    || &st.line_slots[idx][..clean.len()] == clean)
-            {
-                st.line_slot_gens[idx] = cur_gen;
-                return (idx as u8, false);
-            }
-        }
-        let next = (cur + 1) % REG_LINE_SLOTS;
-        st.cur_line_slot = next;
-        st.line_slot_gens[next] = cur_gen;
-        st.line_slot_addrs[next] = addr;
-        st.line_slot_fnums[next] = fnum;
-        st.line_slot_ticks[next] = tick;
-        st.line_slot_lnums[next] = firstlnum;
-        st.line_slots[next].clear();
-        if has_trailing_nul {
-            st.line_slots[next].extend_from_slice(bytes);
-        } else {
-            st.line_slots[next].extend_from_slice(clean);
-            st.line_slots[next].push(0);
-        }
-        (next as u8, true)
-    });
-    if evicted {
-        RE_STATE.with(|s| {
-            if s.rex.chunk.get().slot == slot {
-                s.rex.chunk.set(RegLineChunk::new());
-            }
-        });
-    }
-    RegLineSlice {
-        slot,
-        valid: 8,
-        off: 0,
-        b,
-    }
-}
-
-#[inline(always)]
-pub(super) fn reg_line_from_clean_bytes_with_nul(
-    re_s: &RegexpState,
-    bytes_with_nul: &[u8],
-) -> RegLineSlice {
-    let clean_len = bytes_with_nul.len().saturating_sub(1);
-    let mut b = [0u8; 8];
-    let copy_len = clean_len.min(8);
-    b[..copy_len].copy_from_slice(&bytes_with_nul[..copy_len]);
-    LINE_SLOTS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.cur_gen = st.cur_gen.wrapping_add(1);
-        st.cur_line_slot = 0;
-        st.line_slot_gens[0] = st.cur_gen;
-        st.line_slot_addrs[0] = bytes_with_nul.as_ptr() as usize;
-        st.line_slot_fnums[0] = 0;
-        st.line_slots[0].clear();
-        st.line_slots[0].extend_from_slice(bytes_with_nul);
-    });
-    re_s.rex.chunk.set(RegLineChunk::new());
-    RegLineSlice {
-        slot: 0,
-        valid: 8,
-        off: 0,
-        b,
-    }
-}
-
-#[inline(always)]
-pub fn reg_line_from_bytes_with_nul(bytes: &[u8]) -> RegLineSlice {
-    reg_line_from_bytes_inner(0, 0, 0, bytes, true)
-}
-
-#[inline(always)]
-pub fn reg_line_from_bytes(bytes: &[u8]) -> RegLineSlice {
-    reg_line_from_bytes_inner(0, 0, 0, bytes, false)
-}
-
-#[inline(always)]
-pub fn reg_line_from_opt_bytes(s: Option<&[u8]>) -> RegLineSlice {
-    match s {
-        Some(s) => reg_line_from_bytes(s),
-        None => REG_LINE_NULL,
-    }
-}
-
+/// The result of matching one string. `startp[i]` and `endp[i]` are the byte offsets of group
+/// `i` (0 is the whole match) in the matched string, or `None` when the group did not match.
 #[derive(Clone)]
 pub struct Regmatch {
     pub regprog: RegprogPtr,
-    pub startp: [RegLineSlice; NSUBEXP],
-    pub endp: [RegLineSlice; NSUBEXP],
+    pub startp: [Option<usize>; NSUBEXP],
+    pub endp: [Option<usize>; NSUBEXP],
     pub rm_matchcol: Colnr,
     pub rm_ic: bool,
 }
@@ -716,33 +432,47 @@ impl Regmatch {
     pub const fn new() -> Self {
         Self {
             regprog: RegprogPtr::NULL,
-            startp: [REG_LINE_NULL; NSUBEXP],
-            endp: [REG_LINE_NULL; NSUBEXP],
+            startp: [None; NSUBEXP],
+            endp: [None; NSUBEXP],
             rm_matchcol: 0,
             rm_ic: false,
         }
     }
 
+    /// Byte offset where a successful match starts.
     #[inline(always)]
-    pub fn span_len(&self, idx: usize) -> usize {
-        self.endp[idx].offset_from(self.startp[idx])
+    pub fn match_start(&self) -> usize {
+        self.startp[0].expect("a successful match sets its start")
     }
 
+    /// Byte offset where a successful match ends. A `\ze` before `\zs` can put it before the
+    /// start.
     #[inline(always)]
-    pub fn span_bytes(&self, idx: usize) -> Vec<u8> {
-        self.startp[idx].with_span(self.endp[idx], <[u8]>::to_vec)
+    pub fn match_end(&self) -> usize {
+        self.endp[0].expect("a successful match sets its end")
     }
 
+    /// The text of a successful match in `subject`, the string that was matched.
     #[inline(always)]
-    pub fn start_offset(&self, idx: usize, base: &[u8]) -> usize {
-        self.startp[idx]
-            .addr()
-            .saturating_sub(base.as_ptr() as usize)
+    pub fn matched_text<'s>(&self, subject: &'s [u8]) -> &'s [u8] {
+        self.group(0, subject)
+            .expect("a successful match sets its start and end")
     }
 
+    /// The text group `idx` matched in `subject`, the string that was matched; `None` when the
+    /// group did not match. Empty when `\ze` put its end before its start.
     #[inline(always)]
-    pub fn end_offset(&self, idx: usize, base: &[u8]) -> usize {
-        self.endp[idx].addr().saturating_sub(base.as_ptr() as usize)
+    pub fn group<'s>(&self, idx: usize, subject: &'s [u8]) -> Option<&'s [u8]> {
+        let start = self.startp[idx]?.min(subject.len());
+        let end = self.endp[idx]?.clamp(start, subject.len());
+        Some(&subject[start..end])
+    }
+
+    /// `subject`, the string that was matched, from where group `idx` starts; `None` when the
+    /// group did not match.
+    #[inline(always)]
+    pub fn text_from<'s>(&self, idx: usize, subject: &'s [u8]) -> Option<&'s [u8]> {
+        Some(&subject[self.startp[idx]?.min(subject.len())..])
     }
 
     #[inline(always)]
@@ -849,26 +579,25 @@ pub(super) struct NfaRegprog {
     pub state: Vec<NfaState>,
 }
 
+/// A position in what a match reads: a byte offset in the matched string (`None` for upstream's
+/// NULL), or a line and column when matching buffer lines.
 #[derive(Clone, Copy)]
 pub(super) struct RegPos {
-    pub ptr: RegLineSlice,
+    pub ptr: Option<usize>,
     pub pos: Lpos,
 }
 
 impl RegPos {
     pub(super) const fn new() -> Self {
         Self {
-            ptr: REG_LINE_NULL,
+            ptr: None,
             pos: Lpos::new(),
         }
     }
 
     #[inline(always)]
     pub(super) const fn from_pos(pos: Lpos) -> Self {
-        Self {
-            ptr: REG_LINE_NULL,
-            pos,
-        }
+        Self { ptr: None, pos }
     }
 
     #[inline(always)]
@@ -916,110 +645,16 @@ impl SaveSe {
     }
 }
 
-pub(super) type Regstate = i32;
-pub(super) const RS_NOPEN: Regstate = 0;
-pub(super) const RS_MOPEN: Regstate = 1;
-pub(super) const RS_MCLOSE: Regstate = 2;
-pub(super) const RS_ZOPEN: Regstate = 3;
-pub(super) const RS_ZCLOSE: Regstate = 4;
-pub(super) const RS_BRANCH: Regstate = 5;
-pub(super) const RS_BRCPLX_MORE: Regstate = 6;
-pub(super) const RS_BRCPLX_LONG: Regstate = 7;
-pub(super) const RS_BRCPLX_SHORT: Regstate = 8;
-pub(super) const RS_NOMATCH: Regstate = 9;
-pub(super) const RS_BEHIND1: Regstate = 10;
-pub(super) const RS_BEHIND2: Regstate = 11;
-pub(super) const RS_STAR_LONG: Regstate = 12;
-pub(super) const RS_STAR_SHORT: Regstate = 13;
-
-#[derive(Clone, Copy)]
-pub(super) enum RegItemSave {
-    Se(SaveSe),
-    Reg(Regsave),
-}
-
-impl RegItemSave {
-    pub(super) const fn new() -> Self {
-        Self::Se(SaveSe::new())
-    }
-
-    #[inline(always)]
-    pub(super) fn sesave(&self) -> &SaveSe {
-        match self {
-            Self::Se(s) => s,
-            Self::Reg(_) => unreachable!(),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn sesave_mut(&mut self) -> &mut SaveSe {
-        if !matches!(*self, Self::Se(_)) {
-            *self = Self::Se(SaveSe::new());
-        }
-        match self {
-            Self::Se(s) => s,
-            Self::Reg(_) => unreachable!(),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn regsave(&self) -> &Regsave {
-        match self {
-            Self::Reg(r) => r,
-            Self::Se(_) => unreachable!(),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn regsave_mut(&mut self) -> &mut Regsave {
-        if !matches!(*self, Self::Reg(_)) {
-            *self = Self::Reg(Regsave::new());
-        }
-        match self {
-            Self::Reg(r) => r,
-            Self::Se(_) => unreachable!(),
-        }
-    }
-}
-
-impl Default for RegItemSave {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Regitem {
-    pub rs_state: Regstate,
-    pub rs_no: i16,
-    pub rs_scan: Option<usize>,
-    pub rs_un: RegItemSave,
-}
-
-impl Regitem {
-    pub(super) const fn new() -> Self {
-        Self {
-            rs_state: 0,
-            rs_no: 0,
-            rs_scan: None,
-            rs_un: RegItemSave::new(),
-        }
-    }
-}
-
-impl Default for Regitem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct Regbehind {
     pub save_after: Regsave,
     pub save_behind: Regsave,
-    pub save_need_clear_subexpr: bool,
-    pub save_start: [SaveSe; NSUBEXP],
-    pub save_end: [SaveSe; NSUBEXP],
+    /// How many characters the start of the look-behind lies before its end, or before the end
+    /// of the previous line once it crossed there.
+    pub chars_back: i32,
+    /// How long the group trail was when the look-behind started: undoing it back to there puts
+    /// back the groups that the look-behind and what follows it set.
+    pub trail_len: usize,
 }
 
 pub(super) struct FragOut {
@@ -1230,8 +865,18 @@ impl Default for NfaThread {
 pub(super) struct NfaList {
     pub t: Vec<NfaThread>,
     pub n: i32,
+    /// The number of threads the list has room for, counted like upstream: the list grows
+    /// when it is full, and fails when that would take more than 'maxmempattern'.
+    pub len: usize,
     pub id: i32,
     pub has_pim: bool,
+    /// While addstate_here() inserts at a thread, the end of the threads still queued
+    /// behind it; zero otherwise.
+    pub queued_end: usize,
+    /// While addstate_here() adds what follows the thread at this index, the positions being
+    /// added are that thread's: upstream edits them in place. Once the list grows, upstream
+    /// edits a copy and the thread keeps the positions it had then.
+    pub expanding: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1285,48 +930,72 @@ impl Default for ParseState {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Regexec {
-    pub has_match: bool,
-    pub has_mmatch: bool,
-    pub bt_magic_wrong: bool,
-    pub rm_startp: [RegLineSlice; NSUBEXP],
-    pub rm_endp: [RegLineSlice; NSUBEXP],
-    pub rm_matchcol: Colnr,
-    pub rmm_startpos: [Lpos; NSUBEXP],
-    pub rmm_endpos: [Lpos; NSUBEXP],
-    pub rmm_matchcol: Colnr,
-    pub reg_win: crate::globals::WinPtr,
-    pub reg_win_cursor: Option<crate::cursor::CursorPos>,
-    pub reg_buf: crate::globals::BufPtr,
-    pub reg_firstlnum: Linenr,
-    pub reg_maxline: Linenr,
-    pub reg_line_lbr: bool,
-    pub lnum: Linenr,
-    pub line: RegLineSlice,
-    pub input: RegLineSlice,
-    pub need_clear_subexpr: bool,
-    pub need_clear_zsubexpr: bool,
-    pub reg_ic: bool,
-    pub reg_icombine: bool,
-    pub reg_nobreak: bool,
-    pub reg_maxcol: Colnr,
-    pub nfa_has_zend: bool,
-    pub nfa_has_backref: bool,
-    pub nfa_nsubexpr: i32,
-    pub nfa_listid: i32,
-    pub nfa_alt_listid: i32,
-    pub nfa_has_zsubexpr: bool,
+/// What a match reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    /// One string (upstream's `rex.reg_match`).
+    Str,
+    /// Lines of a buffer (upstream's `rex.reg_mmatch`).
+    Lines,
 }
 
-impl Regexec {
-    pub(super) const fn new() -> Self {
+/// One match: what it reads, where it is, and the group positions it has found (upstream's
+/// `rex`).
+pub(super) struct Regexec<'a> {
+    target: Target,
+    rm_startp: [Option<usize>; NSUBEXP],
+    rm_endp: [Option<usize>; NSUBEXP],
+    rm_matchcol: Colnr,
+    rmm_startpos: [Lpos; NSUBEXP],
+    rmm_endpos: [Lpos; NSUBEXP],
+    rmm_matchcol: Colnr,
+    reg_win: crate::globals::WinPtr,
+    reg_win_cursor: Option<crate::cursor::CursorPos>,
+    reg_buf: crate::globals::BufPtr,
+    reg_chartab: [u64; 4],
+    reg_firstlnum: Linenr,
+    reg_maxline: Linenr,
+    reg_line_lbr: bool,
+    lnum: Linenr,
+    line: RegLine<'a>,
+    /// Byte offset of the current position in `line`.
+    input: usize,
+    need_clear_subexpr: bool,
+    need_clear_zsubexpr: bool,
+    reg_ic: bool,
+    reg_icombine: bool,
+    reg_nobreak: bool,
+    reg_maxcol: Colnr,
+    reg_startzp: [Option<usize>; NSUBEXP],
+    reg_endzp: [Option<usize>; NSUBEXP],
+    reg_startzpos: [Lpos; NSUBEXP],
+    reg_endzpos: [Lpos; NSUBEXP],
+    brace_min: [i64; 10],
+    brace_max: [i64; 10],
+    brace_count: [i32; 10],
+    bl_minval: i64,
+    bl_maxval: i64,
+    behind_pos: Regsave,
+    nfa_has_zend: bool,
+    nfa_has_backref: bool,
+    nfa_nsubexpr: i32,
+    nfa_listid: i32,
+    nfa_alt_listid: i32,
+    nfa_has_zsubexpr: bool,
+    nfa_endp: Option<SaveSe>,
+    nfa_ll_index: usize,
+    nfa_match: i32,
+    nfa_time_limit: Option<Proftime>,
+    nfa_timed_out: bool,
+    nfa_time_count: i32,
+}
+
+impl<'a> Regexec<'a> {
+    pub(super) fn new(target: Target, line: RegLine<'a>) -> Self {
         Self {
-            has_match: false,
-            has_mmatch: false,
-            bt_magic_wrong: false,
-            rm_startp: [REG_LINE_NULL; NSUBEXP],
-            rm_endp: [REG_LINE_NULL; NSUBEXP],
+            target,
+            rm_startp: [None; NSUBEXP],
+            rm_endp: [None; NSUBEXP],
             rm_matchcol: 0,
             rmm_startpos: [Lpos::new(); NSUBEXP],
             rmm_endpos: [Lpos::new(); NSUBEXP],
@@ -1334,64 +1003,354 @@ impl Regexec {
             reg_win: crate::globals::WinPtr::NULL,
             reg_win_cursor: None,
             reg_buf: crate::globals::BufPtr::NULL,
+            reg_chartab: [0; 4],
             reg_firstlnum: 0,
             reg_maxline: 0,
             reg_line_lbr: false,
             lnum: 0,
-            line: REG_LINE_NULL,
-            input: REG_LINE_NULL,
+            line,
+            input: 0,
             need_clear_subexpr: false,
             need_clear_zsubexpr: false,
             reg_ic: false,
             reg_icombine: false,
             reg_nobreak: false,
             reg_maxcol: 0,
+            reg_startzp: [None; NSUBEXP],
+            reg_endzp: [None; NSUBEXP],
+            reg_startzpos: [Lpos::new(); NSUBEXP],
+            reg_endzpos: [Lpos::new(); NSUBEXP],
+            brace_min: [0; 10],
+            brace_max: [0; 10],
+            brace_count: [0; 10],
+            bl_minval: 0,
+            bl_maxval: 0,
+            behind_pos: Regsave::new(),
             nfa_has_zend: false,
             nfa_has_backref: false,
             nfa_nsubexpr: 0,
             nfa_listid: 0,
             nfa_alt_listid: 0,
             nfa_has_zsubexpr: false,
+            nfa_endp: None,
+            nfa_ll_index: 0,
+            nfa_match: 0,
+            nfa_time_limit: None,
+            nfa_timed_out: false,
+            nfa_time_count: 0,
         }
     }
-}
 
-impl Default for Regexec {
-    fn default() -> Self {
-        Self::new()
+    /// Prepares matching `line`, a string without NUL; `nl` makes a "\n" in it match a line break.
+    pub(super) fn for_string(rmp: &Regmatch, line: &'a [u8], nl: bool) -> Self {
+        debug_assert!(!line.contains(&0), "a matched string ends before its NUL");
+        let mut rex = Self::new(Target::Str, RegLine::Str(line));
+        rex.rm_matchcol = rmp.rm_matchcol;
+        rex.reg_line_lbr = nl;
+        rex.set_buf(workspace_state().curbuf.get());
+        rex.reg_ic = rmp.rm_ic;
+        rex.reg_nobreak = (rmp.regprog.re_flags() & (RE_NOBREAK as u32)) != 0;
+        rex
+    }
+
+    /// Prepares matching lines of `buf` from `lnum`, shown in `win` when it is given.
+    pub(super) fn for_lines(
+        rmp: &Regmmatch,
+        win: Option<&WinInfoInfo>,
+        buf: &FileBuf,
+        lnum: Linenr,
+    ) -> Self {
+        let mut rex = Self::new(Target::Lines, RegLine::default());
+        rex.rmm_matchcol = rmp.rmm_matchcol;
+        rex.set_buf(crate::globals::BufPtr::from(buf));
+        rex.reg_win = win.map_or(crate::globals::WinPtr::NULL, crate::globals::WinPtr::from);
+        rex.reg_win_cursor = win.map(|wp| wp.w_cursor.get());
+        rex.reg_firstlnum = lnum;
+        rex.reg_maxline = buf.b_ml.ml_line_count.get() - lnum;
+        rex.reg_ic = rmp.rmm_ic;
+        rex.reg_nobreak = (rmp.regprog.re_flags() & (RE_NOBREAK as u32)) != 0;
+        rex.reg_maxcol = rmp.rmm_maxcol;
+        rex
+    }
+
+    #[inline(always)]
+    pub(super) fn set_buf(&mut self, buf: crate::globals::BufPtr) {
+        if let Some(b) = buf.opt() {
+            self.reg_chartab = b.b_chartab.get();
+        }
+        self.reg_buf = buf;
+    }
+
+    /// Matching buffer lines (upstream's `REG_MULTI`).
+    #[inline(always)]
+    pub(super) fn reg_multi(&self) -> bool {
+        self.target == Target::Lines
+    }
+
+    /// The current line.
+    #[inline(always)]
+    pub(super) fn line(&self) -> &[u8] {
+        self.line.bytes()
+    }
+
+    /// The current line from the current position.
+    #[inline(always)]
+    pub(super) fn rest(&self) -> &[u8] {
+        self.line_from(self.input)
+    }
+
+    /// The current line from byte offset `col`.
+    #[inline(always)]
+    pub(super) fn line_from(&self, col: usize) -> &[u8] {
+        let line = self.line();
+        &line[col.min(line.len())..]
+    }
+
+    /// The byte at the current position; NUL at the end of the line.
+    #[inline(always)]
+    pub(super) fn input_byte(&self) -> u8 {
+        self.line().get(self.input).copied().unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub(super) fn input_col(&self) -> Colnr {
+        self.input as Colnr
+    }
+
+    /// The current position: a line counted from the first line of the match, and a column.
+    #[inline(always)]
+    pub(super) fn cur_pos(&self) -> Lpos {
+        Lpos {
+            lnum: self.lnum,
+            col: self.input_col(),
+        }
+    }
+
+    /// Moves the current position `n` bytes forward, but not past the end of the line.
+    #[inline(always)]
+    pub(super) fn advance_input(&mut self, n: usize) {
+        self.input = (self.input + n).min(self.line().len());
+    }
+
+    /// Sets the current position to byte offset `col`, but not past the end of the line.
+    #[inline(always)]
+    pub(super) fn set_input(&mut self, col: usize) {
+        self.input = col.min(self.line().len());
+    }
+
+    /// Line `lnum` counted from the first line of the match: `None` above the first line of the
+    /// buffer, and empty below the last line the match may read.
+    pub(super) fn getline(&self, lnum: Linenr) -> Option<RegLine<'a>> {
+        let buf_lnum = self.reg_firstlnum + lnum;
+        if buf_lnum < 1 {
+            return None;
+        }
+        if lnum > self.reg_maxline {
+            return Some(RegLine::Str(b""));
+        }
+        Some(RegLine::Buf(crate::memline::ml_get_buf(
+            &self.reg_buf,
+            buf_lnum,
+        )))
+    }
+
+    /// The length of line `lnum`, counted as for [`Regexec::getline`].
+    pub(super) fn getline_len(&self, lnum: Linenr) -> Colnr {
+        let buf_lnum = self.reg_firstlnum + lnum;
+        if buf_lnum < 1 || lnum > self.reg_maxline {
+            return 0;
+        }
+        ml_get_buf_len(&self.reg_buf, buf_lnum)
+    }
+
+    /// Moves to the start of the next line.
+    pub(super) fn nextline(&mut self) {
+        self.lnum += 1;
+        self.line = self.getline(self.lnum).unwrap_or(RegLine::Str(b""));
+        self.input = 0;
+        self.breakcheck();
+    }
+
+    #[inline(always)]
+    pub(super) fn breakcheck(&self) {
+        if !self.reg_nobreak {
+            fast_breakcheck();
+        }
+    }
+
+    pub(super) fn iswordc(&self, c: i32) -> bool {
+        crate::charset::vim_iswordc_tab(c, &self.reg_chartab)
+    }
+
+    /// The column of the character before column `col` of the current line.
+    pub(super) fn prev_char_col(&self, col: Colnr) -> Colnr {
+        if col <= 0 {
+            return 0;
+        }
+        let line = self.line();
+        let prev = (col - 1) as usize;
+        if prev >= line.len() {
+            return prev.min(line.len()) as Colnr;
+        }
+        (prev - crate::mbyte::utf_head_off_slice(line, prev) as usize) as Colnr
+    }
+
+    /// The column up to `n` characters before column `col` of the current line, stopping at its
+    /// start, and how many characters that is.
+    pub(super) fn chars_before(&self, mut col: Colnr, n: i32) -> (Colnr, i32) {
+        let start = (col - n).max(0);
+        // Each ASCII byte is a character.
+        let window = self.line().get(start as usize..col as usize);
+        if window.is_some_and(<[u8]>::is_ascii) {
+            return (start, col - start);
+        }
+        let mut back = 0;
+        while back < n && col > 0 {
+            col = self.prev_char_col(col);
+            back += 1;
+        }
+        (col, back)
+    }
+
+    /// The class of the character before the current position, -1 at the start of the line.
+    pub(super) fn prev_class(&self) -> i32 {
+        if self.input == 0 {
+            return -1;
+        }
+        let line = self.line();
+        let prev = (self.input - 1).min(line.len().saturating_sub(1));
+        let head = prev - crate::mbyte::utf_head_off_slice(line, prev) as usize;
+        mb_get_class_tab(&line[head..], &self.reg_chartab)
+    }
+
+    pub(super) fn cleanup_subexpr(&mut self) {
+        if !self.need_clear_subexpr {
+            return;
+        }
+        if self.reg_multi() {
+            self.rmm_startpos = [UNSET_LPOS; NSUBEXP];
+            self.rmm_endpos = [UNSET_LPOS; NSUBEXP];
+        } else {
+            self.rm_startp = [None; NSUBEXP];
+            self.rm_endp = [None; NSUBEXP];
+        }
+        self.need_clear_subexpr = false;
+    }
+
+    pub(super) fn cleanup_zsubexpr(&mut self) {
+        if !self.need_clear_zsubexpr {
+            return;
+        }
+        if self.reg_multi() {
+            self.reg_startzpos = [UNSET_LPOS; NSUBEXP];
+            self.reg_endzpos = [UNSET_LPOS; NSUBEXP];
+        } else {
+            self.reg_startzp = [None; NSUBEXP];
+            self.reg_endzp = [None; NSUBEXP];
+        }
+        self.need_clear_zsubexpr = false;
+    }
+
+    #[inline(always)]
+    pub(super) fn save_match(&self, rmp: &mut Regmatch) {
+        rmp.startp = self.rm_startp;
+        rmp.endp = self.rm_endp;
+        rmp.rm_matchcol = self.rm_matchcol;
+    }
+
+    #[inline(always)]
+    pub(super) fn save_mmatch(&self, rmp: &mut Regmmatch) {
+        rmp.startpos = self.rmm_startpos.map(matched_pos);
+        rmp.endpos = self.rmm_endpos.map(matched_pos);
+        rmp.rmm_matchcol = self.rmm_matchcol;
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Regsubmatch {
-    pub sm_has_match: bool,
-    pub sm_startp: [RegLineSlice; NSUBEXP],
-    pub sm_endp: [RegLineSlice; NSUBEXP],
-    pub sm_startpos: [Lpos; NSUBEXP],
-    pub sm_endpos: [Lpos; NSUBEXP],
-    pub sm_firstlnum: Linenr,
-    pub sm_maxline: Linenr,
-    pub sm_line_lbr: i32,
+/// How the engines mark the position of a group in buffer lines that is not set: line -1, as
+/// upstream does. Matches leave the engines with such positions as `None`.
+pub(super) const UNSET_LPOS: Lpos = Lpos { lnum: -1, col: -1 };
+
+/// A group position from the engines, or `None` when it is not set.
+#[inline(always)]
+fn matched_pos(pos: Lpos) -> Option<Lpos> {
+    (pos.lnum >= 0).then_some(pos)
+}
+
+/// The groups of a match in a string, kept while a substitution evaluates an expression: the
+/// text they cover, which starts at offset `text_off` of the string, and their positions in it.
+#[derive(Clone)]
+pub(super) struct SubmatchText {
+    text: std::rc::Rc<[u8]>,
+    text_off: usize,
+    startp: [Option<usize>; NSUBEXP],
+    endp: [Option<usize>; NSUBEXP],
+}
+
+impl SubmatchText {
+    /// The text group `no` matched; `None` when it did not match.
+    fn group(&self, no: usize) -> Option<&[u8]> {
+        let (start, end) = (self.startp[no]?, self.endp[no]?);
+        let from = start.saturating_sub(self.text_off).min(self.text.len());
+        Some(&self.text[from..(from + end.saturating_sub(start)).min(self.text.len())])
+    }
+}
+
+/// The groups of a match in lines of `buf` from line `firstlnum`.
+#[derive(Clone)]
+pub(super) struct SubmatchLines {
+    buf: crate::globals::BufPtr,
+    firstlnum: Linenr,
+    maxline: Linenr,
+    startpos: [Option<Lpos>; NSUBEXP],
+    endpos: [Option<Lpos>; NSUBEXP],
+}
+
+impl SubmatchLines {
+    /// Line `lnum` of the match, counted as for [`Regexec::getline`].
+    fn getline(&self, lnum: Linenr) -> Option<RegLine<'static>> {
+        let buf_lnum = self.firstlnum + lnum;
+        if buf_lnum < 1 {
+            return None;
+        }
+        if lnum > self.maxline {
+            return Some(RegLine::default());
+        }
+        Some(RegLine::Buf(crate::memline::ml_get_buf(
+            &self.buf, buf_lnum,
+        )))
+    }
+}
+
+/// The match that submatch() reads while a substitution evaluates a `\=` expression.
+#[derive(Clone)]
+pub(super) enum Regsubmatch {
+    Text(SubmatchText),
+    Lines(SubmatchLines),
 }
 
 impl Regsubmatch {
-    pub(super) const fn new() -> Self {
-        Self {
-            sm_has_match: false,
-            sm_startp: [REG_LINE_NULL; NSUBEXP],
-            sm_endp: [REG_LINE_NULL; NSUBEXP],
-            sm_startpos: [Lpos::new(); NSUBEXP],
-            sm_endpos: [Lpos::new(); NSUBEXP],
-            sm_firstlnum: 0,
-            sm_maxline: 0,
-            sm_line_lbr: 0,
-        }
-    }
-}
-
-impl Default for Regsubmatch {
-    fn default() -> Self {
-        Self::new()
+    /// The groups of the match `m`.
+    fn of(m: &SubMatch<'_>) -> Self {
+        let (subject, rmp) = match m {
+            SubMatch::Text { subject, rmp } => (*subject, *rmp),
+            SubMatch::Lines(lines) => return Self::Lines((*lines).clone()),
+        };
+        let (lo, hi) = (0..NSUBEXP)
+            .filter_map(|i| Some((rmp.startp[i]?, rmp.endp[i]?)))
+            .fold((usize::MAX, 0), |(lo, hi), (s, e)| {
+                (lo.min(s), hi.max(e.max(s)))
+            });
+        let (text_off, text) = if lo < hi {
+            (lo, &subject[lo.min(subject.len())..hi.min(subject.len())])
+        } else {
+            (0, &[][..])
+        };
+        Self::Text(SubmatchText {
+            text: std::rc::Rc::from(text),
+            text_off,
+            startp: rmp.startp,
+            endp: rmp.endp,
+        })
     }
 }
 
@@ -1645,477 +1604,7 @@ static DECOMP_TABLE: [Decomp; 0xfb4f - 0xfb20 + 1] = [
     }, // 0xfb4f       alef-lamed
 ];
 
-struct RegLineSlots {
-    line_slots: [Vec<u8>; REG_LINE_SLOTS],
-    line_slot_addrs: [usize; REG_LINE_SLOTS],
-    line_slot_gens: [u64; REG_LINE_SLOTS],
-    line_slot_fnums: [i32; REG_LINE_SLOTS],
-    line_slot_ticks: [u64; REG_LINE_SLOTS],
-    line_slot_lnums: [Linenr; REG_LINE_SLOTS],
-    cur_line_slot: usize,
-    cur_gen: u64,
-}
-
-impl RegLineSlots {
-    const fn new() -> Self {
-        Self {
-            line_slots: [const { Vec::new() }; REG_LINE_SLOTS],
-            line_slot_addrs: [0; REG_LINE_SLOTS],
-            line_slot_gens: [0; REG_LINE_SLOTS],
-            line_slot_fnums: [0; REG_LINE_SLOTS],
-            line_slot_ticks: [0; REG_LINE_SLOTS],
-            line_slot_lnums: [0; REG_LINE_SLOTS],
-            cur_line_slot: 0,
-            cur_gen: 1,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct RegLineChunk {
-    slot: u8,
-    len: u8,
-    base: u32,
-    buf: [u8; 72],
-}
-
-impl RegLineChunk {
-    const fn new() -> Self {
-        Self {
-            slot: u8::MAX,
-            len: 0,
-            base: 0,
-            buf: [0; 72],
-        }
-    }
-}
-
-pub(super) struct RegexecState {
-    pub has_match: std::cell::Cell<bool>,
-    pub has_mmatch: std::cell::Cell<bool>,
-    pub bt_magic_wrong: std::cell::Cell<bool>,
-    pub rm_startp: [std::cell::Cell<RegLineSlice>; NSUBEXP],
-    pub rm_endp: [std::cell::Cell<RegLineSlice>; NSUBEXP],
-    pub rm_matchcol: std::cell::Cell<Colnr>,
-    pub rmm_startpos: [std::cell::Cell<Lpos>; NSUBEXP],
-    pub rmm_endpos: [std::cell::Cell<Lpos>; NSUBEXP],
-    pub rmm_matchcol: std::cell::Cell<Colnr>,
-    pub reg_win: crate::globals::CloneCell<crate::globals::WinPtr>,
-    pub reg_win_cursor: std::cell::Cell<Option<crate::cursor::CursorPos>>,
-    reg_buf: crate::globals::CloneCell<crate::globals::BufPtr>,
-    pub reg_chartab: std::cell::Cell<[u64; 4]>,
-    pub reg_firstlnum: std::cell::Cell<Linenr>,
-    pub reg_maxline: std::cell::Cell<Linenr>,
-    pub reg_line_lbr: std::cell::Cell<bool>,
-    pub lnum: std::cell::Cell<Linenr>,
-    pub line: std::cell::Cell<RegLineSlice>,
-    pub input: std::cell::Cell<RegLineSlice>,
-    pub chunk: std::cell::Cell<RegLineChunk>,
-    pub cached_lines: std::cell::Cell<[(Linenr, RegLineSlice); 2]>,
-    pub need_clear_subexpr: std::cell::Cell<bool>,
-    pub need_clear_zsubexpr: std::cell::Cell<bool>,
-    pub reg_ic: std::cell::Cell<bool>,
-    pub reg_icombine: std::cell::Cell<bool>,
-    pub reg_nobreak: std::cell::Cell<bool>,
-    pub reg_maxcol: std::cell::Cell<Colnr>,
-    pub nfa_has_zend: std::cell::Cell<bool>,
-    pub nfa_has_backref: std::cell::Cell<bool>,
-    pub nfa_nsubexpr: std::cell::Cell<i32>,
-    pub nfa_listid: std::cell::Cell<i32>,
-    pub nfa_alt_listid: std::cell::Cell<i32>,
-    pub nfa_has_zsubexpr: std::cell::Cell<bool>,
-}
-
-impl RegexecState {
-    const fn new() -> Self {
-        Self {
-            has_match: std::cell::Cell::new(false),
-            has_mmatch: std::cell::Cell::new(false),
-            bt_magic_wrong: std::cell::Cell::new(false),
-            rm_startp: [const { std::cell::Cell::new(REG_LINE_NULL) }; NSUBEXP],
-            rm_endp: [const { std::cell::Cell::new(REG_LINE_NULL) }; NSUBEXP],
-            rm_matchcol: std::cell::Cell::new(0),
-            rmm_startpos: [const { std::cell::Cell::new(Lpos::new()) }; NSUBEXP],
-            rmm_endpos: [const { std::cell::Cell::new(Lpos::new()) }; NSUBEXP],
-            rmm_matchcol: std::cell::Cell::new(0),
-            reg_win: crate::globals::CloneCell::new(crate::globals::WinPtr::NULL),
-            reg_win_cursor: std::cell::Cell::new(None),
-            reg_buf: crate::globals::CloneCell::new(crate::globals::BufPtr::NULL),
-            reg_chartab: std::cell::Cell::new([0; 4]),
-            reg_firstlnum: std::cell::Cell::new(0),
-            reg_maxline: std::cell::Cell::new(0),
-            reg_line_lbr: std::cell::Cell::new(false),
-            lnum: std::cell::Cell::new(0),
-            line: std::cell::Cell::new(REG_LINE_NULL),
-            input: std::cell::Cell::new(REG_LINE_NULL),
-            chunk: std::cell::Cell::new(RegLineChunk::new()),
-            cached_lines: std::cell::Cell::new([(Linenr::MIN, REG_LINE_NULL); 2]),
-            need_clear_subexpr: std::cell::Cell::new(false),
-            need_clear_zsubexpr: std::cell::Cell::new(false),
-            reg_ic: std::cell::Cell::new(false),
-            reg_icombine: std::cell::Cell::new(false),
-            reg_nobreak: std::cell::Cell::new(false),
-            reg_maxcol: std::cell::Cell::new(0),
-            nfa_has_zend: std::cell::Cell::new(false),
-            nfa_has_backref: std::cell::Cell::new(false),
-            nfa_nsubexpr: std::cell::Cell::new(0),
-            nfa_listid: std::cell::Cell::new(0),
-            nfa_alt_listid: std::cell::Cell::new(0),
-            nfa_has_zsubexpr: std::cell::Cell::new(false),
-        }
-    }
-
-    #[inline(always)]
-    pub fn startp_arr(&self) -> [RegLineSlice; NSUBEXP] {
-        std::array::from_fn(|i| self.rm_startp[i].get())
-    }
-
-    #[inline(always)]
-    pub fn endp_arr(&self) -> [RegLineSlice; NSUBEXP] {
-        std::array::from_fn(|i| self.rm_endp[i].get())
-    }
-
-    #[inline(always)]
-    pub fn startpos_arr(&self) -> [Lpos; NSUBEXP] {
-        std::array::from_fn(|i| self.rmm_startpos[i].get())
-    }
-
-    #[inline(always)]
-    pub fn endpos_arr(&self) -> [Lpos; NSUBEXP] {
-        std::array::from_fn(|i| self.rmm_endpos[i].get())
-    }
-
-    #[inline(always)]
-    pub fn init_match(&self, rmp: &Regmatch) {
-        self.has_match.set(true);
-        self.has_mmatch.set(false);
-        self.rm_matchcol.set(rmp.rm_matchcol);
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-    }
-
-    #[inline(always)]
-    pub fn load_match(&self, rmp: &Regmatch) {
-        self.has_match.set(true);
-        self.has_mmatch.set(false);
-        for i in 0..NSUBEXP {
-            self.rm_startp[i].set(rmp.startp[i]);
-            self.rm_endp[i].set(rmp.endp[i]);
-        }
-        self.rm_matchcol.set(rmp.rm_matchcol);
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-    }
-
-    #[inline(always)]
-    pub fn save_match(&self, rmp: &mut Regmatch) {
-        for i in 0..NSUBEXP {
-            rmp.startp[i] = self.rm_startp[i].get();
-            rmp.endp[i] = self.rm_endp[i].get();
-        }
-        rmp.rm_matchcol = self.rm_matchcol.get();
-    }
-
-    #[inline(always)]
-    pub fn init_mmatch(&self, rmp: &Regmmatch) {
-        self.has_match.set(false);
-        self.has_mmatch.set(true);
-        self.rmm_matchcol.set(rmp.rmm_matchcol);
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-    }
-
-    #[inline(always)]
-    pub fn load_mmatch(&self, rmp: &Regmmatch) {
-        self.has_match.set(false);
-        self.has_mmatch.set(true);
-        for i in 0..NSUBEXP {
-            self.rmm_startpos[i].set(rmp.startpos[i]);
-            self.rmm_endpos[i].set(rmp.endpos[i]);
-        }
-        self.rmm_matchcol.set(rmp.rmm_matchcol);
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-    }
-
-    #[inline(always)]
-    pub fn save_mmatch(&self, rmp: &mut Regmmatch) {
-        for i in 0..NSUBEXP {
-            rmp.startpos[i] = self.rmm_startpos[i].get();
-            rmp.endpos[i] = self.rmm_endpos[i].get();
-        }
-        rmp.rmm_matchcol = self.rmm_matchcol.get();
-    }
-
-    pub(super) fn snapshot(&self) -> Regexec {
-        Regexec {
-            has_match: self.has_match.get(),
-            has_mmatch: self.has_mmatch.get(),
-            bt_magic_wrong: self.bt_magic_wrong.get(),
-            rm_startp: self.startp_arr(),
-            rm_endp: self.endp_arr(),
-            rm_matchcol: self.rm_matchcol.get(),
-            rmm_startpos: self.startpos_arr(),
-            rmm_endpos: self.endpos_arr(),
-            rmm_matchcol: self.rmm_matchcol.get(),
-            reg_win: self.reg_win.get(),
-            reg_win_cursor: self.reg_win_cursor.get(),
-            reg_buf: self.reg_buf.get(),
-            reg_firstlnum: self.reg_firstlnum.get(),
-            reg_maxline: self.reg_maxline.get(),
-            reg_line_lbr: self.reg_line_lbr.get(),
-            lnum: self.lnum.get(),
-            line: self.line.get(),
-            input: self.input.get(),
-            need_clear_subexpr: self.need_clear_subexpr.get(),
-            need_clear_zsubexpr: self.need_clear_zsubexpr.get(),
-            reg_ic: self.reg_ic.get(),
-            reg_icombine: self.reg_icombine.get(),
-            reg_nobreak: self.reg_nobreak.get(),
-            reg_maxcol: self.reg_maxcol.get(),
-            nfa_has_zend: self.nfa_has_zend.get(),
-            nfa_has_backref: self.nfa_has_backref.get(),
-            nfa_nsubexpr: self.nfa_nsubexpr.get(),
-            nfa_listid: self.nfa_listid.get(),
-            nfa_alt_listid: self.nfa_alt_listid.get(),
-            nfa_has_zsubexpr: self.nfa_has_zsubexpr.get(),
-        }
-    }
-
-    pub(super) fn restore(&self, snap: &Regexec) {
-        self.has_match.set(snap.has_match);
-        self.has_mmatch.set(snap.has_mmatch);
-        self.bt_magic_wrong.set(snap.bt_magic_wrong);
-        for i in 0..NSUBEXP {
-            self.rm_startp[i].set(snap.rm_startp[i]);
-            self.rm_endp[i].set(snap.rm_endp[i]);
-            self.rmm_startpos[i].set(snap.rmm_startpos[i]);
-            self.rmm_endpos[i].set(snap.rmm_endpos[i]);
-        }
-        self.rm_matchcol.set(snap.rm_matchcol);
-        self.rmm_matchcol.set(snap.rmm_matchcol);
-        self.reg_win.set(snap.reg_win.clone());
-        self.reg_win_cursor.set(snap.reg_win_cursor);
-        self.set_buf(snap.reg_buf.clone());
-        self.reg_firstlnum.set(snap.reg_firstlnum);
-        self.reg_maxline.set(snap.reg_maxline);
-        self.reg_line_lbr.set(snap.reg_line_lbr);
-        self.lnum.set(snap.lnum);
-        self.line.set(snap.line);
-        self.input.set(snap.input);
-        self.chunk.set(RegLineChunk::new());
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-        self.need_clear_subexpr.set(snap.need_clear_subexpr);
-        self.need_clear_zsubexpr.set(snap.need_clear_zsubexpr);
-        self.reg_ic.set(snap.reg_ic);
-        self.reg_icombine.set(snap.reg_icombine);
-        self.reg_nobreak.set(snap.reg_nobreak);
-        self.reg_maxcol.set(snap.reg_maxcol);
-        self.nfa_has_zend.set(snap.nfa_has_zend);
-        self.nfa_has_backref.set(snap.nfa_has_backref);
-        self.nfa_nsubexpr.set(snap.nfa_nsubexpr);
-        self.nfa_listid.set(snap.nfa_listid);
-        self.nfa_alt_listid.set(snap.nfa_alt_listid);
-        self.nfa_has_zsubexpr.set(snap.nfa_has_zsubexpr);
-    }
-
-    #[inline(always)]
-    pub fn set_buf(&self, buf: crate::globals::BufPtr) {
-        if !buf.is_null() {
-            self.reg_chartab.set(buf.b_chartab.get());
-        }
-        let same = self.reg_buf.with(|b| *b == buf);
-        if !same {
-            self.reg_buf.set(buf);
-        }
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-    }
-    #[inline(always)]
-    pub fn set_buf_ref(&self, buf: &FileBuf) {
-        self.reg_chartab.set(buf.b_chartab.get());
-        let same = self
-            .reg_buf
-            .with(|b| b.opt().is_some_and(|b_ref| std::ptr::eq(b_ref, buf)));
-        if !same {
-            self.reg_buf.set(crate::globals::BufPtr::from(buf));
-        }
-        self.cached_lines.set([(Linenr::MIN, REG_LINE_NULL); 2]);
-    }
-    #[inline(always)]
-    pub fn buf(&self) -> crate::globals::BufPtr {
-        self.reg_buf.get()
-    }
-    #[inline(always)]
-    pub fn with_buf<R>(&self, f: impl FnOnce(&FileBuf) -> R) -> R {
-        self.reg_buf.with(|b| f(b))
-    }
-    #[inline(always)]
-    pub fn win(&self) -> crate::globals::WinPtr {
-        self.reg_win.get()
-    }
-    #[inline(always)]
-    pub fn win_cursor(&self) -> Option<crate::cursor::CursorPos> {
-        self.reg_win_cursor.get()
-    }
-    #[inline(always)]
-    pub fn buf_chartab(&self) -> [u64; 4] {
-        self.reg_chartab.get()
-    }
-    #[inline(always)]
-    pub fn set_line(&self, line: RegLineSlice) {
-        self.line.set(line);
-    }
-    #[inline(always)]
-    pub fn get_line_slice(&self, lnum: Linenr) -> RegLineSlice {
-        let cached = self.cached_lines.get();
-        if cached[0].0 == lnum {
-            return cached[0].1;
-        }
-        if cached[1].0 == lnum {
-            self.cached_lines.set([cached[1], cached[0]]);
-            return cached[1].1;
-        }
-        let slice = reg_load_line_slice(lnum);
-        self.cached_lines.set([(lnum, slice), cached[0]]);
-        slice
-    }
-    #[inline(always)]
-    pub fn load_line(&self, lnum: Linenr) {
-        self.line.set(self.get_line_slice(lnum));
-    }
-    #[inline(always)]
-    pub fn line_at(&self, off: usize) -> RegLineSlice {
-        let line = self.line.get();
-        if line.valid == 0 {
-            return REG_LINE_NULL;
-        }
-        if off == 0 {
-            return line;
-        }
-        let c = self.chunk.get();
-        let rel = off.wrapping_sub(c.base as usize);
-        if c.slot == line.slot && rel < c.len as usize {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&c.buf[rel..rel + 8]);
-            return RegLineSlice {
-                slot: line.slot,
-                valid: 8,
-                off: off as u32,
-                b,
-            };
-        }
-        self.line_at_slow(line.slot, off, c.slot == line.slot && off < c.base as usize)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn line_at_slow(&self, slot: u8, off: usize, backward: bool) -> RegLineSlice {
-        LINE_SLOTS.with(|cell| {
-            let slots = cell.borrow();
-            let slice = &slots.line_slots[slot as usize];
-            let max_off = slice.len().saturating_sub(1);
-            let clamped = off.min(max_off);
-            let base = if backward {
-                clamped.saturating_sub(48)
-            } else {
-                clamped
-            };
-            let rem_base = &slice[base..];
-            let mut buf = [0u8; 72];
-            let copy_len = rem_base.len().min(72);
-            buf[..copy_len].copy_from_slice(&rem_base[..copy_len]);
-            let len = rem_base.len().min(64) as u8;
-            self.chunk.set(RegLineChunk {
-                slot,
-                len,
-                base: base as u32,
-                buf,
-            });
-            let rel = clamped - base;
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&buf[rel..rel + 8]);
-            RegLineSlice {
-                slot,
-                valid: 8,
-                off: clamped as u32,
-                b,
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub fn advance_input(&self, n: usize) {
-        let inp = self.input.get();
-        if inp.valid == 0 || n == 0 || inp.b[0] == 0 {
-            return;
-        }
-        if n == 1 && inp.valid > 2 {
-            self.input.set(RegLineSlice {
-                slot: inp.slot,
-                valid: inp.valid - 1,
-                off: inp.off + 1,
-                b: (u64::from_le_bytes(inp.b) >> 8).to_le_bytes(),
-            });
-            return;
-        }
-        if n < 7 && (inp.valid as usize) > n + 1 {
-            let mut actual = 0usize;
-            while actual < n && inp.b[actual] != 0 {
-                actual += 1;
-            }
-            self.input.set(RegLineSlice {
-                slot: inp.slot,
-                valid: inp.valid - actual as u8,
-                off: inp.off + actual as u32,
-                b: (u64::from_le_bytes(inp.b) >> (actual * 8)).to_le_bytes(),
-            });
-            return;
-        }
-        self.input.set(self.line_at((inp.off as usize) + n));
-    }
-
-    #[inline(always)]
-    pub fn prev_char_col(&self, col: Colnr) -> Colnr {
-        if col <= 0 {
-            return 0;
-        }
-        let prev = (col as usize) - 1;
-        let line = self.line.get();
-        let c = self.chunk.get();
-        let rel = prev.wrapping_sub(c.base as usize);
-        if c.slot == line.slot && rel < c.len as usize && c.buf[rel] < 0x80 {
-            return prev as Colnr;
-        }
-        self.prev_char_col_slow(line.slot, prev)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn prev_char_col_slow(&self, slot: u8, prev: usize) -> Colnr {
-        let _ = self.line_at_slow(slot, prev, true);
-        let c = self.chunk.get();
-        let rel = prev.wrapping_sub(c.base as usize);
-        if c.slot == slot && rel < c.len as usize && c.buf[rel] < 0x80 {
-            return prev as Colnr;
-        }
-        LINE_SLOTS.with(|cell| {
-            let slots = cell.borrow();
-            let slice = &slots.line_slots[slot as usize];
-            let max_off = slice.len().saturating_sub(1);
-            let clamped = prev.min(max_off);
-            let head_off = crate::mbyte::utf_head_off_slice(slice, clamped) as usize;
-            clamped.saturating_sub(head_off) as Colnr
-        })
-    }
-
-    #[inline(always)]
-    pub fn input_col(&self) -> Colnr {
-        self.input.get().off() as Colnr
-    }
-    #[inline(always)]
-    pub fn input_off(&self) -> usize {
-        self.input.get().off()
-    }
-}
-
 pub(super) struct RegexpState {
-    pub(super) rex: RegexecState,
     pub(super) regparse_off: std::cell::Cell<usize>,
     pub(super) regnpar: std::cell::Cell<i32>,
     pub(super) wants_nfa: std::cell::Cell<bool>,
@@ -2135,30 +1624,21 @@ pub(super) struct RegexpState {
     pub(super) prev_at_start: std::cell::Cell<i32>,
     pub(super) peekchr_after_slash: std::cell::Cell<i32>,
     pub(super) reg_cpo_lit: std::cell::Cell<i32>,
-    pub(super) rex_in_use: std::cell::Cell<bool>,
-    pub(super) can_f_submatch: std::cell::Cell<bool>,
-    pub(super) rsm: std::cell::Cell<Regsubmatch>,
-    pub(super) reg_startzp: [std::cell::Cell<RegLineSlice>; NSUBEXP],
-    pub(super) reg_endzp: [std::cell::Cell<RegLineSlice>; NSUBEXP],
-    pub(super) reg_startzpos: [std::cell::Cell<Lpos>; NSUBEXP],
-    pub(super) reg_endzpos: [std::cell::Cell<Lpos>; NSUBEXP],
+    /// The match a substitution evaluating a `\=` expression reads with submatch().
+    pub(super) rsm: crate::globals::CloneCell<Option<Regsubmatch>>,
     pub(super) regsub_nesting: std::cell::Cell<usize>,
     pub(super) had_endbrace: [std::cell::Cell<u8>; NSUBEXP],
     pub(super) num_complex_braces: std::cell::Cell<i32>,
     pub(super) regsize: std::cell::Cell<i64>,
     pub(super) reg_toolong: std::cell::Cell<i32>,
     pub(super) bt_reg_parse_depth: std::cell::Cell<i32>,
-    pub(super) brace_min: [std::cell::Cell<i64>; 10],
-    pub(super) brace_max: [std::cell::Cell<i64>; 10],
-    pub(super) brace_count: [std::cell::Cell<i32>; 10],
     pub(super) one_exactly: std::cell::Cell<bool>,
-    pub(super) behind_pos: std::cell::Cell<Regsave>,
     pub(super) nfa_re_flags: std::cell::Cell<i32>,
+    pub(super) nfa_has_zend: std::cell::Cell<bool>,
+    pub(super) nfa_has_backref: std::cell::Cell<bool>,
     pub(super) nfa_reg_parse_depth: std::cell::Cell<i32>,
     pub(super) nstate: std::cell::Cell<i32>,
     pub(super) istate: std::cell::Cell<i32>,
-    pub(super) nfa_endp: std::cell::Cell<Option<SaveSe>>,
-    pub(super) nfa_ll_index: std::cell::Cell<usize>,
     pub(super) regexp_engine: std::cell::Cell<i32>,
     pub(super) reg_do_extmatch: std::cell::Cell<i32>,
     pub(super) re_extmatch_in: crate::globals::CloneCell<Option<std::rc::Rc<RegExtmatch>>>,
@@ -2168,7 +1648,6 @@ pub(super) struct RegexpState {
 impl RegexpState {
     const fn new() -> Self {
         Self {
-            rex: RegexecState::new(),
             regparse_off: std::cell::Cell::new(0),
             regnpar: std::cell::Cell::new(0),
             wants_nfa: std::cell::Cell::new(false),
@@ -2188,30 +1667,20 @@ impl RegexpState {
             prev_at_start: std::cell::Cell::new(0),
             peekchr_after_slash: std::cell::Cell::new(0),
             reg_cpo_lit: std::cell::Cell::new(0),
-            rex_in_use: std::cell::Cell::new(false),
-            can_f_submatch: std::cell::Cell::new(false),
-            rsm: std::cell::Cell::new(Regsubmatch::new()),
-            reg_startzp: [const { std::cell::Cell::new(REG_LINE_NULL) }; NSUBEXP],
-            reg_endzp: [const { std::cell::Cell::new(REG_LINE_NULL) }; NSUBEXP],
-            reg_startzpos: [const { std::cell::Cell::new(Lpos { lnum: 0, col: 0 }) }; NSUBEXP],
-            reg_endzpos: [const { std::cell::Cell::new(Lpos { lnum: 0, col: 0 }) }; NSUBEXP],
+            rsm: crate::globals::CloneCell::new(None),
             regsub_nesting: std::cell::Cell::new(0),
             had_endbrace: [const { std::cell::Cell::new(0) }; NSUBEXP],
             num_complex_braces: std::cell::Cell::new(0),
             regsize: std::cell::Cell::new(0),
             reg_toolong: std::cell::Cell::new(0),
             bt_reg_parse_depth: std::cell::Cell::new(0),
-            brace_min: [const { std::cell::Cell::new(0) }; 10],
-            brace_max: [const { std::cell::Cell::new(0) }; 10],
-            brace_count: [const { std::cell::Cell::new(0) }; 10],
             one_exactly: std::cell::Cell::new(false),
-            behind_pos: std::cell::Cell::new(Regsave::new()),
             nfa_re_flags: std::cell::Cell::new(0),
+            nfa_has_zend: std::cell::Cell::new(false),
+            nfa_has_backref: std::cell::Cell::new(false),
             nfa_reg_parse_depth: std::cell::Cell::new(0),
             nstate: std::cell::Cell::new(0),
             istate: std::cell::Cell::new(0),
-            nfa_endp: std::cell::Cell::new(None),
-            nfa_ll_index: std::cell::Cell::new(0),
             regexp_engine: std::cell::Cell::new(0),
             reg_do_extmatch: std::cell::Cell::new(0),
             re_extmatch_in: crate::globals::CloneCell::new(None),
@@ -2258,14 +1727,8 @@ thread_local! {
     pub(super) static REGPARSE_BASE: std::cell::RefCell<Vec<u8>> = const {
         std::cell::RefCell::new(Vec::new())
     };
-    static LINE_SLOTS: std::cell::RefCell<RegLineSlots> = const {
-        std::cell::RefCell::new(RegLineSlots::new())
-    };
     pub(super) static REG_PREV_SUB: std::cell::RefCell<Option<std::ffi::CString>> = const {
         std::cell::RefCell::new(None)
-    };
-    pub(super) static EVAL_RESULT: [std::cell::RefCell<Option<std::ffi::CString>>; MAX_REGSUB_NESTING] = const {
-        [const { std::cell::RefCell::new(None) }; MAX_REGSUB_NESTING]
     };
     pub(super) static POST_VEC: std::cell::RefCell<Vec<i32>> = const {
         std::cell::RefCell::new(Vec::new())
@@ -2309,6 +1772,10 @@ impl ReSt {
     #[inline(always)]
     pub fn regparse_prev_char(self) {
         RE_STATE.with(RegexpState::regparse_prev_char);
+    }
+    #[inline(always)]
+    pub fn regparse_composing_len(self, char_len: usize) -> usize {
+        RE_STATE.with(|s| s.regparse_composing_len(char_len))
     }
     #[inline(always)]
     pub fn regparse_get_char_class(self) -> i32 {
@@ -2368,11 +1835,6 @@ pub(super) const fn toggle_magic(x: i32) -> i32 {
     } else {
         magic_fn(x)
     }
-}
-
-#[inline(always)]
-pub(super) fn reg_multi() -> bool {
-    !RE_STATE.with(|s| s.rex.has_match.get())
 }
 
 /// Return NOT_MULTI if c is not a "multi" operator.
@@ -2544,14 +2006,19 @@ pub(super) fn get_cpo_flags() {
     });
 }
 
-/// Skip over a `[]` range in a byte slice.
+/// Skip over a `[]` range in a byte slice, reading its items as the backtracking engine's
+/// parser does, so that both engines end the collection at the same `]`.
 pub(super) fn skip_anyof_slice(bytes: &[u8]) -> &[u8] {
     let mut rem = crate::memory::bytes_until_nul(bytes);
     if let Some(rest) = rem.strip_prefix(b"^") {
         rem = rest;
     }
+    // Whether the previous item can start a range. A "-" right after a character class, an
+    // equivalence class, a collating element, "\n" or a range is a plain "-".
+    let mut range_start = false;
     if matches!(rem.first(), Some(b']' | b'-')) {
         rem = &rem[1..];
+        range_start = true;
     }
     while let Some(&b0) = rem.first() {
         if b0 == b']' {
@@ -2560,13 +2027,18 @@ pub(super) fn skip_anyof_slice(bytes: &[u8]) -> &[u8] {
         let l = crate::mbyte::utfc_slice2len(rem);
         if l > 1 {
             rem = &rem[l..];
+            range_start = true;
         } else if b0 == b'-' {
             rem = &rem[1..];
-            if let Some(&b1) = rem.first()
-                && b1 != b']'
-            {
-                let step = crate::mbyte::utfc_slice2len(rem);
-                rem = &rem[step..];
+            if !range_start || matches!(rem, [] | [b']', ..] | [b'\\', b'n', ..]) {
+                range_start = true;
+            } else {
+                // The end of a range is a collating element or one character.
+                if rem[0] != b'[' || get_coll_element(&mut rem) == 0 {
+                    let step = crate::mbyte::utfc_slice2len(rem);
+                    rem = &rem[step..];
+                }
+                range_start = false;
             }
         } else if b0 == b'\\'
             && let Some(&b1) = rem.get(1)
@@ -2575,16 +2047,17 @@ pub(super) fn skip_anyof_slice(bytes: &[u8]) -> &[u8] {
                     && REGEXP_ABBR.to_bytes().contains(&b1)))
         {
             rem = &rem[2..];
+            range_start = b1 != b'n';
         } else if b0 == b'[' {
-            if get_char_class(&mut rem) == CLASS_NONE
+            range_start = get_char_class(&mut rem) == CLASS_NONE
                 && get_equi_class(&mut rem) == 0
-                && get_coll_element(&mut rem) == 0
-                && !rem.is_empty()
-            {
+                && get_coll_element(&mut rem) == 0;
+            if range_start {
                 rem = &rem[1..];
             }
         } else {
             rem = &rem[1..];
+            range_start = true;
         }
     }
     rem
@@ -3107,330 +2580,151 @@ pub(super) fn read_limits(minval: &mut i32, maxval: &mut i32) -> bool {
     true
 }
 
-#[inline(always)]
-pub(super) fn reg_breakcheck() {
-    if !RE_STATE.with(|s| s.rex.reg_nobreak.get()) {
-        fast_breakcheck();
-    }
-}
-
-pub(super) fn reg_iswordc(c: i32) -> bool {
-    RE_STATE.with(|s| crate::charset::vim_iswordc_tab(c, &s.rex.reg_chartab.get()))
-}
-
-#[inline(always)]
-fn reg_getline_bounds(lnum: Linenr, submatch: bool) -> (Linenr, Linenr) {
-    RE_STATE.with(|s| {
-        if submatch {
-            let rsm = s.rsm.get();
-            (rsm.sm_firstlnum + lnum, rsm.sm_maxline)
+impl Regexec<'_> {
+    /// Whether the current position is in the Visual area of the current buffer.
+    pub(super) fn match_visual(&self) -> bool {
+        let wp = if self.reg_win.is_null() {
+            curwin()
         } else {
-            (s.rex.reg_firstlnum.get() + lnum, s.rex.reg_maxline.get())
-        }
-    })
-}
-
-#[inline(always)]
-pub(super) fn reg_with_line<R>(lnum: Linenr, f: impl FnOnce(&[u8]) -> R) -> R {
-    RE_STATE.with(|s| {
-        let firstlnum = s.rex.reg_firstlnum.get() + lnum;
-        let maxline = s.rex.reg_maxline.get();
-        if firstlnum < 1 || lnum > maxline {
-            return f(&[]);
-        }
-        s.rex
-            .with_buf(|buf| crate::memline::with_ml_buf_line(buf, firstlnum, f))
-    })
-}
-
-#[inline(always)]
-pub(super) fn reg_load_line_slice(lnum: Linenr) -> RegLineSlice {
-    RE_STATE.with(|s| {
-        let firstlnum = s.rex.reg_firstlnum.get() + lnum;
-        let maxline = s.rex.reg_maxline.get();
-        if firstlnum < 1 {
-            return REG_LINE_NULL;
-        }
-        if lnum > maxline {
-            return reg_line_from_bytes_with_nul(b"\0");
-        }
-        s.rex.with_buf(|buf| {
-            let fnum = buf.b_fnum.get();
-            let tick = crate::buffer::buf_get_changedtick(buf) as u64;
-            crate::memline::with_ml_buf_bytes_with_nul(buf, firstlnum, |bytes| {
-                reg_line_from_bytes_inner(fnum, tick, firstlnum, bytes, true)
-            })
-        })
-    })
-}
-
-pub(super) fn reg_getline(lnum: Linenr) -> Option<crate::option_vars::RcSlice> {
-    RE_STATE.with(|s| {
-        let firstlnum = s.rex.reg_firstlnum.get() + lnum;
-        if firstlnum < 1 {
-            return None;
-        }
-        if lnum > s.rex.reg_maxline.get() {
-            return Some(crate::option_vars::RcSlice::default());
-        }
-        Some(
-            s.rex
-                .with_buf(|buf| crate::memline::ml_get_buf_slice(buf, firstlnum)),
-        )
-    })
-}
-
-pub(super) fn reg_getline_len(lnum: Linenr) -> Colnr {
-    RE_STATE.with(|s| {
-        let firstlnum = s.rex.reg_firstlnum.get() + lnum;
-        if firstlnum < 1 || lnum > s.rex.reg_maxline.get() {
-            return 0;
-        }
-        s.rex.with_buf(|buf| ml_get_buf_len(buf, firstlnum))
-    })
-}
-
-pub(super) fn reg_prev_class() -> i32 {
-    RE_STATE.with(|s| {
-        let off = s.rex.input_off();
-        if off > 0 {
-            let chartab = s.rex.reg_chartab.get();
-            let prev = off - 1;
-            let c = s.rex.chunk.get();
-            let line = s.rex.line.get();
-            let rel = prev.wrapping_sub(c.base as usize);
-            if c.slot == line.slot && rel < c.len as usize && c.buf[rel] < 0x80 {
-                return mb_get_class_tab(&c.buf[rel..rel + 2], &chartab);
-            }
-            return line.with_raw_bytes(|line_bytes| {
-                let head_off = prev - crate::mbyte::utf_head_off_slice(line_bytes, prev) as usize;
-                mb_get_class_tab(&line_bytes[head_off..], &chartab)
-            });
-        }
-        -1
-    })
-}
-
-pub(super) fn reg_match_visual() -> bool {
-    let reg_win = RE_STATE.with(|s| s.rex.reg_win.get());
-    let wp = if reg_win.is_null() { curwin() } else { reg_win };
-    if RE_STATE.with(|s| s.rex.reg_buf.get()) != workspace_state().curbuf.get()
-        || edit_state().visual_global.start.get().lnum == 0
-        || !reg_multi()
-    {
-        return false;
-    }
-
-    let (top, bot, mode, curswant) = if edit_state().visual_global.active.get() {
-        let (t, b) = if lt(edit_state().visual_global.start.get(), wp.w_cursor.get()) {
-            (edit_state().visual_global.start.get(), wp.w_cursor.get())
-        } else {
-            (wp.w_cursor.get(), edit_state().visual_global.start.get())
+            self.reg_win.clone()
         };
-        (
-            t,
-            b,
-            edit_state().visual_global.mode.get(),
-            wp.w_curswant.get(),
-        )
-    } else {
-        let vis = curbuf().b_visual.get();
-        let (t, mut b) = if lt(vis.vi_start, vis.vi_end) {
-            (vis.vi_start, vis.vi_end)
-        } else {
-            (vis.vi_end, vis.vi_start)
-        };
-        if b.lnum > curbuf().b_ml.ml_line_count.get() {
-            b.lnum = curbuf().b_ml.ml_line_count.get();
-        }
-        (t, b, vis.vi_mode, vis.vi_curswant)
-    };
-
-    let lnum = RE_STATE.with(|s| s.rex.lnum.get()) + RE_STATE.with(|s| s.rex.reg_firstlnum.get());
-    if lnum < top.lnum || lnum > bot.lnum {
-        return false;
-    }
-
-    let col = RE_STATE.with(|s| s.rex.input_col());
-    if mode == b'v' as i32 {
-        if (lnum == top.lnum && col < top.col)
-            || (lnum == bot.lnum
-                && col >= bot.col + Colnr::from(opt_vars().p_sel.first_byte() != b'e'))
+        if self.reg_buf != workspace_state().curbuf.get()
+            || edit_state().visual_global.start.get().lnum == 0
+            || !self.reg_multi()
         {
             return false;
         }
-    } else if mode == CTRL_V_CONST {
-        let mut start: Colnr = 0;
-        let mut end: Colnr = 0;
-        let mut start2: Colnr = 0;
-        let mut end2: Colnr = 0;
-        let mut top_copy = top;
-        let mut bot_copy = bot;
-        getvvcol(
-            &wp,
-            &mut top_copy,
-            Some(&mut start),
-            None,
-            Some(&mut end),
-            0,
-        );
-        getvvcol(
-            &wp,
-            &mut bot_copy,
-            Some(&mut start2),
-            None,
-            Some(&mut end2),
-            0,
-        );
-        if start2 < start {
-            start = start2;
-        }
-        if end2 > end {
-            end = end2;
-        }
-        if top.col == MAXCOL || bot.col == MAXCOL || curswant == MAXCOL {
-            end = MAXCOL;
-        }
 
-        let cur_lnum = RE_STATE.with(|s| s.rex.lnum.get());
-        RE_STATE.with(|s| s.rex.load_line(cur_lnum));
-        RE_STATE.with(|s| {
-            s.rex.input.set(
-                RE_STATE
-                    .with(|s| s.rex.line.get())
-                    .wrapping_add(col as usize),
+        let (top, bot, mode, curswant) = if edit_state().visual_global.active.get() {
+            let (t, b) = if lt(edit_state().visual_global.start.get(), wp.w_cursor.get()) {
+                (edit_state().visual_global.start.get(), wp.w_cursor.get())
+            } else {
+                (wp.w_cursor.get(), edit_state().visual_global.start.get())
+            };
+            (
+                t,
+                b,
+                edit_state().visual_global.mode.get(),
+                wp.w_curswant.get(),
             )
-        });
-
-        let cols = RE_STATE.with(|s| {
-            s.rex.line.get().win_linetabsize(
-                wp.borrow(),
-                s.rex.reg_firstlnum.get() + s.rex.lnum.get(),
-                col,
-            )
-        });
-        if cols < start || cols > end - Colnr::from(opt_vars().p_sel.first_byte() == b'e') {
-            return false;
-        }
-    }
-    true
-}
-
-pub(super) fn prog_magic_wrong() -> bool {
-    if RE_STATE.with(|s| s.rex.bt_magic_wrong.get()) {
-        emsg(tr(E_RE_CORR));
-        return true;
-    }
-    false
-}
-
-pub(super) fn cleanup_subexpr() {
-    if !RE_STATE.with(|s| s.rex.need_clear_subexpr.get()) {
-        return;
-    }
-    if reg_multi() {
-        let uninit_pos = Lpos { lnum: -1, col: -1 };
-        RE_STATE.with(|s| {
-            for i in 0..NSUBEXP {
-                s.rex.rmm_startpos[i].set(uninit_pos);
-                s.rex.rmm_endpos[i].set(uninit_pos);
-            }
-        });
-    } else {
-        RE_STATE.with(|s| {
-            for i in 0..NSUBEXP {
-                s.rex.rm_startp[i].set(REG_LINE_NULL);
-                s.rex.rm_endp[i].set(REG_LINE_NULL);
-            }
-        });
-    }
-    RE_STATE.with(|s| s.rex.need_clear_subexpr.set(false));
-}
-
-pub(super) fn cleanup_zsubexpr() {
-    if !RE_STATE.with(|s| s.rex.need_clear_zsubexpr.get()) {
-        return;
-    }
-    if reg_multi() {
-        let uninit_pos = Lpos { lnum: -1, col: -1 };
-        RE_STATE.with(|s| {
-            for i in 0..NSUBEXP {
-                s.reg_startzpos[i].set(uninit_pos);
-                s.reg_endzpos[i].set(uninit_pos);
-            }
-        });
-    } else {
-        RE_STATE.with(|s| {
-            for i in 0..NSUBEXP {
-                s.reg_startzp[i].set(REG_LINE_NULL);
-                s.reg_endzp[i].set(REG_LINE_NULL);
-            }
-        });
-    }
-    RE_STATE.with(|s| s.rex.need_clear_zsubexpr.set(false));
-}
-
-pub(super) fn reg_nextline() {
-    RE_STATE.with(|s| {
-        let cur_lnum = s.rex.lnum.get() + 1;
-        s.rex.lnum.set(cur_lnum);
-        s.rex.load_line(cur_lnum);
-        s.rex.input.set(s.rex.line.get());
-    });
-    reg_breakcheck();
-}
-
-pub(super) fn match_with_backref(
-    start_lnum: Linenr,
-    start_col: Colnr,
-    end_lnum: Linenr,
-    end_col: Colnr,
-    bytelen: &mut i32,
-) -> RegAction {
-    let mut clnum = start_lnum;
-    let mut ccol = start_col;
-
-    *bytelen = 0;
-    loop {
-        let p_slice = reg_getline(clnum).unwrap();
-        let p_bytes: &[u8] = &p_slice;
-
-        let mut len = if clnum == end_lnum {
-            end_col - ccol
         } else {
-            reg_getline_len(clnum) - ccol
+            let vis = curbuf().b_visual.get();
+            let (t, mut b) = if lt(vis.vi_start, vis.vi_end) {
+                (vis.vi_start, vis.vi_end)
+            } else {
+                (vis.vi_end, vis.vi_start)
+            };
+            if b.lnum > curbuf().b_ml.ml_line_count.get() {
+                b.lnum = curbuf().b_ml.ml_line_count.get();
+            }
+            (t, b, vis.vi_mode, vis.vi_curswant)
         };
 
-        let no_match = RE_STATE.with(|s| {
-            let reg_ic = s.rex.reg_ic.get();
-            s.rex.input.get().with_bytes(|input_bytes| {
-                let sub = p_bytes.get(ccol as usize..).unwrap_or(&[]);
-                (!reg_ic && cstrncmp(sub, input_bytes, &mut len) != 0)
-                    || (reg_ic && mb_strnicmp(sub, input_bytes, len as usize) != 0)
-            })
-        });
-        if no_match {
-            return RegAction::NoMatch;
-        }
-        *bytelen += len;
-        if clnum == end_lnum {
-            break;
-        }
-        if RE_STATE.with(|s| s.rex.lnum.get()) >= RE_STATE.with(|s| s.rex.reg_maxline.get()) {
-            return RegAction::NoMatch;
+        let lnum = self.lnum + self.reg_firstlnum;
+        if lnum < top.lnum || lnum > bot.lnum {
+            return false;
         }
 
-        reg_nextline();
-        *bytelen = 0;
-        clnum += 1;
-        ccol = 0;
-        if input_state().got_int.get() {
-            return RegAction::Fail;
+        let col = self.input_col();
+        if mode == b'v' as i32 {
+            if (lnum == top.lnum && col < top.col)
+                || (lnum == bot.lnum
+                    && col >= bot.col + Colnr::from(opt_vars().p_sel.first_byte() != b'e'))
+            {
+                return false;
+            }
+        } else if mode == CTRL_V_CONST {
+            let mut start: Colnr = 0;
+            let mut end: Colnr = 0;
+            let mut start2: Colnr = 0;
+            let mut end2: Colnr = 0;
+            let mut top_copy = top;
+            let mut bot_copy = bot;
+            getvvcol(
+                &wp,
+                &mut top_copy,
+                Some(&mut start),
+                None,
+                Some(&mut end),
+                0,
+            );
+            getvvcol(
+                &wp,
+                &mut bot_copy,
+                Some(&mut start2),
+                None,
+                Some(&mut end2),
+                0,
+            );
+            if start2 < start {
+                start = start2;
+            }
+            if end2 > end {
+                end = end2;
+            }
+            if top.col == MAXCOL || bot.col == MAXCOL || curswant == MAXCOL {
+                end = MAXCOL;
+            }
+
+            let cols = crate::plines::win_linetabsize_bytes(&wp, lnum, self.line(), col);
+            if cols < start || cols > end - Colnr::from(opt_vars().p_sel.first_byte() == b'e') {
+                return false;
+            }
         }
+        true
     }
-    RegAction::Match
-}
 
+    /// Matches the text from line `start_lnum`, column `start_col` to line `end_lnum`, column
+    /// `end_col` at the current position, for a backreference in buffer lines; `bytelen` is
+    /// set to the length matched in the last line.
+    pub(super) fn match_with_backref(
+        &mut self,
+        start_lnum: Linenr,
+        start_col: Colnr,
+        end_lnum: Linenr,
+        end_col: Colnr,
+        bytelen: &mut i32,
+    ) -> RegAction {
+        let mut clnum = start_lnum;
+        let mut ccol = start_col;
+
+        *bytelen = 0;
+        loop {
+            let line = self
+                .getline(clnum)
+                .expect("a backreference is in a line the match has read");
+            let mut len = if clnum == end_lnum {
+                end_col - ccol
+            } else {
+                self.getline_len(clnum) - ccol
+            };
+
+            let sub = line.bytes().get(ccol as usize..).unwrap_or(&[]);
+            let input = self.rest();
+            if (!self.reg_ic && self.cstrncmp(sub, input, &mut len) != 0)
+                || (self.reg_ic && mb_strnicmp(sub, input, len as usize) != 0)
+            {
+                return RegAction::NoMatch;
+            }
+            *bytelen += len;
+            if clnum == end_lnum {
+                break;
+            }
+            if self.lnum >= self.reg_maxline {
+                return RegAction::NoMatch;
+            }
+
+            self.nextline();
+            *bytelen = 0;
+            clnum += 1;
+            ccol = 0;
+            if input_state().got_int.get() {
+                return RegAction::Fail;
+            }
+        }
+        RegAction::Match
+    }
+}
 pub(super) fn re_mult_next(what: &std::ffi::CStr) -> bool {
     if re_multi_type(peekchr()) == MULTI_MULT {
         semsg!(tr(c"E888: (NFA regexp) cannot repeat %s"), what);
@@ -3453,91 +2747,92 @@ fn mb_decompose(c: i32, c1: &mut i32, c2: &mut i32, c3: &mut i32) {
     }
 }
 
-pub(super) fn cstrncmp(s1: &[u8], s2: &[u8], n: &mut i32) -> i32 {
-    let s1_b = crate::memory::bytes_until_nul(s1);
-    let s2_b = crate::memory::bytes_until_nul(s2);
-    let mut result = if !RE_STATE.with(|s| s.rex.reg_ic.get()) {
-        let max_n = *n as usize;
-        if s1_b.len() < max_n && s1_b.len() == s2_b.len() {
-            s1_b.cmp(s2_b) as i32
-        } else if s1_b.len() < max_n {
-            if s2_b.starts_with(s1_b) {
-                -1
+impl Regexec<'_> {
+    /// Compares at most `*n` bytes of `s1` and `s2`, strings without NUL, ignoring case when
+    /// `reg_ic` is set; on a match ignoring case `*n` is set to the length matched in `s2`. A
+    /// negative `*n` is a huge length, as upstream's conversion to `size_t` makes it.
+    pub(super) fn cstrncmp(&self, s1_b: &[u8], s2_b: &[u8], n: &mut i32) -> i32 {
+        let mut result = if !self.reg_ic {
+            let max_n = *n as usize;
+            if s1_b.len() < max_n && s1_b.len() == s2_b.len() {
+                s1_b.cmp(s2_b) as i32
+            } else if s1_b.len() < max_n {
+                if s2_b.starts_with(s1_b) {
+                    -1
+                } else {
+                    s1_b.cmp(&s2_b[..s1_b.len().min(s2_b.len())]) as i32
+                }
+            } else if s2_b.len() < max_n {
+                if s1_b.starts_with(s2_b) {
+                    1
+                } else {
+                    s1_b[..s2_b.len()].cmp(s2_b) as i32
+                }
             } else {
-                s1_b.cmp(&s2_b[..s1_b.len().min(s2_b.len())]) as i32
-            }
-        } else if s2_b.len() < max_n {
-            if s1_b.starts_with(s2_b) {
-                1
-            } else {
-                s1_b[..s2_b.len()].cmp(s2_b) as i32
+                s1_b[..max_n].cmp(&s2_b[..max_n]) as i32
             }
         } else {
-            s1_b[..max_n].cmp(&s2_b[..max_n]) as i32
-        }
-    } else {
-        let mut rem1 = s1_b;
-        let mut n2: i32 = 0;
-        let mut n1 = *n;
-        while n1 > 0 && !rem1.is_empty() {
-            let step = crate::mbyte::utf_slice2len(rem1);
-            n1 -= step as i32;
-            rem1 = &rem1[step..];
-            n2 += 1;
-        }
-        let mut rem2 = s2_b;
-        while n2 > 0 && !rem2.is_empty() {
-            n2 -= 1;
-            let step = crate::mbyte::utf_slice2len(rem2);
-            rem2 = &rem2[step..];
-        }
-        n2 = (s2_b.len() - rem2.len()) as i32;
-        let r = utf_strnicmp(s1_b, s2_b, *n as usize, n2 as usize);
-        if r == 0 {
-            *n = n2;
-        }
-        r
-    };
+            let mut rem1 = s1_b;
+            let mut n2: i32 = 0;
+            let mut n1 = *n;
+            while n1 > 0 && !rem1.is_empty() {
+                let step = crate::mbyte::utf_slice2len(rem1);
+                n1 -= step as i32;
+                rem1 = &rem1[step..];
+                n2 += 1;
+            }
+            let mut rem2 = s2_b;
+            while n2 > 0 && !rem2.is_empty() {
+                n2 -= 1;
+                let step = crate::mbyte::utf_slice2len(rem2);
+                rem2 = &rem2[step..];
+            }
+            n2 = (s2_b.len() - rem2.len()) as i32;
+            let r = utf_strnicmp(s1_b, s2_b, *n as usize, n2 as usize);
+            if r == 0 {
+                *n = n2;
+            }
+            r
+        };
 
-    if result != 0 && RE_STATE.with(|s| s.rex.reg_icombine.get()) {
-        let mut rem1 = s1_b;
-        let mut rem2 = s2_b;
-        let mut c1: i32 = 0;
-        let mut c2: i32 = 0;
-        let mut c11: i32 = 0;
-        let mut c12: i32 = 0;
-        let mut junk: i32 = 0;
-        let mut junk2: i32 = 0;
+        if result != 0 && self.reg_icombine {
+            let mut rem1 = s1_b;
+            let mut rem2 = s2_b;
+            let mut c1: i32 = 0;
+            let mut c2: i32 = 0;
+            let mut c11: i32 = 0;
+            let mut c12: i32 = 0;
+            let mut junk: i32 = 0;
+            let mut junk2: i32 = 0;
 
-        while ((s1_b.len() - rem1.len()) as i32) < *n {
-            c1 = mb_ptr2char_adv(&mut rem1);
-            c2 = mb_ptr2char_adv(&mut rem2);
+            // Both strings can end before "*n" bytes, and neither advances past its end.
+            while ((s1_b.len() - rem1.len()) as i32) < *n && !(rem1.is_empty() && rem2.is_empty()) {
+                c1 = mb_ptr2char_adv(&mut rem1);
+                c2 = mb_ptr2char_adv(&mut rem2);
 
-            if c1 != c2 && (!RE_STATE.with(|s| s.rex.reg_ic.get()) || utf_fold(c1) != utf_fold(c2))
-            {
-                mb_decompose(c1, &mut c11, &mut junk, &mut junk2);
-                mb_decompose(c2, &mut c12, &mut junk, &mut junk2);
-                c1 = c11;
-                c2 = c12;
-                if c11 != c12
-                    && (!RE_STATE.with(|s| s.rex.reg_ic.get()) || utf_fold(c11) != utf_fold(c12))
-                {
-                    break;
+                if c1 != c2 && (!self.reg_ic || utf_fold(c1) != utf_fold(c2)) {
+                    mb_decompose(c1, &mut c11, &mut junk, &mut junk2);
+                    mb_decompose(c2, &mut c12, &mut junk, &mut junk2);
+                    c1 = c11;
+                    c2 = c12;
+                    if c11 != c12 && (!self.reg_ic || utf_fold(c11) != utf_fold(c12)) {
+                        break;
+                    }
                 }
             }
+            result = c2 - c1;
+            if result == 0 {
+                *n = (s2_b.len() - rem2.len()) as i32;
+            }
         }
-        result = c2 - c1;
-        if result == 0 {
-            *n = (s2_b.len() - rem2.len()) as i32;
-        }
+
+        result
     }
 
-    result
-}
-
-#[inline(always)]
-pub(super) fn cstrchr(s_bytes: &[u8], c: i32) -> Option<usize> {
-    cstrchr_ic(s_bytes, c, RE_STATE.with(|s| s.rex.reg_ic.get()))
+    #[inline(always)]
+    pub(super) fn cstrchr(&self, s_bytes: &[u8], c: i32) -> Option<usize> {
+        cstrchr_ic(s_bytes, c, self.reg_ic)
+    }
 }
 
 #[inline(always)]
@@ -3561,23 +2856,20 @@ pub(crate) fn cstrchr_ic(s_bytes: &[u8], c: i32, reg_ic: bool) -> Option<usize> 
 
     let mut idx = 0usize;
     if c < 0x80 {
-        let cu = c as u8;
-        let ccu = cc as u8;
-        while idx < s_bytes.len() {
+        // Skip to either case of the letter, or to a character from 0x80 that may fold to it.
+        let (cu, ccu) = (c as u8, cc as u8);
+        while let Some(off) = crate::strings::find_pair_or_non_ascii(cu, ccu, &s_bytes[idx..]) {
+            idx += off;
             let b0 = s_bytes[idx];
             if b0 < 0x80 {
-                if b0 == cu || b0 == ccu {
-                    return Some(idx);
-                }
-                idx += 1;
-            } else {
-                let rem = &s_bytes[idx..];
-                let uc = crate::mbyte::utf_slice2char(rem);
-                if (uc < 0x80 || uc != i32::from(b0)) && utf_fold(uc) == lc {
-                    return Some(idx);
-                }
-                idx += crate::mbyte::utfc_slice2len(rem);
+                return Some(idx);
             }
+            let rem = &s_bytes[idx..];
+            let uc = crate::mbyte::utf_slice2char(rem);
+            if (uc < 0x80 || uc != i32::from(b0)) && utf_fold(uc) == lc {
+                return Some(idx);
+            }
+            idx += crate::mbyte::utfc_slice2len(rem);
         }
         return None;
     }
@@ -3688,348 +2980,333 @@ pub(crate) fn fill_submatch_list(
     let listarg = &mut argv[argskip as usize];
     tv_list_init_static10(&listarg.value.list());
 
+    let groups: [Option<std::ffi::CString>; NSUBEXP] = match RE_STATE.with(|s| s.rsm.get()) {
+        Some(Regsubmatch::Text(m)) => std::array::from_fn(|i| {
+            m.group(i)
+                .map(|t| cstring_from_bytes(t).unwrap_or_default())
+        }),
+        _ => Default::default(),
+    };
     let mut li = listarg.value.list().lv_first.get();
-    for i in 0..10 {
-        let s = RE_STATE.with(|s| s.rsm.get()).sm_startp[i];
-        let e = RE_STATE.with(|s| s.rsm.get()).sm_endp[i];
-        if s.is_null() || e.is_null() {
-            tv_set_string(&mut li.tv_mut(), None);
-        } else {
-            let cs = s.span_to_cstring(e).unwrap_or_default();
-
-            tv_set_string(&mut li.tv_mut(), Some(cs.as_c_str()));
-        }
-
+    for group in groups {
+        tv_set_string(&mut li.tv_mut(), group.as_deref());
         li = li.li_next.get();
     }
     argskip + 1
 }
 
-pub fn vim_regsub(
-    rmp: &mut Regmatch,
-    source: &[u8],
-    expr: Option<&TypVal>,
-    dest: &mut [u8],
-    flags: i32,
-) -> i32 {
-    let mut rex_save = Regexec::new();
-    let rex_in_use_save = RE_STATE.with(|s| s.rex_in_use.get());
-
-    if RE_STATE.with(|s| s.rex_in_use.get()) {
-        rex_save = RE_STATE.with(|s| s.rex.snapshot());
-    }
-    RE_STATE.with(|s| s.rex_in_use.set(true));
-
-    RE_STATE.with(|s| {
-        s.rex.load_match(rmp);
-        s.rex.bt_magic_wrong.set(rmp.regprog.bt_magic_wrong());
-    });
-    RE_STATE.with(|s| s.rex.reg_maxline.set(0));
-    RE_STATE.with(|s| s.rex.set_buf(workspace_state().curbuf.get()));
-    RE_STATE.with(|s| s.rex.reg_line_lbr.set(true));
-    let result = vim_regsub_both(Some(source), expr, dest, flags);
-
-    RE_STATE.with(|s| s.rex_in_use.set(rex_in_use_save));
-    if RE_STATE.with(|s| s.rex_in_use.get()) {
-        RE_STATE.with(|s| s.rex.restore(&rex_save));
-    }
-
-    result
+/// A match that a substitution copies groups from.
+enum SubMatch<'a> {
+    /// A match in `subject`, a string without its NUL.
+    Text {
+        subject: &'a [u8],
+        rmp: &'a Regmatch,
+    },
+    /// A match in lines of a buffer.
+    Lines(&'a SubmatchLines),
 }
 
+/// Gives an error and returns true when `prog` is a damaged backtracking program.
+fn prog_magic_wrong(prog: &Regprog) -> bool {
+    if prog.bt_magic_wrong() {
+        emsg(tr(E_RE_CORR));
+        return true;
+    }
+    false
+}
+
+/// Appends character `c` to `out`, encoded in UTF-8.
+fn push_char(out: &mut Vec<u8>, c: i32) {
+    let mut bytes = [0u8; crate::change::MB_MAXCHAR];
+    let len = crate::mbyte::utf_char2slice(c, &mut bytes);
+    out.extend_from_slice(&bytes[..len]);
+}
+
+/// Appends to `out` what `source` substitutes for the match `rmp` found in `subject`, the string
+/// that was matched, without its NUL. With `expr`, or when `source` starts with "\=", that
+/// expression gives the text. Returns false when the substitution fails, after giving an error.
+#[must_use]
+pub fn vim_regsub(
+    rmp: &Regmatch,
+    subject: &[u8],
+    source: &[u8],
+    expr: Option<&TypVal>,
+    flags: i32,
+    out: &mut Vec<u8>,
+) -> bool {
+    !prog_magic_wrong(&rmp.regprog)
+        && vim_regsub_both(&SubMatch::Text { subject, rmp }, source, expr, flags, out)
+}
+
+/// Like [`vim_regsub`], for the match `rmp` found in the current buffer from line `lnum`.
+#[must_use]
 pub fn vim_regsub_multi(
-    rmp: &mut Regmmatch,
+    rmp: &Regmmatch,
     lnum: Linenr,
     source: &[u8],
-    dest: &mut [u8],
     flags: i32,
-) -> i32 {
-    let mut rex_save = Regexec::new();
-    let rex_in_use_save = RE_STATE.with(|s| s.rex_in_use.get());
-
-    if RE_STATE.with(|s| s.rex_in_use.get()) {
-        rex_save = RE_STATE.with(|s| s.rex.snapshot());
+    out: &mut Vec<u8>,
+) -> bool {
+    if prog_magic_wrong(&rmp.regprog) {
+        return false;
     }
-    RE_STATE.with(|s| s.rex_in_use.set(true));
-
-    RE_STATE.with(|s| {
-        s.rex.load_mmatch(rmp);
-        s.rex.bt_magic_wrong.set(rmp.regprog.bt_magic_wrong());
-    });
-    RE_STATE.with(|s| s.rex.set_buf(workspace_state().curbuf.get()));
-    RE_STATE.with(|s| s.rex.reg_firstlnum.set(lnum));
-    RE_STATE.with(|s| {
-        s.rex
-            .reg_maxline
-            .set(curbuf().b_ml.ml_line_count.get() - lnum)
-    });
-    RE_STATE.with(|s| s.rex.reg_line_lbr.set(false));
-    let result = vim_regsub_both(Some(source), None, dest, flags);
-
-    RE_STATE.with(|s| s.rex_in_use.set(rex_in_use_save));
-    if RE_STATE.with(|s| s.rex_in_use.get()) {
-        RE_STATE.with(|s| s.rex.restore(&rex_save));
-    }
-
-    result
+    let buf = curbuf();
+    let maxline = buf.b_ml.ml_line_count.get() - lnum;
+    let lines = SubmatchLines {
+        buf,
+        firstlnum: lnum,
+        maxline,
+        startpos: rmp.startpos,
+        endpos: rmp.endpos,
+    };
+    vim_regsub_both(&SubMatch::Lines(&lines), source, None, flags, out)
 }
 
+/// Appends to `out` what `source`, or the expression `expr`, substitutes for the match `m`.
+/// Returns false when the substitution fails, after giving an error.
 fn vim_regsub_both(
-    source: Option<&[u8]>,
+    m: &SubMatch<'_>,
+    source: &[u8],
     expr: Option<&TypVal>,
-    dest: &mut [u8],
     flags: i32,
-) -> i32 {
-    let mut no: i32 = -1;
-    let mut func_all: Option<CaseConv> = None;
-    let mut func_one: Option<CaseConv> = None;
-    let mut clnum: Linenr = 0;
-    let mut len: i32 = 0;
-    let copy = (flags & REGSUB_COPY) != 0;
-
-    if source.is_none() && expr.is_none() {
-        emsg(tr(E_NULL));
-        return 0;
-    }
-    if prog_magic_wrong() {
-        return 0;
-    }
+    out: &mut Vec<u8>,
+) -> bool {
     if RE_STATE.with(|s| s.regsub_nesting.get()) == MAX_REGSUB_NESTING {
         emsg(tr(E_SUBSTITUTE_NESTING_TOO_DEEP));
-        return 0;
+        return false;
     }
-    let nested = RE_STATE.with(|s| s.regsub_nesting.get());
-    let max_dst = dest.len();
-    let mut dest_slice = copy.then_some(dest);
-    let mut dst_off = 0usize;
+    let source = crate::memory::bytes_until_nul(source);
 
-    let src_opt = source.map(crate::memory::bytes_until_nul);
-    if expr.is_some() || src_opt.is_some_and(|s| s.starts_with(b"\\=")) {
-        if copy {
-            EVAL_RESULT.with(|er| {
-                let mut slot = er[nested].borrow_mut();
-                if let Some(ref eval_cstr) = *slot {
-                    let eval_bytes = eval_cstr.to_bytes_with_nul();
-                    let eval_len = eval_bytes.len() - 1;
-                    if eval_len < max_dst {
-                        if let Some(ref mut out) = dest_slice {
-                            out[..eval_bytes.len()].copy_from_slice(eval_bytes);
-                        }
-                        dst_off += eval_len;
-                        *slot = None;
-                    }
-                }
-            });
+    // When the substitute part starts with "\=" evaluate it as an expression.
+    if expr.is_some() || source.starts_with(b"\\=") {
+        // The expression may contain substitute(), which calls us recursively. Make sure
+        // submatch() gets the text from the first level.
+        let rsm_save = RE_STATE.with(|s| s.rsm.replace(Some(Regsubmatch::of(m))));
+        RE_STATE.with(|s| s.regsub_nesting.set(s.regsub_nesting.get() + 1));
+
+        let result = if let Some(expr) = expr {
+            let mut argv: [TypVal; 2] = [const { TypVal::new() }; 2];
+            let mut rettv: TypVal = TypVal::new();
+            let match_list_id = tv_list_alloc_static();
+
+            rettv.value = crate::eval::typval::TvValue::NULL_STRING;
+
+            argv[0].value = crate::eval::typval::TvValue::List(match_list_id.clone());
+            let mut funcexe = Funcexe {
+                fe_fill_submatch: true,
+                fe_firstline: 0,
+                fe_lastline: 0,
+                fe_doesrange: false,
+                fe_evaluate: true,
+                fe_partial: crate::eval::typval::PartialId::NULL,
+                fe_selfdict: crate::eval::typval::DictId::NULL,
+                fe_basetv: None,
+                fe_found_var: false,
+            };
+            if expr.var_type() == VarType::VarFunc {
+                let s_bytes = expr.value.string_bytes();
+                call_func(s_bytes, -1, &mut rettv, 1, &mut argv, &mut funcexe);
+            } else if expr.var_type() == VarType::VarPartial {
+                let partial = expr.value.partial();
+                let s = partial_name(partial.opt());
+                funcexe.fe_partial = partial.clone();
+                call_func(s.to_bytes(), -1, &mut rettv, 1, &mut argv, &mut funcexe);
+            }
+            // Something failed when the result is unknown; no need to give another error.
+            let result = if rettv.var_type() == VarType::VarUnknown {
+                None
+            } else {
+                let mut buf = [0u8; NUMBUFLEN];
+                tv_get_string_buf_chk(&rettv, &mut buf).map(CStr::to_owned)
+            };
+            tv_clear(&mut rettv);
+            if let Some(match_list) = match_list_id.opt() {
+                tv_list_free_contents(match_list);
+                unref_var_list(match_list);
+            }
+            result
         } else {
-            let prev_can_f_submatch = RE_STATE.with(|s| s.can_f_submatch.get());
-            let mut rsm_save = Regsubmatch::new();
+            eval_to_string(source.get(2..).unwrap_or(&[]), true, false)
+        };
+        RE_STATE.with(|s| s.regsub_nesting.set(s.regsub_nesting.get() - 1));
 
-            EVAL_RESULT.with(|er| *er[nested].borrow_mut() = None);
-
-            if RE_STATE.with(|s| s.can_f_submatch.get()) {
-                rsm_save = RE_STATE.with(|s| s.rsm.get());
-            }
-            RE_STATE.with(|s| s.can_f_submatch.set(true));
-            RE_STATE.with(|s| {
-                s.rsm.set(Regsubmatch {
-                    sm_has_match: s.rex.has_match.get(),
-                    sm_startp: s.rex.startp_arr(),
-                    sm_endp: s.rex.endp_arr(),
-                    sm_startpos: s.rex.startpos_arr(),
-                    sm_endpos: s.rex.endpos_arr(),
-                    sm_firstlnum: s.rex.reg_firstlnum.get(),
-                    sm_maxline: s.rex.reg_maxline.get(),
-                    sm_line_lbr: i32::from(s.rex.reg_line_lbr.get()),
-                });
-            });
-
-            RE_STATE.with(|s| s.regsub_nesting.set(s.regsub_nesting.get() + (1)));
-
-            if let Some(expr) = expr {
-                let mut argv: [TypVal; 2] = [const { TypVal::new() }; 2];
-                let mut rettv: TypVal = TypVal::new();
-                let match_list_id = tv_list_alloc_static();
-
-                rettv.value = crate::eval::typval::TvValue::NULL_STRING;
-
-                argv[0].value = crate::eval::typval::TvValue::List(match_list_id.clone());
-                let mut funcexe = Funcexe {
-                    fe_fill_submatch: true,
-                    fe_firstline: 0,
-                    fe_lastline: 0,
-                    fe_doesrange: false,
-                    fe_evaluate: true,
-                    fe_partial: crate::eval::typval::PartialId::NULL,
-                    fe_selfdict: crate::eval::typval::DictId::NULL,
-                    fe_basetv: None,
-                    fe_found_var: false,
-                };
-                if expr.var_type() == VarType::VarFunc {
-                    let s_bytes = expr.value.string_bytes();
-                    call_func(s_bytes, -1, &mut rettv, 1, &mut argv, &mut funcexe);
-                } else if expr.var_type() == VarType::VarPartial {
-                    let partial = expr.value.partial();
-                    let s = partial_name(partial.opt());
-                    funcexe.fe_partial = partial.clone();
-                    call_func(s.to_bytes(), -1, &mut rettv, 1, &mut argv, &mut funcexe);
-                }
-                if rettv.var_type() == VarType::VarUnknown {
-                    EVAL_RESULT.with(|er| *er[nested].borrow_mut() = None);
-                } else {
-                    let mut buf = [0u8; NUMBUFLEN];
-                    if let Some(s) = tv_get_string_buf_chk(&rettv, &mut buf) {
-                        let owned = s.to_owned();
-                        EVAL_RESULT.with(|er| *er[nested].borrow_mut() = Some(owned));
+        if let Some(result) = result {
+            // A NL becomes a line break in buffer lines: change it to CR, also after a
+            // backslash, so that this works:
+            //   :s/abc\\\ndef/\="aaa\\\nbbb"/  on text:
+            //   abc\
+            //   def
+            let line_lbr = matches!(m, SubMatch::Text { .. });
+            let mut bytes = result.into_bytes();
+            let mut had_backslash = false;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == NL as u8 && !line_lbr {
+                    bytes[i] = CAR as u8;
+                } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    if bytes[i] == NL as u8 && !line_lbr {
+                        bytes[i] = CAR as u8;
                     }
+                    had_backslash = true;
                 }
-                tv_clear(&mut rettv);
-                if let Some(match_list) = match_list_id.opt() {
-                    tv_list_free_contents(match_list);
-                    unref_var_list(match_list);
-                }
-            } else if let Some(src) = src_opt {
-                let val = eval_to_string(src.get(2..).unwrap_or(&[]), true, false);
-                EVAL_RESULT.with(|er| *er[nested].borrow_mut() = val);
+                i += crate::mbyte::utfc_slice2len(&bytes[i..]);
             }
-            RE_STATE.with(|s| s.regsub_nesting.set(s.regsub_nesting.get() - (1)));
-
-            let eval_cstr_opt = EVAL_RESULT.with(|er| er[nested].borrow_mut().take());
-            if let Some(eval_cstr) = eval_cstr_opt {
-                let mut eval_bytes = eval_cstr.into_bytes_with_nul();
-                let mut had_backslash = false;
-                let eval_len = eval_bytes.len().saturating_sub(1);
-                let mut s_idx = 0usize;
-                while s_idx < eval_len {
-                    if eval_bytes[s_idx] == NL as u8
-                        && RE_STATE.with(|s| s.rsm.get()).sm_line_lbr == 0
-                    {
-                        eval_bytes[s_idx] = CAR as u8;
-                    } else if eval_bytes[s_idx] == b'\\' && s_idx + 1 < eval_len {
-                        s_idx += 1;
-                        if eval_bytes[s_idx] == NL as u8
-                            && RE_STATE.with(|s| s.rsm.get()).sm_line_lbr == 0
-                        {
-                            eval_bytes[s_idx] = CAR as u8;
-                        }
-                        had_backslash = true;
-                    }
-                    s_idx += crate::mbyte::utfc_slice2len(&eval_bytes[s_idx..eval_len]);
-                }
-                let final_cstr = if had_backslash && (flags & REGSUB_BACKSLASH) != 0 {
-                    vim_strsave_escaped(&eval_bytes, b"\\")
-                } else {
-                    CStr::from_bytes_with_nul(&eval_bytes)
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                dst_off += final_cstr.to_bytes().len();
-                EVAL_RESULT.with(|er| *er[nested].borrow_mut() = Some(final_cstr));
-            }
-
-            RE_STATE.with(|s| s.can_f_submatch.set(prev_can_f_submatch));
-            if RE_STATE.with(|s| s.can_f_submatch.get()) {
-                RE_STATE.with(|s| s.rsm.set(rsm_save));
+            if had_backslash && (flags & REGSUB_BACKSLASH) != 0 {
+                // Backslashes will be consumed, need to double them.
+                out.extend_from_slice(vim_strsave_escaped(&bytes, b"\\").to_bytes());
+            } else {
+                out.extend_from_slice(&bytes);
             }
         }
-    } else if let Some(src_bytes) = src_opt {
-        let mut idx = 0usize;
-        while idx < src_bytes.len() {
-            let mut c = src_bytes[idx] as i32;
-            idx += 1;
-            if c == b'&' as i32 && (flags & REGSUB_MAGIC) != 0 {
-                no = 0;
-            } else if c == b'\\' as i32
-                && let Some(&next_b) = src_bytes.get(idx)
-            {
-                if next_b == b'&' && (flags & REGSUB_MAGIC) == 0 {
-                    idx += 1;
-                    no = 0;
-                } else if next_b.is_ascii_digit() {
-                    no = (next_b - b'0') as i32;
-                    idx += 1;
-                } else if matches!(next_b, b'u' | b'U' | b'l' | b'L' | b'e' | b'E') {
-                    idx += 1;
-                    match next_b {
-                        b'u' => {
-                            func_one = Some(CaseConv::Upper);
-                            continue;
-                        }
-                        b'U' => {
-                            func_all = Some(CaseConv::Upper);
-                            continue;
-                        }
-                        b'l' => {
-                            func_one = Some(CaseConv::Lower);
-                            continue;
-                        }
-                        b'L' => {
-                            func_all = Some(CaseConv::Lower);
-                            continue;
-                        }
-                        b'e' | b'E' => {
-                            func_one = None;
-                            func_all = None;
-                            continue;
-                        }
-                        _ => {}
+
+        RE_STATE.with(|s| s.rsm.set(rsm_save));
+        return true;
+    }
+
+    let mut func_all: Option<CaseConv> = None;
+    let mut func_one: Option<CaseConv> = None;
+    let mut idx = 0usize;
+    while idx < source.len() {
+        let mut c = i32::from(source[idx]);
+        idx += 1;
+        let mut no: Option<usize> = None;
+        if c == i32::from(b'&') && (flags & REGSUB_MAGIC) != 0 {
+            no = Some(0);
+        } else if c == i32::from(b'\\')
+            && let Some(&next) = source.get(idx)
+        {
+            if next == b'&' && (flags & REGSUB_MAGIC) == 0 {
+                idx += 1;
+                no = Some(0);
+            } else if next.is_ascii_digit() {
+                no = Some(usize::from(next - b'0'));
+                idx += 1;
+            } else if matches!(next, b'u' | b'U' | b'l' | b'L' | b'e' | b'E') {
+                idx += 1;
+                match next {
+                    b'u' => func_one = Some(CaseConv::Upper),
+                    b'U' => func_all = Some(CaseConv::Upper),
+                    b'l' => func_one = Some(CaseConv::Lower),
+                    b'L' => func_all = Some(CaseConv::Lower),
+                    _ => {
+                        func_one = None;
+                        func_all = None;
                     }
                 }
+                continue;
             }
-            if no < 0 {
-                if c == i32::from(K_SPECIAL) && idx + 2 <= src_bytes.len() {
-                    if let Some(ref mut out) = dest_slice {
-                        if dst_off + 3 > max_dst {
-                            iemsg(c"vim_regsub_both(): not enough space");
-                            return 0;
+        }
+
+        let Some(no) = no else {
+            // An ordinary character.
+            if c == i32::from(K_SPECIAL) && idx + 2 <= source.len() {
+                // Copy a special key as-is.
+                out.extend_from_slice(&source[idx - 1..idx + 2]);
+                idx += 2;
+                continue;
+            }
+            if c == i32::from(b'\\')
+                && let Some(&next) = source.get(idx)
+            {
+                idx += 1;
+                c = match next {
+                    b'r' => CAR,
+                    b'n' => NL,
+                    b't' => TAB,
+                    b'b' => CTRL_H_CONST,
+                    _ => {
+                        // With REGSUB_BACKSLASH the backslash is removed later; it can be used
+                        // to insert a literal CR.
+                        if (flags & REGSUB_BACKSLASH) != 0 {
+                            out.push(b'\\');
                         }
-                        out[dst_off] = c as u8;
-                        out[dst_off + 1] = src_bytes[idx];
-                        out[dst_off + 2] = src_bytes[idx + 1];
+                        crate::mbyte::utf_slice2char(&source[idx - 1..])
                     }
-                    dst_off += 3;
-                    idx += 2;
+                };
+            } else {
+                c = crate::mbyte::utf_slice2char(&source[idx - 1..]);
+            }
+
+            let cc = if let Some(f) = func_one.take() {
+                f.apply(c)
+            } else if let Some(f) = func_all {
+                f.apply(c)
+            } else {
+                c
+            };
+            push_char(out, cc);
+
+            // Copy composing characters after it as-is.
+            let cur = &source[idx - 1..];
+            let totlen = crate::mbyte::utfc_slice2len(cur);
+            let clen = crate::mbyte::utf_slice2len(cur);
+            if clen < totlen {
+                out.extend_from_slice(&cur[clen..totlen]);
+            }
+            idx += totlen - 1;
+            continue;
+        };
+
+        // Copy the text group `no` matched: its first line, where it starts in it, and how many
+        // bytes of the line it covers; in buffer lines also where it ends.
+        let (mut line, mut pos, mut len, multi) = match m {
+            SubMatch::Text { subject, rmp } => {
+                let (Some(start), Some(end)) = (rmp.startp[no], rmp.endp[no]) else {
                     continue;
-                }
-
-                if c == b'\\' as i32
-                    && let Some(&next_b) = src_bytes.get(idx)
-                {
-                    match next_b {
-                        b'r' => {
-                            c = CAR;
-                            idx += 1;
-                        }
-                        b'n' => {
-                            c = NL;
-                            idx += 1;
-                        }
-                        b't' => {
-                            c = TAB;
-                            idx += 1;
-                        }
-                        b'b' => {
-                            c = CTRL_H_CONST;
-                            idx += 1;
-                        }
-                        _ => {
-                            if (flags & REGSUB_BACKSLASH) != 0 {
-                                if let Some(ref mut out) = dest_slice {
-                                    if dst_off + 1 > max_dst {
-                                        iemsg(c"vim_regsub_both(): not enough space");
-                                        return 0;
-                                    }
-                                    out[dst_off] = b'\\';
-                                }
-                                dst_off += 1;
-                            }
-                            c = next_b as i32;
-                            idx += 1;
-                        }
-                    }
+                };
+                let len = end.saturating_sub(start) as Colnr;
+                (RegLine::Str(subject), start, len, None)
+            }
+            SubMatch::Lines(lines) => {
+                let (Some(start), Some(end)) = (lines.startpos[no], lines.endpos[no]) else {
+                    continue;
+                };
+                let Some(line) = lines.getline(start.lnum) else {
+                    continue;
+                };
+                let line_end = if end.lnum == start.lnum {
+                    end.col
                 } else {
-                    c = crate::mbyte::utf_slice2char(&src_bytes[idx - 1..]);
+                    line.bytes().len() as Colnr
+                };
+                let multi = Some((lines, start.lnum, end));
+                (line, start.col as usize, line_end - start.col, multi)
+            }
+        };
+        let mut clnum = multi.map_or(0, |(_, lnum, _)| lnum);
+        loop {
+            if len == 0 {
+                // A group in buffer lines continues in the next line, after a line break.
+                let Some((lines, _, end)) = multi else {
+                    break;
+                };
+                if end.lnum == clnum {
+                    break;
                 }
-
+                out.push(CAR as u8);
+                clnum += 1;
+                line = lines.getline(clnum).unwrap_or_default();
+                pos = 0;
+                len = if end.lnum == clnum {
+                    end.col
+                } else {
+                    line.bytes().len() as Colnr
+                };
+                continue;
+            }
+            let s = line.bytes().get(pos..).unwrap_or(&[]);
+            let Some(&b0) = s.first() else {
+                // The text is shorter than the match: keep what has been copied.
+                iemsg(tr(E_RE_DAMG));
+                return true;
+            };
+            if (flags & REGSUB_BACKSLASH) != 0 && (b0 == CAR as u8 || b0 == b'\\') {
+                // Put a backslash before a CR, or it becomes a line break, and double a
+                // backslash, as backslashes are halved later.
+                out.extend_from_slice(&[b'\\', b0]);
+            } else {
+                c = utf_ptr2char(s);
                 let cc = if let Some(f) = func_one.take() {
                     f.apply(c)
                 } else if let Some(f) = func_all {
@@ -4037,297 +3314,103 @@ fn vim_regsub_both(
                 } else {
                     c
                 };
-
-                let cur_slice = &src_bytes[idx - 1..];
-                let totlen = crate::mbyte::utfc_slice2len(cur_slice);
-                let charlen = utf_char2len(cc) as usize;
-
-                if let Some(ref mut out) = dest_slice {
-                    if dst_off + charlen > max_dst {
-                        iemsg(c"vim_regsub_both(): not enough space");
-                        return 0;
-                    }
-                    crate::mbyte::utf_char2slice(cc, &mut out[dst_off..]);
-                }
-                dst_off = (dst_off + charlen).wrapping_sub(1);
-                let clen = crate::mbyte::utf_slice2len(cur_slice);
-
-                if clen < totlen {
-                    let extra_len = totlen - clen;
-                    if let Some(ref mut out) = dest_slice {
-                        if dst_off + extra_len > max_dst {
-                            iemsg(c"vim_regsub_both(): not enough space");
-                            return 0;
-                        }
-                        out[dst_off + 1..dst_off + 1 + extra_len]
-                            .copy_from_slice(&cur_slice[clen..totlen]);
-                    }
-                    dst_off += extra_len;
-                }
-                idx += totlen - 1;
-                dst_off = dst_off.wrapping_add(1);
-            } else {
-                let mut s: RegLineSlice;
-                if reg_multi() {
-                    let spos = RE_STATE.with(|s| s.rex.rmm_startpos[no as usize].get());
-                    let epos = RE_STATE.with(|s| s.rex.rmm_endpos[no as usize].get());
-                    clnum = spos.lnum;
-                    if clnum < 0 || epos.lnum < 0 {
-                        s = REG_LINE_NULL;
-                    } else {
-                        let line_ptr = reg_load_line_slice(clnum);
-                        s = line_ptr.wrapping_add(spos.col as usize);
-                        if epos.lnum == clnum {
-                            len = epos.col - spos.col;
-                        } else {
-                            len = reg_getline_len(clnum) - spos.col;
-                        }
-                    }
-                } else {
-                    let start_no = RE_STATE.with(|s| s.rex.rm_startp[no as usize].get());
-                    let end_no = RE_STATE.with(|s| s.rex.rm_endp[no as usize].get());
-                    if start_no.is_null() || end_no.is_null() {
-                        s = REG_LINE_NULL;
-                    } else {
-                        s = start_no;
-                        len = end_no.offset_from(start_no) as i32;
-                    }
-                }
-                if !s.is_null() {
-                    loop {
-                        if len == 0 {
-                            if reg_multi() {
-                                let epos = RE_STATE.with(|s| s.rex.rmm_endpos[no as usize].get());
-                                if epos.lnum == clnum {
-                                    break;
-                                }
-                                if let Some(ref mut out) = dest_slice {
-                                    if dst_off + 1 > max_dst {
-                                        iemsg(c"vim_regsub_both(): not enough space");
-                                        return 0;
-                                    }
-                                    out[dst_off] = CAR as u8;
-                                }
-                                dst_off += 1;
-                                clnum += 1;
-                                s = reg_load_line_slice(clnum);
-                                if epos.lnum == clnum {
-                                    len = epos.col;
-                                } else {
-                                    len = reg_getline_len(clnum);
-                                }
-                            } else {
-                                break;
-                            }
-                        } else if s.is_empty() {
-                            if copy {
-                                iemsg(tr(E_RE_DAMG));
-                            }
-                            return (dst_off + 1) as i32;
-                        } else {
-                            let s_b0 = s.first_byte();
-                            if (flags & REGSUB_BACKSLASH) != 0
-                                && (s_b0 == CAR as u8 || s_b0 == b'\\')
-                            {
-                                if let Some(ref mut out) = dest_slice {
-                                    if dst_off + 2 > max_dst {
-                                        iemsg(c"vim_regsub_both(): not enough space");
-                                        return 0;
-                                    }
-                                    out[dst_off] = b'\\';
-                                    out[dst_off + 1] = s_b0;
-                                }
-                                dst_off += 2;
-                            } else {
-                                c = utf_ptr2char(s);
-                                let cc = if let Some(f) = func_one.take() {
-                                    f.apply(c)
-                                } else if let Some(f) = func_all {
-                                    f.apply(c)
-                                } else {
-                                    c
-                                };
-
-                                let l = utf_ptr2len(s) - 1;
-                                s = s.wrapping_add(l as usize);
-                                len -= l;
-                                let charlen = utf_char2len(cc) as usize;
-                                if let Some(ref mut out) = dest_slice {
-                                    if dst_off + charlen > max_dst {
-                                        iemsg(c"vim_regsub_both(): not enough space");
-                                        return 0;
-                                    }
-                                    crate::mbyte::utf_char2slice(cc, &mut out[dst_off..]);
-                                }
-                                dst_off += charlen;
-                            }
-                            s = s.wrapping_add(1);
-                            len -= 1;
-                        }
-                    }
-                }
-                no = -1;
+                // Composing characters are copied one at a time, like other characters.
+                let l = utf_ptr2len(s) - 1;
+                pos += l as usize;
+                len -= l;
+                push_char(out, cc);
             }
+            pos += 1;
+            len -= 1;
         }
     }
-    if let Some(ref mut out) = dest_slice {
-        out[dst_off] = NUL;
-    }
-    (dst_off + 1) as i32
+    true
 }
 
-fn reg_getline_submatch_slice(lnum: Linenr) -> Option<crate::option_vars::RcSlice> {
-    let (firstlnum, maxline) = reg_getline_bounds(lnum, true);
-    if firstlnum < 1 {
-        return None;
-    }
-    if lnum > maxline {
-        return Some(crate::option_vars::RcSlice::default());
-    }
-    let _ = ml_get_buf_len;
-    Some(crate::memline::ml_get_buf_slice(
-        &RE_STATE.with(|s| s.rex.buf()),
-        firstlnum,
-    ))
-}
-
+/// The text group `no` of the match being substituted matched, for submatch().
 pub fn reg_submatch(no: i32) -> Option<std::ffi::CString> {
-    if !RE_STATE.with(|s| s.can_f_submatch.get()) || no < 0 {
-        return None;
-    }
-    let no = no as usize;
-
-    let rsm = RE_STATE.with(|s| s.rsm.get());
-    if !rsm.sm_has_match {
-        let mut lnum = rsm.sm_startpos[no].lnum;
-        let end_lnum = rsm.sm_endpos[no].lnum;
-        if lnum < 0 || end_lnum < 0 {
-            return None;
-        }
-        let first_line = reg_getline_submatch_slice(lnum)?;
-        let scol = (rsm.sm_startpos[no].col as usize).min(first_line.len());
-        let ecol = rsm.sm_endpos[no].col as usize;
-        let mut buf: Vec<u8> = Vec::new();
-        if end_lnum == lnum {
-            let end_idx = ecol.min(first_line.len());
-            buf.extend_from_slice(&first_line[scol..end_idx.max(scol)]);
-        } else {
-            buf.extend_from_slice(&first_line[scol..]);
-            buf.push(b'\n');
-            lnum += 1;
-            while lnum < end_lnum {
-                let line = reg_getline_submatch_slice(lnum).unwrap_or_default();
-                buf.extend_from_slice(&line);
+    let no = usize::try_from(no).ok()?;
+    match RE_STATE.with(|s| s.rsm.get())? {
+        Regsubmatch::Text(m) => m.group(no).and_then(cstring_from_bytes),
+        Regsubmatch::Lines(m) => {
+            let (Some(start), Some(end)) = (m.startpos[no], m.endpos[no]) else {
+                return None;
+            };
+            let mut lnum = start.lnum;
+            let end_lnum = end.lnum;
+            let first_line = m.getline(lnum)?;
+            let first_line = first_line.bytes();
+            let scol = (start.col as usize).min(first_line.len());
+            let ecol = end.col as usize;
+            let mut buf: Vec<u8> = Vec::new();
+            if end_lnum == lnum {
+                let end_idx = ecol.min(first_line.len());
+                buf.extend_from_slice(&first_line[scol..end_idx.max(scol)]);
+            } else {
+                buf.extend_from_slice(&first_line[scol..]);
                 buf.push(b'\n');
                 lnum += 1;
+                while lnum < end_lnum {
+                    buf.extend_from_slice(m.getline(lnum).unwrap_or_default().bytes());
+                    buf.push(b'\n');
+                    lnum += 1;
+                }
+                let last_line = m.getline(lnum).unwrap_or_default();
+                let last_line = last_line.bytes();
+                buf.extend_from_slice(&last_line[..ecol.min(last_line.len())]);
             }
-            let src = reg_getline_submatch_slice(lnum).unwrap_or_default();
-            buf.extend_from_slice(&src[..ecol.min(src.len())]);
-        }
-        Some(crate::memory::bytes_to_cstring(&buf))
-    } else {
-        let s = rsm.sm_startp[no];
-        let e = rsm.sm_endp[no];
-        if s.is_null() || e.is_null() {
-            None
-        } else {
-            s.span_to_cstring(e)
+            Some(crate::memory::bytes_to_cstring(&buf))
         }
     }
 }
 
+/// The lines group `no` of the match being substituted matched, for submatch(no, 1).
 pub fn reg_submatch_list(no: i32) -> Option<crate::eval::typval::ListId> {
-    if !RE_STATE.with(|s| s.can_f_submatch.get()) || no < 0 {
-        return None;
-    }
-    let no = no as usize;
-    let list: crate::eval::typval::ListId;
-    let rsm = RE_STATE.with(|s| s.rsm.get());
-
-    if !rsm.sm_has_match {
-        let slnum = rsm.sm_startpos[no].lnum;
-        let elnum = rsm.sm_endpos[no].lnum;
-        if slnum < 0 || elnum < 0 {
-            return None;
+    let no = usize::try_from(no).ok()?;
+    let list = match RE_STATE.with(|s| s.rsm.get())? {
+        Regsubmatch::Text(m) => {
+            let text = m.group(no)?;
+            let list = tv_list_alloc(1);
+            crate::eval::typval::tv_list_append_bytes(&list, text);
+            list
         }
+        Regsubmatch::Lines(m) => {
+            let (Some(start), Some(end)) = (m.startpos[no], m.endpos[no]) else {
+                return None;
+            };
+            let (slnum, elnum) = (start.lnum, end.lnum);
+            let (scol, ecol) = (start.col, end.col);
 
-        let scol = rsm.sm_startpos[no].col;
-        let ecol = rsm.sm_endpos[no].col;
+            let list = tv_list_alloc((elnum - slnum + 1) as isize);
 
-        list = tv_list_alloc((elnum - slnum + 1) as isize);
-
-        let first_line = reg_getline_submatch_slice(slnum).unwrap_or_default();
-        let s = &first_line[(scol as usize).min(first_line.len())..];
-        if slnum == elnum {
-            crate::eval::typval::tv_list_append_bytes(
-                &list,
-                &s[..((ecol - scol) as usize).min(s.len())],
-            );
-        } else {
-            let max_lnum = elnum - slnum;
-            crate::eval::typval::tv_list_append_bytes(&list, s);
-            for i in 1..max_lnum {
-                let line = reg_getline_submatch_slice(slnum + i).unwrap_or_default();
-                crate::eval::typval::tv_list_append_bytes(&list, &line);
+            let first_line = m.getline(slnum).unwrap_or_default();
+            let first_line = first_line.bytes();
+            let s = &first_line[(scol as usize).min(first_line.len())..];
+            if slnum == elnum {
+                crate::eval::typval::tv_list_append_bytes(
+                    &list,
+                    &s[..((ecol - scol) as usize).min(s.len())],
+                );
+            } else {
+                crate::eval::typval::tv_list_append_bytes(&list, s);
+                for i in 1..elnum - slnum {
+                    let line = m.getline(slnum + i).unwrap_or_default();
+                    crate::eval::typval::tv_list_append_bytes(&list, line.bytes());
+                }
+                let last_line = m.getline(elnum).unwrap_or_default();
+                let last_line = last_line.bytes();
+                crate::eval::typval::tv_list_append_bytes(
+                    &list,
+                    &last_line[..(ecol as usize).min(last_line.len())],
+                );
             }
-            let last_line = reg_getline_submatch_slice(elnum).unwrap_or_default();
-            crate::eval::typval::tv_list_append_bytes(
-                &list,
-                &last_line[..(ecol as usize).min(last_line.len())],
-            );
+            list
         }
-    } else {
-        let s = rsm.sm_startp[no];
-        let e = rsm.sm_endp[no];
-        if s.is_null() || e.is_null() {
-            return None;
-        }
-        list = tv_list_alloc(1);
-        s.with_span(e, |bytes| {
-            crate::eval::typval::tv_list_append_bytes(&list, bytes);
-        });
-    }
+    };
 
     tv_list_ref(Some(&list));
     Some(list)
 }
-
-pub(super) fn init_regexec_multi(
-    rmp: &mut Regmmatch,
-    win: Option<&WinInfoInfo>,
-    buf: &FileBuf,
-    lnum: Linenr,
-) {
-    let maxline = buf.b_ml.ml_line_count.get() - lnum;
-    let rmm_ic = rmp.rmm_ic;
-    let nobreak = (rmp.regprog.re_flags() & (RE_NOBREAK as u32)) != 0;
-    let maxcol = rmp.rmm_maxcol;
-    let win_cursor = win.map(|wp| wp.w_cursor.get());
-    RE_STATE.with(|s| {
-        s.rex.init_mmatch(rmp);
-        s.rex.set_buf_ref(buf);
-        let same_win = match win {
-            Some(wp) => s
-                .rex
-                .reg_win
-                .with(|w| w.opt().is_some_and(|w_ref| std::ptr::eq(w_ref, wp))),
-            None => s.rex.reg_win.with(|w| w.is_null()),
-        };
-        if !same_win {
-            let win_ptr = win.map_or(crate::globals::WinPtr::NULL, crate::globals::WinPtr::from);
-            s.rex.reg_win.set(win_ptr);
-        }
-        s.rex.reg_win_cursor.set(win_cursor);
-        s.rex.reg_firstlnum.set(lnum);
-        s.rex.reg_maxline.set(maxline);
-        s.rex.reg_line_lbr.set(false);
-        s.rex.reg_ic.set(rmm_ic);
-        s.rex.reg_icombine.set(false);
-        s.rex.reg_nobreak.set(nobreak);
-        s.rex.reg_maxcol.set(maxcol);
-    });
-}
-
 pub(super) fn get_char_class_bits(slice: &[u8], newl: &mut bool) -> i32 {
     let mut config: i32 = 0;
     *newl = false;
@@ -4463,6 +3546,15 @@ pub(super) fn coll_get_char() -> i32 {
     nr as i32
 }
 
+/// The keyword characters of the current buffer, which a pattern is compiled for.
+pub(super) fn curbuf_chartab() -> [u64; 4] {
+    workspace_state()
+        .curbuf
+        .get()
+        .opt()
+        .map_or([0; 4], |buf| buf.b_chartab.get())
+}
+
 pub fn vim_regcomp_had_eol() -> bool {
     RE_STATE.with(|s| s.had_eol.get())
 }
@@ -4490,7 +3582,7 @@ pub fn vim_regcomp_cached(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>
         return None;
     }
     let cpo_lit = crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_LITERAL);
-    let chartab = curbuf().b_chartab.get();
+    let chartab = curbuf_chartab();
     let cached = LAST_REGPROG.with(|cell| {
         let borrow = cell.borrow();
         if let Some(ref c) = *borrow
@@ -4509,7 +3601,6 @@ pub fn vim_regcomp_cached(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>
     let (prog, had_eol) = cached?;
     RE_STATE.with(|re_s| {
         re_s.regexp_engine.set(engine);
-        re_s.rex.set_buf(workspace_state().curbuf.get());
         re_s.had_eol.set(had_eol);
     });
     Some(Box::new(prog))
@@ -4538,11 +3629,9 @@ pub fn vim_regcomp(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>> {
         }
     }
 
-    re_s.rex.set_buf(workspace_state().curbuf.get());
-
     let engine = re_s.regexp_engine.get();
     let cpo_lit = crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_LITERAL);
-    let chartab = re_s.rex.reg_chartab.get();
+    let chartab = curbuf_chartab();
     let can_cache = re_s.reg_do_extmatch.get() == 0
         && opt_vars().p_verbose.get() == 0
         && !expr_bytes.contains(&b'~')
@@ -4658,43 +3747,118 @@ fn report_re_switch(pat: &[u8]) {
     }
 }
 
-fn exec_regmatch_nl(rmp: &mut Regmatch, line: Option<&[u8]>, col: Colnr, nl: bool) -> i32 {
-    LINE_SLOTS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.cur_gen = st.cur_gen.wrapping_add(1);
-    });
-    RE_STATE.with(|s| {
-        s.rex.init_match(rmp);
-        s.rex.reg_maxline.set(0);
-        s.rex.reg_line_lbr.set(nl);
-        s.rex.set_buf(workspace_state().curbuf.get());
-        s.rex.reg_win.set(crate::globals::WinPtr::NULL);
-        s.rex.reg_win_cursor.set(None);
-        s.rex.reg_ic.set(rmp.rm_ic);
-        s.rex.reg_icombine.set(false);
-        s.rex
-            .reg_nobreak
-            .set((rmp.regprog.re_flags() & (RE_NOBREAK as u32)) != 0);
-        s.rex.reg_maxcol.set(0);
-    });
+/// Whether an NFA program with flags `regflags` ignores case when the caller asks for `ic`.
+fn nfa_reg_ic(regflags: u32, ic: bool) -> bool {
+    if (regflags & RF_ICASE) != 0 {
+        true
+    } else if (regflags & RF_NOICASE) != 0 {
+        false
+    } else {
+        ic
+    }
+}
+
+/// Matches `rmp` in `line` from byte `col` with the DFA of its NFA program, when the DFA
+/// handles the program and the text (see `regexp_dfa.rs`); `None` when it does not.
+fn dfa_regmatch(rmp: &mut Regmatch, line: &[u8], col: Colnr) -> Option<i32> {
+    let (run, start_col) = {
+        let prog = rmp.regprog.opt()?;
+        let eng = prog.0.engine.borrow();
+        let RegProgEngine::Nfa(nfa) = &*eng else {
+            return None;
+        };
+        if prog.0.dfa.is_off() {
+            return None;
+        }
+        let reg_ic = nfa_reg_ic(nfa.regflags, rmp.rm_ic);
+        let mut col = usize::try_from(col).ok().filter(|&c| c <= line.len())?;
+        if nfa.reganch && col > 0 {
+            return Some(0);
+        }
+        if nfa.regstart != NUL as i32 {
+            match cstrchr_ic(&line[col..], nfa.regstart, reg_ic) {
+                Some(off) => col += off,
+                None => return Some(0),
+            }
+        }
+        if !prog.0.dfa.enabled(nfa, line.len() - col) {
+            return None;
+        }
+        let chartab = workspace_state().curbuf.get().opt()?.b_chartab.get();
+        if (prog.re_flags() & RE_NOBREAK as u32) == 0 {
+            fast_breakcheck();
+        }
+        if input_state().got_int.get() {
+            return Some(0);
+        }
+        (prog.0.dfa.run(nfa, line, col, reg_ic, &chartab), col)
+    };
+    let res = match run {
+        DfaRun::Declined => return None,
+        DfaRun::NoMatch => 0,
+        DfaRun::Match(start, end) => {
+            RE_STATE.with(|s| s.re_extmatch_out.set(None));
+            rmp.startp = [None; NSUBEXP];
+            rmp.endp = [None; NSUBEXP];
+            rmp.startp[0] = Some(start);
+            rmp.endp[0] = Some(end);
+            rmp.rm_matchcol = start_col as Colnr;
+            1
+        }
+    };
+    #[cfg(debug_assertions)]
+    check_dfa_regmatch(rmp, line, col, res);
+    Some(res)
+}
+
+/// Checks that the NFA engine finds the match the DFA found in `line`.
+#[cfg(debug_assertions)]
+fn check_dfa_regmatch(rmp: &Regmatch, line: &[u8], col: Colnr, res: i32) {
+    let prog = rmp.regprog.opt().unwrap();
+    let eng = prog.0.engine.borrow();
+    let RegProgEngine::Nfa(nfa) = &*eng else {
+        unreachable!();
+    };
+    let mut rex = Regexec::for_string(rmp, line, false);
+    rex.reg_nobreak = true;
+    let nfa_res = nfa_regexec_both(nfa, &mut rex, col, None, None);
+    assert_eq!(
+        nfa_res > 0,
+        res > 0,
+        "DFA and NFA disagree on {:?}",
+        nfa.pattern
+    );
+    if res > 0 {
+        assert_eq!(
+            (rex.rm_startp, rex.rm_endp, rex.rm_matchcol),
+            (rmp.startp, rmp.endp, rmp.rm_matchcol),
+            "DFA and NFA disagree on {:?} in {:?}",
+            nfa.pattern,
+            String::from_utf8_lossy(line)
+        );
+    }
+}
+
+fn exec_regmatch_nl(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> i32 {
+    if let Some(res) = dfa_regmatch(rmp, line, col) {
+        return res;
+    }
+    let mut rex = Regexec::for_string(rmp, line, nl);
     let res = {
         let prog = rmp.regprog.opt().unwrap();
         let eng = prog.0.engine.borrow();
         match &*eng {
-            RegProgEngine::Bt(bt) => bt_regexec_both(bt, line, col, None, None),
-            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, line, col, None, None),
+            RegProgEngine::Bt(bt) => bt_regexec_both(bt, &mut rex, col, None, None),
+            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, &mut rex, col, None, None),
         }
     };
-    RE_STATE.with(|s| {
-        if res > 0 {
-            s.rex.save_match(rmp);
-        } else {
-            rmp.rm_matchcol = s.rex.rm_matchcol.get();
-        }
-    });
+    if res > 0 {
+        rex.save_match(rmp);
+    } else {
+        rmp.rm_matchcol = rex.rm_matchcol;
+    }
     res
 }
-
 fn exec_regmmatch_multi(
     rmp: &mut Regmmatch,
     win: Option<&WinInfoInfo>,
@@ -4702,7 +3866,7 @@ fn exec_regmmatch_multi(
     lnum: Linenr,
     mut col: Colnr,
     tm: Option<Proftime>,
-    timed_out: Option<&mut i32>,
+    mut timed_out: Option<&mut i32>,
 ) -> i32 {
     if lnum >= 1 && lnum <= buf.b_ml.ml_line_count.get() {
         let pre_action = {
@@ -4711,14 +3875,13 @@ fn exec_regmmatch_multi(
             if let RegProgEngine::Nfa(nfa) = &*eng {
                 if nfa.reganch && col > 0 {
                     Some(None)
+                } else if !prog.0.dfa.is_off()
+                    && let Some(found) =
+                        dfa_lines(prog, nfa, rmp, buf, lnum, col, tm, timed_out.as_deref_mut())
+                {
+                    Some(found)
                 } else if nfa.regstart != NUL as i32 {
-                    let reg_ic = if (nfa.regflags & RF_ICASE) != 0 {
-                        true
-                    } else if (nfa.regflags & RF_NOICASE) != 0 {
-                        false
-                    } else {
-                        rmp.rmm_ic
-                    };
+                    let reg_ic = nfa_reg_ic(nfa.regflags, rmp.rmm_ic);
                     let reg_icombine = (nfa.regflags & RF_ICOMBINE) != 0;
                     let pre = crate::memline::with_ml_buf_line(buf, lnum, |line_bytes| {
                         let start_off = (col as usize).min(line_bytes.len());
@@ -4745,9 +3908,7 @@ fn exec_regmmatch_multi(
                             rmp.rmm_matchcol = mcol;
                             Some(None)
                         }
-                        Some((mcol, Some(Some(end_col)))) => {
-                            Some(Some((mcol, end_col, nfa.nsubexp)))
-                        }
+                        Some((mcol, Some(Some(end_col)))) => Some(Some((mcol, end_col))),
                         Some((mcol, None)) => {
                             col = mcol;
                             None
@@ -4762,61 +3923,131 @@ fn exec_regmmatch_multi(
         };
         match pre_action {
             Some(None) => return 0,
-            Some(Some((mcol, end_col, nsubexp))) => {
-                init_regexec_multi(rmp, win, buf, lnum);
-                RE_STATE.with(|s| {
-                    s.re_extmatch_out.set(None);
-                    s.rex.need_clear_subexpr.set(true);
-                    s.rex.nfa_nsubexpr.set(nsubexp);
-                    cleanup_subexpr();
-                    s.rex.rmm_startpos[0].set(Lpos { lnum: 0, col: mcol });
-                    s.rex.rmm_endpos[0].set(Lpos {
-                        lnum: 0,
-                        col: end_col,
-                    });
-                    s.rex.rmm_matchcol.set(mcol);
-                    s.rex.save_mmatch(rmp);
+            Some(Some((mcol, end_col))) => {
+                // Only the whole match is set: record it without setting up a match.
+                RE_STATE.with(|s| s.re_extmatch_out.set(None));
+                rmp.startpos = [None; NSUBEXP];
+                rmp.endpos = [None; NSUBEXP];
+                rmp.startpos[0] = Some(Lpos { lnum: 0, col: mcol });
+                rmp.endpos[0] = Some(Lpos {
+                    lnum: 0,
+                    col: end_col,
                 });
+                rmp.rmm_matchcol = mcol;
                 return 1;
             }
             None => {}
         }
     }
 
-    LINE_SLOTS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.cur_gen = st.cur_gen.wrapping_add(1);
-    });
-    init_regexec_multi(rmp, win, buf, lnum);
+    let mut rex = Regexec::for_lines(rmp, win, buf, lnum);
     let res = {
         let prog = rmp.regprog.opt().unwrap();
         let eng = prog.0.engine.borrow();
         match &*eng {
-            RegProgEngine::Bt(bt) => bt_regexec_both(bt, None, col, tm, timed_out),
-            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, None, col, tm, timed_out),
+            RegProgEngine::Bt(bt) => bt_regexec_both(bt, &mut rex, col, tm, timed_out),
+            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, &mut rex, col, tm, timed_out),
         }
     };
-    RE_STATE.with(|s| {
-        if res > 0 {
-            s.rex.save_mmatch(rmp);
-        } else {
-            rmp.rmm_matchcol = s.rex.rmm_matchcol.get();
-        }
-    });
+    if res > 0 {
+        rex.save_mmatch(rmp);
+    } else {
+        rmp.rmm_matchcol = rex.rmm_matchcol;
+    }
     res
 }
 
-fn vim_regexec_string(rmp: &mut Regmatch, line: Option<&[u8]>, col: Colnr, nl: bool) -> bool {
-    let rex_in_use_save = RE_STATE.with(|s| s.rex_in_use.get());
+/// Matches the NFA program `nfa` of `rmp` in line `lnum` of `buf` from byte `col` with its
+/// DFA (see `regexp_dfa.rs`): `Some(None)` for no match, `Some(Some((start, end)))` for a
+/// match, `None` when the DFA does not handle the line.
+#[allow(clippy::too_many_arguments)]
+fn dfa_lines(
+    prog: &Regprog,
+    nfa: &NfaRegprog,
+    rmp: &Regmmatch,
+    buf: &FileBuf,
+    lnum: Linenr,
+    col: Colnr,
+    tm: Option<Proftime>,
+    timed_out: Option<&mut i32>,
+) -> Option<Option<(Colnr, Colnr)>> {
+    // The work of a match is not known before the line is read: count only the match.
+    if !prog.0.dfa.enabled(nfa, 0) {
+        return None;
+    }
+    let reg_ic = nfa_reg_ic(nfa.regflags, rmp.rmm_ic);
+    let line = crate::memline::ml_get_buf(buf, lnum);
+    let text = line.to_bytes();
+    if rmp.rmm_maxcol > 0 && text.len() >= rmp.rmm_maxcol as usize {
+        return None;
+    }
+    let mut start = usize::try_from(col).ok().filter(|&c| c <= text.len())?;
+    if nfa.regstart != NUL as i32 {
+        match cstrchr_ic(&text[start..], nfa.regstart, reg_ic) {
+            Some(off) => start += off,
+            None => return Some(None),
+        }
+    }
+    if (prog.re_flags() & RE_NOBREAK as u32) == 0 {
+        fast_breakcheck();
+    }
+    if input_state().got_int.get() {
+        return Some(None);
+    }
+    if tm.is_some_and(profile_passed_limit) {
+        if let Some(timed_out) = timed_out {
+            *timed_out = 1;
+        }
+        return Some(None);
+    }
+    let found = match prog
+        .0
+        .dfa
+        .run(nfa, text, start, reg_ic, &buf.b_chartab.get())
+    {
+        DfaRun::Declined => return None,
+        DfaRun::NoMatch => None,
+        DfaRun::Match(start, end) => Some((start as Colnr, end as Colnr)),
+    };
+    #[cfg(debug_assertions)]
+    check_dfa_lines(nfa, rmp, buf, lnum, col, found);
+    Some(found)
+}
 
+/// Checks that the NFA engine finds the match the DFA found in line `lnum` of `buf`.
+#[cfg(debug_assertions)]
+fn check_dfa_lines(
+    nfa: &NfaRegprog,
+    rmp: &Regmmatch,
+    buf: &FileBuf,
+    lnum: Linenr,
+    col: Colnr,
+    found: Option<(Colnr, Colnr)>,
+) {
+    let mut rex = Regexec::for_lines(rmp, None, buf, lnum);
+    rex.reg_nobreak = true;
+    let res = nfa_regexec_both(nfa, &mut rex, col, None, None);
+    let nfa_found = (res > 0).then(|| {
+        let unset =
+            (1..NSUBEXP).all(|i| rex.rmm_startpos[i].lnum < 0 && rex.rmm_endpos[i].lnum < 0);
+        assert!(unset, "the NFA set a group of {:?}", nfa.pattern);
+        let (start, end) = (rex.rmm_startpos[0], rex.rmm_endpos[0]);
+        assert!(start.lnum == 0 && end.lnum == 0 && rex.rmm_matchcol == start.col);
+        (start.col, end.col)
+    });
+    assert_eq!(
+        found, nfa_found,
+        "DFA and NFA disagree on {:?} in line {lnum}",
+        nfa.pattern
+    );
+}
+
+fn vim_regexec_string(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> bool {
     if rmp.regprog.re_in_use() {
         emsg(tr(E_RECURSIVE));
         return false;
     }
     rmp.regprog.set_re_in_use(true);
-
-    let rex_save = rex_in_use_save.then(|| RE_STATE.with(|s| s.rex.snapshot()));
-    RE_STATE.with(|s| s.rex_in_use.set(true));
 
     let mut result = exec_regmatch_nl(rmp, line, col, nl);
     rmp.regprog.set_re_in_use(false);
@@ -4838,14 +4069,10 @@ fn vim_regexec_string(rmp: &mut Regmatch, line: Option<&[u8]>, col: Colnr, nl: b
         opt_vars().p_re.set(save_p_re);
     }
 
-    RE_STATE.with(|s| s.rex_in_use.set(rex_in_use_save));
-    if let Some(ref rex_save) = rex_save {
-        RE_STATE.with(|s| s.rex.restore(rex_save));
-    }
-
     result > 0
 }
 
+/// Matches `prog` in `line`, a string without its NUL, from byte offset `col`.
 pub fn vim_regexec_prog(
     prog: Option<&Regprog>,
     ignore_case: bool,
@@ -4857,14 +4084,16 @@ pub fn vim_regexec_prog(
         rm_ic: ignore_case,
         ..Regmatch::new()
     };
-    vim_regexec_string(&mut regmatch, Some(line), col, false)
+    vim_regexec_string(&mut regmatch, line, col, false)
 }
 
+/// Matches `rmp` in `line`, a string without its NUL, from byte offset `col`.
 pub fn vim_regexec(rmp: &mut Regmatch, line: &[u8], col: Colnr) -> bool {
-    vim_regexec_string(rmp, Some(line), col, false)
+    vim_regexec_string(rmp, line, col, false)
 }
 
-pub fn vim_regexec_nl(rmp: &mut Regmatch, line: Option<&[u8]>, col: Colnr) -> bool {
+/// Like [`vim_regexec`], but a "\n" in `line` matches a line break.
+pub fn vim_regexec_nl(rmp: &mut Regmatch, line: &[u8], col: Colnr) -> bool {
     vim_regexec_string(rmp, line, col, true)
 }
 
@@ -4882,12 +4111,6 @@ pub fn vim_regexec_multi(
         return 0;
     }
     rmp.regprog.set_re_in_use(true);
-
-    let (rex_in_use_save, rex_save) = RE_STATE.with(|s| {
-        let save = s.rex_in_use.replace(true);
-        let snap = save.then(|| s.rex.snapshot());
-        (save, snap)
-    });
 
     let mut result = exec_regmmatch_multi(rmp, win, buf, lnum, col, tm, timed_out.as_deref_mut());
     rmp.regprog.set_re_in_use(false);
@@ -4915,47 +4138,22 @@ pub fn vim_regexec_multi(
         opt_vars().p_re.set(save_p_re);
     }
 
-    RE_STATE.with(|s| {
-        s.rex_in_use.set(rex_in_use_save);
-        if let Some(ref rex_save) = rex_save {
-            s.rex.restore(rex_save);
-        }
-        if result <= 0 {
-            s.re_extmatch_out.set(None);
-        }
-    });
+    if result <= 0 {
+        RE_STATE.with(|s| s.re_extmatch_out.set(None));
+    }
 
     if result <= 0 { 0 } else { result }
 }
 
-pub(crate) use self::nfa::{NfaLineMatcher, find_match_text_in_bytes, nfa_match_line_slice};
+pub(crate) use self::nfa::{find_match_text_in_bytes, nfa_match_line_slice};
 
+/// Prepares a worker thread for matching with the global character classes and the
+/// 'maxmempattern' value of the main thread.
 #[inline]
-pub(crate) fn rex_in_use() -> bool {
-    RE_STATE.with(|s| s.rex_in_use.get())
-}
-
-#[inline]
-pub(crate) fn init_main_regex_buf(buf: &FileBuf) {
-    RE_STATE.with(|s| {
-        s.rex.set_buf_ref(buf);
-    });
-}
-
-#[inline]
-pub(crate) fn init_worker_regex_env(
-    b_chartab: [u64; 4],
-    isf_chartab: [u64; 4],
-    isi_chartab: [u64; 4],
-    p_mmp: OptInt,
-) {
+pub(crate) fn init_worker_regex_env(isf_chartab: [u64; 4], isi_chartab: [u64; 4], p_mmp: OptInt) {
     crate::charset::set_global_chartabs(isf_chartab, isi_chartab);
     opt_vars().p_mmp.set(p_mmp);
-    RE_STATE.with(|s| {
-        s.rex.reg_chartab.set(b_chartab);
-    });
 }
-
 #[inline]
 pub(crate) fn with_pure_nfa_prog<R>(
     regprog: &RegprogPtr,
@@ -4998,6 +4196,15 @@ impl RegexpState {
             1 + crate::mbyte::utf_head_off_slice(&base, off - 1) as usize
         });
         self.regparse_off.set(off - step);
+    }
+    /// The length of the composing characters that follow the character of `char_len` bytes just
+    /// read: the rest of the character, as `utfc_ptr2len()` counts it.
+    pub fn regparse_composing_len(&self, char_len: usize) -> usize {
+        REGPARSE_BASE.with(|cell| {
+            let base = cell.borrow();
+            let start = self.regparse_off.get().saturating_sub(char_len);
+            (utfc_ptr2len(base.get(start..).unwrap_or_default()) as usize).saturating_sub(char_len)
+        })
     }
     #[inline(always)]
     pub fn regparse_get_char_class(&self) -> i32 {
@@ -5092,113 +4299,40 @@ mod tests {
         rm.set_prog(vim_regcomp(&pat_buf[..6], RE_MAGIC + RE_STRING));
         assert!(!rm.regprog.is_null());
         assert!(vim_regexec(&mut rm, &line_buf[..5], 0));
-        assert_eq!(rm.start_offset(0, &line_buf[..5]), 2);
-        assert_eq!(rm.end_offset(0, &line_buf[..5]), 5);
+        assert_eq!(rm.match_start(), 2);
+        assert_eq!(rm.match_end(), 5);
         assert!(!vim_regexec(&mut rm, &line_buf[..4], 0));
         rm.free_prog();
     }
 
     #[test]
-    fn nfa_line_matcher_reuses_snapshot_and_recovers_after_slot_replacement() {
-        let _guard = crate::globals::TEST_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _editor = crate::main_init::test_editor();
-        let prog = RegprogPtr::from_box(vim_regcomp(b"\\%#=2a\\+", RE_MAGIC));
-        with_pure_nfa_prog(&prog, |nfa| {
-            let mut matcher = NfaLineMatcher::new(nfa, b"a-a-a-a\0", false, 0);
-            assert_eq!(matcher.find(0), Ok(Some((0, 1))));
-            let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
-            assert_eq!(matcher.find(2), Ok(Some((2, 3))));
-            assert_eq!(LINE_SLOTS.with(|cell| cell.borrow().cur_gen), generation);
-
-            // Another clean-line match resets the same slot. Reload our own
-            // immutable line, rather than matching against the replacement.
-            assert_eq!(
-                nfa_match_line_slice(nfa, b"aaa\0", 0, false, 0),
-                Ok(Some((0, 3)))
-            );
-            assert_eq!(matcher.find(4), Ok(Some((4, 5))));
-            let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
-
-            // Generic regex input can evict slot zero without changing the
-            // generation. Address/length validation must catch this too.
-            let other_lines: Vec<_> = (0..REG_LINE_SLOTS)
-                .map(|i| format!("other line {i}"))
-                .collect();
-            for line in &other_lines {
-                reg_line_from_bytes(line.as_bytes());
-            }
-            assert_eq!(LINE_SLOTS.with(|cell| cell.borrow().cur_gen), generation);
-            assert_eq!(matcher.find(6), Ok(Some((6, 7))));
-            assert_eq!(matcher.find(7), Ok(None));
-        })
-        .expect("expected pure NFA program");
-    }
-
-    #[test]
-    fn nfa_line_matcher_preserves_automatic_engine_failure_after_a_match() {
+    fn nfa_line_slice_preserves_automatic_engine_failure_after_a_match() {
         let _guard = crate::globals::TEST_GLOBAL_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _editor = crate::main_init::test_editor();
         let prog = RegprogPtr::from_box(vim_regcomp(b"\\%#=0a\\+", RE_MAGIC));
+        let chartab = curbuf().b_chartab.get();
         with_pure_nfa_prog(&prog, |nfa| {
             assert_eq!(nfa.re_engine, AUTOMATIC_ENGINE as u32);
             let mut text = b"a-".to_vec();
             text.extend(std::iter::repeat_n(b'a', NFA_MAX_STATES as usize));
-            text.push(0);
-            let mut matcher = NfaLineMatcher::new(nfa, &text, false, 0);
-            assert_eq!(matcher.find(0), Ok(Some((0, 1))));
-            let generation = LINE_SLOTS.with(|cell| cell.borrow().cur_gen);
-            // The deterministic state-count budget, not a wall-clock limit,
-            // asks the caller to discard partial results and retry with BT.
-            assert_eq!(matcher.find(2), Err(()));
-            assert_eq!(LINE_SLOTS.with(|cell| cell.borrow().cur_gen), generation);
-            assert_eq!(matcher.find(0), Ok(Some((0, 1))));
+            assert_eq!(
+                nfa_match_line_slice(nfa, &text, 0, false, 0, chartab),
+                Ok(Some((0, 1)))
+            );
+            // The deterministic state-count budget asks the caller to discard
+            // partial results and retry with backtracking.
+            assert_eq!(
+                nfa_match_line_slice(nfa, &text, 2, false, 0, chartab),
+                Err(())
+            );
+            assert_eq!(
+                nfa_match_line_slice(nfa, &text, 0, false, 0, chartab),
+                Ok(Some((0, 1)))
+            );
         })
         .expect("expected automatic pure NFA program");
-    }
-
-    #[test]
-    fn nfa_line_matcher_preserves_scalar_matching_and_limits() {
-        let _guard = crate::globals::TEST_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _editor = crate::main_init::test_editor();
-        let cases: &[(&[u8], &[u8], bool)] = &[
-            (b"a\\+", b"a-aa-ba", false),
-            (b"\\(a\\)\\1", b"a-aa-aaa", false),
-            (b"a*", b"ba-a", false),
-            (b"$", b"ab", false),
-            (b"^a", b"aa", false),
-            (b"a-", b"a-a-", false),
-            (b"\\ca\\+", b"AaBA", false),
-            (b"\\Ca\\+", b"AaBA", true),
-            ("漢\\+".as_bytes(), "x漢漢-漢".as_bytes(), false),
-            (b".", b"\xff\xe2\x82", false),
-        ];
-        for &(pattern, text, default_ic) in cases {
-            let prog = RegprogPtr::from_box(vim_regcomp(pattern, RE_MAGIC));
-            with_pure_nfa_prog(&prog, |nfa| {
-                let terminated = crate::memory::bytes_to_cstring(text);
-                for bytes in [text, terminated.as_bytes_with_nul()] {
-                    for maxcol in [0, 1, 3] {
-                        let mut matcher = NfaLineMatcher::new(nfa, bytes, default_ic, maxcol);
-                        for col in 0..=text.len() as Colnr {
-                            let expected =
-                                nfa_match_line_slice(nfa, bytes, col, default_ic, maxcol);
-                            assert_eq!(
-                                matcher.find(col),
-                                expected,
-                                "pattern {pattern:?}, col {col}"
-                            );
-                        }
-                    }
-                }
-            })
-            .expect("expected pure NFA program");
-        }
     }
 
     #[test]
@@ -5218,7 +4352,7 @@ mod tests {
                 let mut handles = Vec::new();
                 for t in 0..4usize {
                     handles.push(s.spawn(move || {
-                        init_worker_regex_env(b_chartab, isf_chartab, isi_chartab, p_mmp);
+                        init_worker_regex_env(isf_chartab, isi_chartab, p_mmp);
                         let mut matches = Vec::new();
                         for i in 0..200usize {
                             let line = if i % 10 == t {
@@ -5227,7 +4361,7 @@ mod tests {
                                 format!("  let non_matching_line = {i};")
                             };
                             if let Ok(Some((sc, ec))) =
-                                nfa_match_line_slice(nfa, line.as_bytes(), 0, false, 0)
+                                nfa_match_line_slice(nfa, line.as_bytes(), 0, false, 0, b_chartab)
                             {
                                 matches.push((i, sc, ec));
                             }

@@ -87,8 +87,7 @@ use crate::option::{
 use crate::option_vars::*;
 use crate::quickfix::set_ref_in_quickfix;
 use crate::regexp::{
-    NUMBUFLEN, RE_MAGIC, RE_STRING, REGSUB_COPY, REGSUB_MAGIC, Regmatch, vim_regcomp,
-    vim_regexec_nl, vim_regsub,
+    NUMBUFLEN, RE_MAGIC, RE_STRING, REGSUB_MAGIC, Regmatch, vim_regcomp, vim_regexec_nl, vim_regsub,
 };
 use crate::register::{K_GREG_EXPR_SRC, get_reg_contents_str};
 use crate::runtime::{
@@ -1934,7 +1933,7 @@ pub fn pattern_match(pat: &[u8], text: Option<&[u8]>, ic: bool) -> bool {
     regmatch.set_prog(vim_regcomp(pat, RE_MAGIC + RE_STRING));
     if !regmatch.regprog.is_null() {
         regmatch.rm_ic = ic;
-        matches = vim_regexec_nl(&mut regmatch, text, 0);
+        matches = text.is_some_and(|text| vim_regexec_nl(&mut regmatch, text, 0));
         regmatch.free_prog();
     }
     opt_vars().p_cpo.set(save_cpo);
@@ -6410,45 +6409,37 @@ pub fn do_string_sub(
         let mut tail_off: usize = 0;
         let do_all = flags.to_bytes().first() == Some(&b'g');
         let mut zero_width: Option<usize> = None;
-        let str_opt = Some(str_bytes);
         let sub_bytes = sub_cstr.to_bytes();
 
-        while vim_regexec_nl(&mut regmatch, str_opt, tail_off as Colnr) {
-            let start_off = regmatch.start_offset(0, str_bytes);
-            let end_off = regmatch.end_offset(0, str_bytes);
-            if start_off == end_off {
-                if zero_width == Some(start_off) {
-                    let i = crate::mbyte::utfc_slice2len(&str_bytes[tail_off..]);
-                    if let Some(buf) = &mut out {
-                        buf.extend_from_slice(&str_bytes[tail_off..(tail_off + i).min(len)]);
-                    }
-                    tail_off = (tail_off + i).min(len);
-                    continue;
+        while vim_regexec_nl(&mut regmatch, str_bytes, tail_off as Colnr) {
+            let start_off = regmatch.match_start();
+            let end_off = regmatch.match_end();
+            // An empty match counts only once, and a `\zs` or `\ze` in a look-behind can end a
+            // match where this search started or before it: skip a character instead.
+            let passed = end_off < tail_off || (end_off == tail_off && start_off != tail_off);
+            if passed || (start_off == end_off && zero_width == Some(start_off)) {
+                if tail_off >= len {
+                    break;
                 }
+                let i = crate::mbyte::utfc_slice2len(&str_bytes[tail_off..]);
+                if let Some(buf) = &mut out {
+                    buf.extend_from_slice(&str_bytes[tail_off..(tail_off + i).min(len)]);
+                }
+                tail_off = (tail_off + i).min(len);
+                continue;
+            }
+            if start_off == end_off {
                 zero_width = Some(start_off);
             }
 
-            let sublen = vim_regsub(&mut regmatch, sub_bytes, expr, &mut [], REGSUB_MAGIC);
-            if sublen <= 0 {
+            // The text up to where the match is, then what replaces the match.
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(200));
+            let i = start_off.saturating_sub(tail_off);
+            buf.extend_from_slice(&str_bytes[tail_off..tail_off + i]);
+            if !vim_regsub(&regmatch, str_bytes, sub_bytes, expr, REGSUB_MAGIC, buf) {
                 out = None;
                 break;
             }
-            let buf = out.get_or_insert_with(|| Vec::with_capacity(200));
-
-            let i = start_off.saturating_sub(tail_off);
-            if i > 0 {
-                buf.extend_from_slice(&str_bytes[tail_off..tail_off + i]);
-            }
-            let cur_len = buf.len();
-            buf.resize(cur_len + (sublen as usize), 0);
-            vim_regsub(
-                &mut regmatch,
-                sub_bytes,
-                expr,
-                &mut buf[cur_len..cur_len + (sublen as usize)],
-                REGSUB_COPY | REGSUB_MAGIC,
-            );
-            buf.truncate(cur_len + (sublen as usize) - 1);
             tail_off = end_off.min(len);
             if tail_off >= len {
                 break;

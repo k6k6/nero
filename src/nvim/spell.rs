@@ -369,7 +369,7 @@ pub fn spell_check(
                 regmatch.rm_ic = false;
                 let r = vim_regexec(&mut regmatch, ptr_bytes, 0);
                 if r {
-                    *capcol = regmatch.end_offset(0, ptr_bytes) as i32;
+                    *capcol = regmatch.match_end() as i32;
                 }
             }
             return utfc_ptr2len(ptr_bytes) as usize;
@@ -2217,7 +2217,7 @@ pub fn check_need_cap(wp: &WinInfoInfo, lnum: Linenr, col: Colnr) -> bool {
                 break;
             }
             if vim_regexec(&mut regmatch, p_bytes, 0)
-                && p_idx + regmatch.end_offset(0, p_bytes) == endcol as usize
+                && p_idx + regmatch.match_end() == endcol as usize
             {
                 need_cap = true;
                 break;
