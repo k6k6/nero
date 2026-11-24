@@ -53,6 +53,7 @@ pub struct Bhdr {
     pub bh_data: Vec<u8>,
     pub bh_page_count: u32,
     pub bh_flags: u32,
+    pub(crate) bh_data_evicted: bool,
 }
 
 impl Bhdr {
@@ -221,6 +222,9 @@ pub fn mf_close_file(buf: &FileBuf, getlines: bool) {
     let Some(mut mfp_ref) = buf.b_ml.mfp_opt() else {
         return;
     };
+    if !mf_restore_evicted_blocks(&mut mfp_ref) {
+        return;
+    }
     if close(mfp_ref.mf_fd) < 0 {
         emsg(gettext(E_SWAPCLOSE));
     }
@@ -292,6 +296,16 @@ pub fn mf_get(mfp: &mut Memfile, nr: Blocknr, page_count: u32) -> Option<BhdrId>
     }
 
     if let Some(hp_id) = mfp.find_bhdr(nr) {
+        if mfp.bhdr(hp_id).bh_data_evicted {
+            let page_count = mfp.bhdr(hp_id).bh_page_count;
+            let mut bhdr = mf_alloc_bhdr(mfp, nr, page_count, BH_LOCKED);
+            if !mf_read(mfp, &mut bhdr) {
+                return None;
+            }
+            let cached = mfp.bhdr_mut(hp_id);
+            cached.bh_data = bhdr.bh_data;
+            cached.bh_data_evicted = false;
+        }
         mfp.bhdr_mut(hp_id).bh_flags |= BH_LOCKED;
         return Some(hp_id);
     }
@@ -342,6 +356,7 @@ pub fn mf_free(mfp: &mut Memfile, hp_id: BhdrId) {
             bh_data: Vec::new(),
             bh_page_count: page_count,
             bh_flags: 0,
+            bh_data_evicted: false,
         });
     }
 }
@@ -428,6 +443,55 @@ pub fn mf_set_dirty(mfp: &mut Memfile) {
     mfp.mf_dirty = MF_DIRTY_YES;
 }
 
+fn mf_restore_evicted_blocks(mfp: &mut Memfile) -> bool {
+    let evicted_blocks: Vec<(Blocknr, u32)> = mfp
+        .mf_blocks
+        .iter()
+        .flatten()
+        .filter(|bhdr| bhdr.bh_data_evicted)
+        .map(|bhdr| (bhdr.bh_bnum, bhdr.bh_page_count))
+        .collect();
+
+    for (bnum, page_count) in evicted_blocks {
+        let Some(hp_id) = mf_get(mfp, bnum, page_count) else {
+            return false;
+        };
+        mf_put(mfp, hp_id, false, false);
+    }
+    true
+}
+
+/// Release clean block payloads that are backed by the swap file.
+///
+/// Keep block headers and IDs resident: Memline chunks retain IDs for their serialized blocks.
+pub fn mf_release_clean_blocks(mfp: &mut Memfile) -> usize {
+    if mfp.mf_fd < 0 {
+        return 0;
+    }
+
+    let mut released = 0;
+    for bhdr in mfp.mf_blocks.iter_mut().flatten() {
+        let Some(end) = bhdr.bh_bnum.checked_add(i64::from(bhdr.bh_page_count)) else {
+            continue;
+        };
+        if bhdr.bh_bnum <= 1
+            || end > mfp.mf_infile_count
+            || bhdr.bh_page_count == 0
+            || bhdr.bh_data.is_empty()
+            || bhdr.bh_flags & (BH_DIRTY | BH_LOCKED) != 0
+            || bhdr.bh_data_evicted
+        {
+            continue;
+        }
+
+        bhdr.bh_data = Vec::new();
+        bhdr.bh_data_evicted = true;
+        released += 1;
+    }
+
+    released
+}
+
 /// Release as many blocks as possible.
 pub fn mf_release_all() -> bool {
     let mut retval = false;
@@ -462,6 +526,7 @@ fn mf_alloc_bhdr(mfp: &mut Memfile, bnum: Blocknr, page_count: u32, flags: u32) 
         bh_data: vec![0u8; len],
         bh_page_count: page_count,
         bh_flags: flags,
+        bh_data_evicted: false,
     }
 }
 
@@ -718,6 +783,7 @@ mod tests {
                 bh_data: Vec::new(),
                 bh_page_count: 1,
                 bh_flags: 0,
+                bh_data_evicted: false,
             };
             let id = mfp.insert_bhdr(bhdr);
             assert_eq!(Some(id), mfp.find_bhdr(key));
@@ -756,5 +822,62 @@ mod tests {
                 assert_eq!(mfp.bhdr(id).bh_bnum, key);
             }
         }
+    }
+
+    #[test]
+    fn clean_swap_block_payloads_are_evicted_and_reloaded_on_demand() {
+        let _guard = crate::globals::TEST_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _editor = crate::main_init::test_editor();
+        static NEXT_TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "nero-memfile-eviction-{}-{}.swp",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        let fname = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let mut mfp = mf_open(Some(fname), O_CREAT | O_TRUNC | O_RDWR).expect("mf_open failed");
+
+        let block0 = mf_new(&mut mfp, false, 1);
+        let block1 = mf_new(&mut mfp, false, 1);
+        let data_block = mf_new(&mut mfp, false, 2);
+        let mut expected: Vec<u8> = (0..(mfp.mf_page_size as usize * 2))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        mfp.bhdr_mut(data_block).bh_data.copy_from_slice(&expected);
+        let data_bnum = mfp.bhdr(data_block).bh_bnum;
+
+        assert!(mf_sync(&mut mfp, 0));
+        assert_eq!(mf_release_clean_blocks(&mut mfp), 0); // Locked pages stay resident.
+        mf_put(&mut mfp, block0, false, false);
+        mf_put(&mut mfp, block1, false, false);
+        mf_put(&mut mfp, data_block, false, false);
+
+        assert_eq!(mf_release_clean_blocks(&mut mfp), 1);
+        assert!(mfp.bhdr(data_block).bh_data_evicted);
+        assert!(mfp.bhdr(data_block).bh_data.is_empty());
+
+        let reloaded = mf_get(&mut mfp, data_bnum, 2).expect("mf_get failed");
+        assert_eq!(reloaded, data_block);
+        assert!(!mfp.bhdr(reloaded).bh_data_evicted);
+        assert_eq!(mfp.bhdr(reloaded).bh_data, expected);
+
+        let changed_byte = expected[0] ^ 0xff;
+        mfp.bhdr_mut(reloaded).bh_data[0] = changed_byte;
+        expected[0] = changed_byte;
+        mf_put(&mut mfp, reloaded, true, false);
+        assert!(mf_sync(&mut mfp, 0));
+        assert_eq!(mf_release_clean_blocks(&mut mfp), 1);
+        assert!(mfp.bhdr(reloaded).bh_data_evicted);
+
+        let reloaded_again = mf_get(&mut mfp, data_bnum, 2).expect("mf_get failed");
+        assert_eq!(reloaded_again, data_block);
+        assert_eq!(mfp.bhdr(reloaded_again).bh_data, expected);
+        mf_put(&mut mfp, reloaded_again, false, false);
+
+        mf_close(Some(mfp), true);
+        assert!(!path.exists());
     }
 }

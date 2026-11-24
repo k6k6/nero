@@ -2171,6 +2171,7 @@ fn ml_sync_swap_blocks(buf: &FileBuf) {
                     bh_data: vec![0u8; txt_end as usize],
                     bh_page_count: page_count,
                     bh_flags: BH_DIRTY,
+                    bh_data_evicted: false,
                 };
                 hp.set_db_id(DATA_ID);
                 hp.set_db_txt_end(txt_end);
@@ -2363,6 +2364,7 @@ pub fn ml_sync_all(check_file: i32, check_char: i32, do_fsync: bool) {
                     0
                 });
             mf_sync(&mut buf.b_ml.mfp_mut(), sync_flags);
+            let _ = crate::memfile::mf_release_clean_blocks(&mut buf.b_ml.mfp_mut());
             if check_char != 0 && os_char_avail() {
                 break;
             }
@@ -2388,6 +2390,7 @@ pub fn ml_preserve(buf: &FileBuf, message: bool, do_fsync: bool) {
         &mut buf.b_ml.mfp_mut(),
         MFS_ALL | if do_fsync { MFS_FLUSH } else { 0 },
     );
+    let _ = crate::memfile::mf_release_clean_blocks(&mut buf.b_ml.mfp_mut());
 
     input_state()
         .got_int

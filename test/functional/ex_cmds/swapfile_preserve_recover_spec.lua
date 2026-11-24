@@ -79,7 +79,7 @@ describe("preserve and (R)ecover with custom 'directory'", function()
     return eval('g:swapname'):match('[^\n]*$')
   end
 
-  local function test_recover(swappath1)
+  local function test_recover(swappath1, expected_text)
     -- Start another Nvim instance.
     local nvim2 =
       n.new_session(false, { args = { '-u', 'NONE', '-i', 'NONE', '--embed' }, merge = false })
@@ -94,7 +94,7 @@ describe("preserve and (R)ecover with custom 'directory'", function()
 
     local swappath2 = eval('g:swapname')
 
-    expect('sometext')
+    expect(expected_text or 'sometext')
     -- swapfile from session 1 should end in .swp
     eq(testfile .. '.swp', string.match(swappath1, '[^%%]+$'))
     -- swapfile from session 2 should end in .swo
@@ -110,6 +110,27 @@ describe("preserve and (R)ecover with custom 'directory'", function()
     neq(nil, uv.fs_stat(swappath1))
     eq(0, vim.uv.kill(eval('getpid()'), 'sigkill'))
     test_recover(swappath1)
+  end)
+
+  it('preserves recovery data when swapfile is toggled', function()
+    local swappath1 = setup_swapname()
+    command('preserve')
+    command('set noswapfile')
+    command('set swapfile')
+    command('preserve')
+    neq(nil, uv.fs_stat(swappath1))
+    eq(0, vim.uv.kill(eval('getpid()'), 'sigkill'))
+    test_recover(swappath1)
+  end)
+
+  it('updates recovery data after a swap block is evicted', function()
+    local swappath1 = setup_swapname()
+    command('preserve')
+    command('call setline(1, "updatedtext")')
+    command('preserve')
+    neq(nil, uv.fs_stat(swappath1))
+    eq(0, vim.uv.kill(eval('getpid()'), 'sigkill'))
+    test_recover(swappath1, 'updatedtext')
   end)
 
   it('closing stdio channel without :preserve #22096', function()
