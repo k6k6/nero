@@ -266,6 +266,30 @@ describe('fileio', function()
     eq(lines, api.nvim_buf_get_lines(0, 0, -1, true))
   end)
 
+  it('edits, yanks and undoes lines sharing a read block', function()
+    clear()
+    local lines = {
+      'first line from the input block',
+      'second line from the input block',
+      'third line from the input block',
+    }
+    fn.writefile(lines, 'Xtest_fileio_chunks')
+    command('edit Xtest_fileio_chunks')
+
+    feed('gg2yyGp')
+    local pasted = { lines[1], lines[2], lines[3], lines[1], lines[2] }
+    eq(pasted, api.nvim_buf_get_lines(0, 0, -1, true))
+    feed('gg0rF')
+    eq('First line from the input block', api.nvim_buf_get_lines(0, 0, 1, true)[1])
+    eq({ lines[1], lines[2] }, fn.getreg('"', 1, true))
+    feed('u')
+    eq(pasted, api.nvim_buf_get_lines(0, 0, -1, true))
+    feed('u')
+    eq(lines, api.nvim_buf_get_lines(0, 0, -1, true))
+    feed('<C-r>')
+    eq(pasted, api.nvim_buf_get_lines(0, 0, -1, true))
+  end)
+
   it("read invalid u8 over INT_MAX doesn't segfault", function()
     clear()
     command('call writefile(0zFFFFFFFF, "Xtest-u8-int-max")')
