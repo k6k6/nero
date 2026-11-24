@@ -615,7 +615,6 @@ pub fn do_record(c: i32) -> bool {
             retval = false;
         } else {
             input_state().reg_recording.set(c);
-            showmode();
             REG_STATE.with(|s| s.do_record_regname.set(c));
             retval = true;
             apply_autocmds(
@@ -625,6 +624,7 @@ pub fn do_record(c: i32) -> bool {
                 false,
                 curbuf_opt().as_deref(),
             );
+            showmode();
         }
     } else {
         let mut save_v_event: SaveVEvent = SaveVEvent::new();
@@ -2959,7 +2959,7 @@ pub fn write_reg_contents_ex(
     }
 }
 
-pub fn prepare_yankreg_from_object(reg: &mut Yankreg, regtype: NvimString, _lines: usize) -> bool {
+pub fn prepare_yankreg_from_object(reg: &mut Yankreg, regtype: NvimString) -> bool {
     let type_ch = if !regtype.data.is_null() {
         regtype.first_byte()
     } else {

@@ -74,8 +74,8 @@ use crate::main_init::getout;
 use crate::mark::{copy_jumplist, free_jumplist, setmark, setpcmark};
 use crate::r#match::clear_matches;
 use crate::message::{
-    K_ZINDEX_MESSAGES, emsg, iemsg, internal_error, msg, msg_clr_eos_force, msg_grid_validate,
-    msg_ui_flush, semsg, set_keep_msg,
+    emsg, iemsg, internal_error, msg, msg_clr_eos_force, msg_grid_validate, msg_ui_flush, semsg,
+    set_keep_msg,
 };
 use crate::mouse::{reset_dragwin, setmouse};
 use crate::r#move::{
@@ -2187,15 +2187,14 @@ pub fn ui_ext_win_position(wp: &WinInfoInfo, validate: bool) {
 
         let mut comp_row = (row as i32) - if south { wp.w_height_outer.get() } else { 0 };
         let mut comp_col = (col as i32) - if east { wp.w_width_outer.get() } else { 0 };
-        let above_ch = if wp.w_config.borrow().zindex < K_ZINDEX_MESSAGES {
-            opt_vars().p_ch.get() as i32
-        } else {
-            0
-        };
         comp_row += grid_comp_row;
         comp_col += grid_comp_col;
         comp_row = comp_row
-            .min(screen_state().rows_global.get() - wp.w_height_outer.get() - above_ch)
+            .min(
+                screen_state().rows_global.get()
+                    - wp.w_height_outer.get()
+                    - crate::winfloat::win_float_above_ch(wp),
+            )
             .max(0);
         if !c.fixed || east {
             comp_col = comp_col
@@ -6182,6 +6181,22 @@ pub fn win_find_tabpage(win: &WinInfoInfo) -> Option<crate::globals::TabpagePtr>
     None
 }
 
+fn win_float_neighbor(tp: &TabPageInfo) -> Option<crate::globals::WinPtr> {
+    let wp = if workspace_state().curtab.get() == tp {
+        workspace_state().prevwin.get()
+    } else {
+        tp.tp_prevwin.get()
+    };
+    let res = if tabpage_win_valid(Some(tp), wp.opt()) && !wp.w_floating.get() {
+        wp
+    } else if workspace_state().curtab.get() == tp {
+        workspace_state().firstwin.get()
+    } else {
+        tp.tp_firstwin.get()
+    };
+    (!res.is_null()).then_some(res)
+}
+
 pub fn win_vert_neighbor(
     tp: &TabPageInfo,
     wp: &WinInfoInfo,
@@ -6189,15 +6204,7 @@ pub fn win_vert_neighbor(
     mut count: i32,
 ) -> Option<crate::globals::WinPtr> {
     if wp.w_floating.get() {
-        let res = if let Some(pw) = prevwin_opt()
-            && win_valid(Some(&pw))
-            && !pw.w_floating.get()
-        {
-            pw
-        } else {
-            workspace_state().firstwin.get()
-        };
-        return (!res.is_null()).then_some(res);
+        return win_float_neighbor(tp);
     }
 
     let mut foundfr = wp.frame();
@@ -6259,15 +6266,7 @@ pub fn win_horz_neighbor(
     mut count: i32,
 ) -> Option<crate::globals::WinPtr> {
     if wp.w_floating.get() {
-        let res = if let Some(pw) = prevwin_opt()
-            && win_valid(Some(&pw))
-            && !pw.w_floating.get()
-        {
-            pw
-        } else {
-            workspace_state().firstwin.get()
-        };
-        return (!res.is_null()).then_some(res);
+        return win_float_neighbor(tp);
     }
 
     let mut foundfr = wp.frame();
@@ -7861,6 +7860,7 @@ fn win_fix_cursor(normal: bool) {
 
     if !wp.w_do_win_fix_cursor.get()
         || (*wp).buf().b_ml.ml_line_count.get() < wp.w_view_height.get()
+        || (get_real_state() & MODE_CMDLINE) != 0
     {
         return;
     }
