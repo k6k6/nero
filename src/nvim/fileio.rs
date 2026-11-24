@@ -1127,6 +1127,7 @@ pub fn readfile(
                 }
 
                 while !error && !input_state().got_int.get() {
+                    let mut pending_lines: Vec<(Linenr, usize, usize)> = Vec::new();
                     {
                         if !skip_read {
                             size = (0x10000 + linerest).min(0x100000);
@@ -1795,16 +1796,7 @@ pub fn readfile(
                                 if skip_count == 0 {
                                     buffer_vec[ptr_idx] = 0;
                                     let len = ((ptr_idx - line_start_idx) + 1) as Colnr;
-                                    if !ml_append(
-                                        lnum,
-                                        &buffer_vec[line_start_idx
-                                            ..line_start_idx + (len as usize).saturating_sub(1)],
-                                        len,
-                                        newfile,
-                                    ) {
-                                        error = true;
-                                        break;
-                                    }
+                                    pending_lines.push((lnum, line_start_idx, (len as usize) - 1));
                                     if read_undo_file && len > 0 {
                                         sha_ctx.update(
                                             &buffer_vec
@@ -1873,16 +1865,7 @@ pub fn readfile(
                                         ff_error = EOL_DOS;
                                     }
                                 }
-                                if !ml_append(
-                                    lnum,
-                                    &buffer_vec[line_start_idx
-                                        ..line_start_idx + (len as usize).saturating_sub(1)],
-                                    len,
-                                    newfile,
-                                ) {
-                                    error = true;
-                                    break;
-                                }
+                                pending_lines.push((lnum, line_start_idx, (len as usize) - 1));
                                 if read_undo_file && len > 0 {
                                     sha_ctx.update(
                                         &buffer_vec
@@ -1905,6 +1888,32 @@ pub fn readfile(
                         size = -1;
                     }
                     linerest = (ptr_idx as isize) - (line_start_idx as isize);
+
+                    if !pending_lines.is_empty() {
+                        let shared_buf_len = pending_lines
+                            .iter()
+                            .map(|(_, start, len)| *start + *len + 1)
+                            .max()
+                            .expect("pending lines have a maximum end offset");
+                        let shared_buf =
+                            std::sync::Arc::<[u8]>::from(&buffer_vec[..shared_buf_len]);
+                        for (line_lnum, start, len) in pending_lines {
+                            let text = crate::option_vars::RcCStr::from_shared_buf(
+                                shared_buf.clone(),
+                                start,
+                                len,
+                            );
+                            if !crate::memline::ml_append_buf_cstr(
+                                &curbuf(),
+                                line_lnum,
+                                text,
+                                newfile,
+                            ) {
+                                error = true;
+                                break;
+                            }
+                        }
+                    }
 
                     if show_msg && (progress || os_hrtime() - read_start > slow_io_ns()) {
                         let mut info: FileInfo = FileInfo::new();

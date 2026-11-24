@@ -31,6 +31,7 @@ pub(crate) fn rc_cstr_from_clean_bytes(clean: &[u8]) -> std::sync::Arc<std::ffi:
 pub enum RcCStr {
     Static(&'static std::ffi::CStr),
     Shared(std::sync::Arc<std::ffi::CStr>, usize),
+    SharedBuf(std::sync::Arc<[u8]>, u32, u32),
 }
 
 impl RcCStr {
@@ -68,6 +69,20 @@ impl RcCStr {
         }
     }
 
+    pub(crate) fn from_shared_buf(buf: std::sync::Arc<[u8]>, start: usize, len: usize) -> Self {
+        if len == 0 {
+            return Self::EMPTY;
+        }
+        debug_assert!(start + len < buf.len());
+        debug_assert_eq!(buf[start + len], 0);
+        debug_assert!(!buf[start..start + len].contains(&0));
+        Self::SharedBuf(
+            buf,
+            u32::try_from(start).expect("shared line offset fits the read buffer limit"),
+            u32::try_from(len).expect("shared line length fits MAXCOL"),
+        )
+    }
+
     #[inline(always)]
     pub fn slice(&self, offset: usize) -> Self {
         match self {
@@ -78,6 +93,10 @@ impl RcCStr {
             Self::Shared(rc, start) => {
                 let len = rc.to_bytes().len();
                 Self::Shared(rc.clone(), start.saturating_add(offset).min(len))
+            }
+            Self::SharedBuf(buf, start, len) => {
+                let offset = offset.min(*len as usize) as u32;
+                Self::SharedBuf(buf.clone(), *start + offset, *len - offset)
             }
         }
     }
@@ -91,6 +110,12 @@ impl RcCStr {
                 let len = s.to_bytes().len();
                 &s[(*start).min(len)..]
             }
+            Self::SharedBuf(buf, start, len) => {
+                let start = *start as usize;
+                let len = *len as usize;
+                std::ffi::CStr::from_bytes_with_nul(&buf[start..start + len + 1])
+                    .expect("shared line buffer contains a NUL-terminated line")
+            }
         }
     }
 
@@ -103,6 +128,10 @@ impl RcCStr {
                 let b = s.to_bytes();
                 &b[(*start).min(b.len())..]
             }
+            Self::SharedBuf(buf, start, len) => {
+                let start = *start as usize;
+                &buf[start..start + *len as usize]
+            }
         }
     }
 
@@ -114,6 +143,10 @@ impl RcCStr {
             Self::Shared(s, start) => {
                 let b = s.to_bytes_with_nul();
                 &b[(*start).min(b.len().saturating_sub(1))..]
+            }
+            Self::SharedBuf(buf, start, len) => {
+                let start = *start as usize;
+                &buf[start..=start + *len as usize]
             }
         }
     }
@@ -136,6 +169,11 @@ impl RcCStr {
                 start: *start,
                 with_nul: false,
             },
+            Self::SharedBuf(buf, start, len) => RcSlice {
+                buf: RcSliceBuf::SharedBuf(buf.clone(), *start + *len),
+                start: *start as usize,
+                with_nul: false,
+            },
         }
     }
 
@@ -150,6 +188,11 @@ impl RcCStr {
             Self::Shared(rc, start) => RcSlice {
                 buf: RcSliceBuf::SharedCStr(rc),
                 start,
+                with_nul: false,
+            },
+            Self::SharedBuf(buf, start, len) => RcSlice {
+                buf: RcSliceBuf::SharedBuf(buf, start + len),
+                start: start as usize,
                 with_nul: false,
             },
         }
@@ -168,6 +211,11 @@ impl RcCStr {
                 start: *start,
                 with_nul: true,
             },
+            Self::SharedBuf(buf, start, len) => RcSlice {
+                buf: RcSliceBuf::SharedBuf(buf.clone(), *start + *len),
+                start: *start as usize,
+                with_nul: true,
+            },
         }
     }
 
@@ -182,6 +230,11 @@ impl RcCStr {
             Self::Shared(rc, start) => RcSlice {
                 buf: RcSliceBuf::SharedCStr(rc),
                 start,
+                with_nul: true,
+            },
+            Self::SharedBuf(buf, start, len) => RcSlice {
+                buf: RcSliceBuf::SharedBuf(buf, start + len),
+                start: start as usize,
                 with_nul: true,
             },
         }
@@ -280,6 +333,7 @@ enum RcSliceBuf {
     Null,
     Static(&'static std::ffi::CStr),
     SharedCStr(std::sync::Arc<std::ffi::CStr>),
+    SharedBuf(std::sync::Arc<[u8]>, u32),
     SharedBytes(std::rc::Rc<[u8]>),
 }
 
@@ -369,6 +423,9 @@ impl RcSlice {
                     && a.to_bytes_with_nul().len() == b.to_bytes_with_nul().len()
             }
             (RcSliceBuf::SharedCStr(a), RcSliceBuf::SharedCStr(b)) => std::sync::Arc::ptr_eq(a, b),
+            (RcSliceBuf::SharedBuf(a, end_a), RcSliceBuf::SharedBuf(b, end_b)) => {
+                end_a == end_b && std::sync::Arc::ptr_eq(a, b)
+            }
             (RcSliceBuf::SharedBytes(a), RcSliceBuf::SharedBytes(b)) => std::rc::Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -388,14 +445,24 @@ impl RcSlice {
             RcSliceBuf::Null => &[],
             RcSliceBuf::Static(s) => s.to_bytes_with_nul(),
             RcSliceBuf::SharedCStr(ref s) => s.to_bytes_with_nul(),
+            RcSliceBuf::SharedBuf(ref s, _) => s,
             RcSliceBuf::SharedBytes(ref s) => s,
+        }
+    }
+
+    #[inline(always)]
+    fn view_end(&self) -> usize {
+        match &self.buf {
+            RcSliceBuf::SharedBuf(_, end) => *end as usize + 1,
+            _ => self.raw_buf().len(),
         }
     }
 
     #[inline(always)]
     pub fn cstr_buf(&self) -> &[u8] {
         let b = self.raw_buf();
-        &b[self.start.min(b.len())..]
+        let end = self.view_end().min(b.len());
+        &b[self.start.min(end)..end]
     }
 
     #[inline(always)]
@@ -409,6 +476,9 @@ impl RcSlice {
             RcSliceBuf::SharedCStr(ref s) => {
                 let b = s.to_bytes();
                 &b[self.start.min(b.len())..]
+            }
+            RcSliceBuf::SharedBuf(ref b, end) => {
+                crate::memory::bytes_until_nul(&b[self.start.min(end as usize)..=end as usize])
             }
             RcSliceBuf::SharedBytes(ref b) => {
                 crate::memory::bytes_until_nul(&b[self.start.min(b.len())..])
@@ -441,6 +511,10 @@ impl RcSlice {
                     &s[self.start.min(len)..]
                 }
             }
+            RcSliceBuf::SharedBuf(ref b, end) => std::ffi::CStr::from_bytes_until_nul(
+                &b[self.start.min(end as usize)..=end as usize],
+            )
+            .unwrap_or(c""),
             RcSliceBuf::SharedBytes(ref b) => {
                 std::ffi::CStr::from_bytes_until_nul(&b[self.start.min(b.len())..]).unwrap_or(c"")
             }
@@ -472,6 +546,10 @@ impl RcSlice {
             RcSliceBuf::Static(s) => {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
             }
+            RcSliceBuf::SharedBuf(_, _) => {
+                self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(self.cstr_buf()));
+                self.start = 0;
+            }
             RcSliceBuf::SharedCStr(ref s) => {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
             }
@@ -498,6 +576,10 @@ impl RcSlice {
         if matches!(self.buf, RcSliceBuf::Null) {
             return f(&mut []);
         }
+        let shared_buf_end = match &self.buf {
+            RcSliceBuf::SharedBuf(_, end) => Some(*end as usize),
+            _ => None,
+        };
         let mut shared_mask = 0u64;
         for (i, sib) in siblings.iter_mut().enumerate() {
             if i < 64 && self.shares_buf(sib) {
@@ -509,6 +591,9 @@ impl RcSlice {
             RcSliceBuf::Null => unreachable!(),
             RcSliceBuf::Static(s) => {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
+            }
+            RcSliceBuf::SharedBuf(ref b, end) => {
+                self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(&b[..=end as usize]));
             }
             RcSliceBuf::SharedCStr(ref s) => {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
@@ -523,8 +608,12 @@ impl RcSlice {
             unreachable!()
         };
         let buf_mut = std::rc::Rc::get_mut(rc).expect("Rc<[u8]> is uniquely owned");
-        let start = self.start.min(buf_mut.len());
-        let tail = &mut buf_mut[start..];
+        let tail_end = shared_buf_end
+            .map(|end| end + 1)
+            .unwrap_or(buf_mut.len())
+            .min(buf_mut.len());
+        let start = self.start.min(tail_end);
+        let tail = &mut buf_mut[start..tail_end];
         let res = if mut_bytes_only {
             let len = crate::memory::bytes_until_nul(tail).len();
             f(&mut tail[..len])
@@ -547,9 +636,10 @@ impl RcSlice {
             return Self::from_cstr(sub);
         }
         let buf_ptr = b.as_ptr() as usize;
+        let view_end = self.view_end().min(b.len());
         let sub_ptr = sub.as_ptr() as usize;
-        if sub_ptr >= buf_ptr && sub_ptr < buf_ptr + b.len() {
-            let off = (sub_ptr - buf_ptr).min(b.len().saturating_sub(1));
+        if sub_ptr >= buf_ptr && sub_ptr < buf_ptr + view_end {
+            let off = (sub_ptr - buf_ptr).min(view_end.saturating_sub(1));
             let mut res = self.clone();
             res.start = off;
             res
@@ -565,9 +655,10 @@ impl RcSlice {
             return Self::from_bytes(sub);
         }
         let buf_ptr = b.as_ptr() as usize;
+        let view_end = self.view_end().min(b.len());
         let sub_ptr = sub.as_ptr() as usize;
-        if sub_ptr >= buf_ptr && sub_ptr <= buf_ptr + b.len() {
-            let off = (sub_ptr - buf_ptr).min(b.len().saturating_sub(1));
+        if sub_ptr >= buf_ptr && sub_ptr <= buf_ptr + view_end {
+            let off = (sub_ptr - buf_ptr).min(view_end.saturating_sub(1));
             let mut res = self.clone();
             res.start = off;
             res
@@ -628,7 +719,7 @@ impl RcSlice {
         if self.is_null() {
             return Self::NULL;
         }
-        let max_step = self.raw_buf().len().saturating_sub(1 + self.start);
+        let max_step = self.view_end().saturating_sub(1 + self.start);
         let step = n.min(max_step);
         let mut res = self.clone();
         res.start += step;
@@ -2311,5 +2402,56 @@ mod tests {
         assert_eq!(rc.slice(2).as_cstr(), c"llo");
         assert!(RcCStr::from_bytes(b"").is_empty());
         assert!(RcCStr::from_bytes(b"\0abc").is_empty());
+    }
+
+    #[test]
+    fn shared_line_views_preserve_rcslice_bounds_and_copy_on_write() {
+        let backing = std::sync::Arc::<[u8]>::from(&b"first\0second\0"[..]);
+        let first = RcCStr::from_shared_buf(backing.clone(), 0, 5);
+        let second = RcCStr::from_shared_buf(backing.clone(), 6, 6);
+
+        assert_eq!(first.to_bytes(), b"first");
+        assert_eq!(first.to_bytes_with_nul(), b"first\0");
+        assert_eq!(first.slice(2).to_bytes(), b"rst");
+        assert_eq!(second.as_cstr(), c"second");
+        assert_eq!(first.to_bytes_slice().as_bytes(), b"first");
+        assert_eq!(first.to_bytes_with_nul_slice().as_slice(), b"first\0");
+
+        let first_slice = first.to_bytes_slice();
+        let mut mutable = first_slice.clone();
+        let second_slice = second.to_bytes_slice();
+        assert!(first_slice.shares_buf(&mutable));
+        assert!(!first_slice.shares_buf(&second_slice));
+
+        mutable.cstr_buf_mut()[0] = b'F';
+        assert_eq!(mutable.as_bytes(), b"First");
+        assert_eq!(first.as_cstr(), c"first");
+        assert_eq!(second.as_cstr(), c"second");
+
+        let mut first_line = first.to_bytes_slice();
+        let mut first_alias = first.to_bytes_slice().wrapping_add(1);
+        let mut second_line = second.to_bytes_slice();
+        first_line.mutate_in_place(&mut [&mut first_alias, &mut second_line], false, |bytes| {
+            bytes[0] = b'F'
+        });
+        assert_eq!(first_line.as_bytes(), b"First");
+        assert_eq!(first_alias.as_bytes(), b"irst");
+        assert_eq!(second_line.as_bytes(), b"second");
+        assert!(first_line.shares_buf(&first_alias));
+        assert!(!first_line.shares_buf(&second_line));
+
+        let mut second_line = second.to_bytes_slice();
+        let mut second_alias = second.to_bytes_slice().wrapping_add(1);
+        second_line.mutate_in_place(&mut [&mut second_alias], false, |bytes| bytes[0] = b'S');
+        assert_eq!(second_line.as_bytes(), b"Second");
+        assert_eq!(second_alias.as_bytes(), b"econd");
+        assert_eq!(first.as_cstr(), c"first");
+
+        let mut first_base = first.to_bytes_slice();
+        let mut first_suffix = first.slice(2).to_bytes_slice();
+        first_suffix.mutate_in_place(&mut [&mut first_base], false, |bytes| bytes[0] = b'X');
+        assert_eq!(first_suffix.as_bytes(), b"Xst");
+        assert_eq!(first_base.as_bytes(), b"fiXst");
+        assert!(first_suffix.shares_buf(&first_base));
     }
 }
