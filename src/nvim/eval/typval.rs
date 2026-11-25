@@ -2833,12 +2833,11 @@ fn item_compare(si1: &ListSortItem, si2: &ListSortItem, keep_zero: bool, info: &
             tv_get_float(tv2)
         };
 
-        res = if v1 == v2 {
-            0
-        } else if v1 > v2 {
-            1
-        } else {
+        // uniq() keeps upstream's comparison, by which NaN equals nothing.
+        res = if keep_zero && (v1.is_nan() || v2.is_nan()) {
             -1
+        } else {
+            crate::math::float_sort_order(v1, v2) as i32
         };
         if res == 0 && !keep_zero {
             res = if si1.idx > si2.idx { 1 } else { -1 };
@@ -3028,7 +3027,9 @@ fn do_sort(l: &TvList, info: &mut Sortinfo) {
     if !use_custom {
         ptrs.sort_by(|a, b| item_compare(a, b, false, info).cmp(&0));
     } else {
-        ptrs.sort_by(|a, b| item_compare2(a, b, false, info).cmp(&0));
+        // A compare function need not be a total order, which `sort_by()`
+        // requires.
+        crate::memory::qsort_by(&mut ptrs, |a, b| item_compare2(a, b, false, info).cmp(&0));
     }
     if !info.item_compare_func_err {
         l.lv_first.set(ListitemId::NULL);
