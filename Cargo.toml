@@ -61,7 +61,9 @@ codegen-units = 256
 opt-level = 1
 
 [profile.release]
+opt-level = 3
 lto = "thin"
+strip = true
 
 [lints.clippy]
 doc_lazy_continuation = "allow"

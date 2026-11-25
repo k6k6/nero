@@ -135,9 +135,194 @@ fn parse_deps_txt(manifest_dir: &Path) -> HashMap<String, String> {
     map
 }
 
+// Only explicitly scoped flags affect bundled dependencies; ambient CFLAGS
+// remain untouched. Keep the same list for Cargo reruns and cache keys.
+pub const BUILD_ENV_VARS: &[&str] = &[
+    "USE_BUNDLED",
+    "DEPS_IGNORE_SHA",
+    "DEPS_PREFIX",
+    "CC",
+    "AR",
+    "PATH",
+    "CL",
+    "_CL_",
+    "INCLUDE",
+    "LIB",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "SDKROOT",
+    "CARGO_BUILD_TARGET",
+    "HOST_CC",
+    "HOST_CFLAGS",
+    "TARGET_CFLAGS",
+    "TARGET_FLAGS",
+    "TARGET_LDFLAGS",
+    "TARGET_SHLDFLAGS",
+    "CROSS",
+    "HOST_SYS",
+    "TARGET_SYS",
+    "MAKEFLAGS",
+    "NERO_DEPS_CFLAGS",
+    "NERO_DEPS_LIBUV_CFLAGS",
+    "NERO_DEPS_LUAJIT_CFLAGS",
+    "NERO_DEPS_LUA_CFLAGS",
+    "NERO_DEPS_LUV_CFLAGS",
+    "NERO_DEPS_TREESITTER_CFLAGS",
+    "NERO_DEPS_PARSERS_CFLAGS",
+];
+
+const FLAG_GROUPS: &[&str] = &["LIBUV", "LUAJIT", "LUA", "LUV", "TREESITTER", "PARSERS"];
+
+#[derive(Debug, Default)]
+struct NativeFlags {
+    groups: HashMap<&'static str, Vec<String>>,
+}
+
+impl NativeFlags {
+    fn from_env(mut get: impl FnMut(&str) -> Option<String>) -> Result<Self, String> {
+        let common = parse_cflags(&get("NERO_DEPS_CFLAGS").unwrap_or_default())
+            .map_err(|e| format!("NERO_DEPS_CFLAGS: {e}"))?;
+        let mut groups = HashMap::new();
+        for &group in FLAG_GROUPS {
+            let name = format!("NERO_DEPS_{group}_CFLAGS");
+            let mut flags = common.clone();
+            flags.extend(
+                parse_cflags(&get(&name).unwrap_or_default())
+                    .map_err(|e| format!("{name}: {e}"))?,
+            );
+            groups.insert(group, flags);
+        }
+        Ok(Self { groups })
+    }
+
+    fn for_group(&self, group: &str) -> &[String] {
+        &self.groups[group]
+    }
+}
+
+// Shell-style quoting, but no expansion or command execution. Within double
+// quotes preserve backslashes before ordinary characters (including Windows paths).
+fn parse_cflags(value: &str) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && quote != Some('\'') {
+            let next = chars.next().ok_or("trailing backslash")?;
+            if quote == Some('"') && !matches!(next, '\\' | '"' | '$' | '`' | '\n') {
+                word.push('\\');
+            }
+            if next != '\n' {
+                word.push(next);
+                started = true;
+            }
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            started = true;
+        } else if quote.is_none() && ch.is_ascii_whitespace() {
+            if started {
+                flags.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote".into());
+    }
+    if started {
+        flags.push(word);
+    }
+    Ok(flags)
+}
+
+fn make_cflags(flags: &[String]) -> String {
+    flags
+        .iter()
+        .map(|flag| {
+            // Make expands dollars even inside shell quotes.
+            format!("'{}'", flag.replace('$', "$$").replace('\'', "'\\''"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// These shared-module/compiler-driver links can select a different linker
+// without changing CC. Track the effective selection, not overridden switches.
+fn selected_linker(flags: &[String]) -> Option<String> {
+    flags.iter().rev().find_map(|flag| {
+        flag.strip_prefix("-fuse-ld=").map(|name| {
+            if name.contains('/') || name.contains('\\') {
+                name.to_string()
+            } else {
+                format!("ld.{name}")
+            }
+        })
+    })
+}
+
+fn configured_linkers(
+    flags: &NativeFlags,
+    prefer_lua: bool,
+    mut get: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    let mut linkers: Vec<_> = selected_linker(flags.for_group("PARSERS"))
+        .into_iter()
+        .collect();
+    if !prefer_lua {
+        let common = parse_cflags(&get("TARGET_FLAGS").unwrap_or_default())
+            .map_err(|error| format!("TARGET_FLAGS: {error}"))?;
+        for key in ["TARGET_LDFLAGS", "TARGET_SHLDFLAGS"] {
+            let mut effective = common.clone();
+            effective.extend(
+                parse_cflags(&get(key).unwrap_or_default())
+                    .map_err(|error| format!("{key}: {error}"))?,
+            );
+            linkers.extend(selected_linker(&effective));
+        }
+    }
+    linkers.sort();
+    linkers.dedup();
+    Ok(linkers)
+}
+
+fn luajit_archiver_override(ar: Option<String>) -> Option<String> {
+    // Make assigns TARGET_AR itself, so merely exporting AR does not override
+    // it. Quote the program for both Make and the shell, retaining its options.
+    ar.map(|program| format!("TARGET_AR={} rcus", make_cflags(&[program])))
+}
+
+fn deps_stamp(
+    deps_sha: &str,
+    builder_sha: &str,
+    prefer_lua: bool,
+    inputs: &[(String, Option<String>)],
+    tools: &[String],
+) -> String {
+    // Debug formatting escapes strings and supplies delimiters, distinguishing
+    // unset from empty without aliasing keys containing colons, newlines or spaces.
+    let config = format!("{inputs:?}:{tools:?}");
+    let config_sha = sha256_reader(config.as_bytes()).expect("hashing bytes cannot fail");
+    format!(
+        "v2:{deps_sha}:builder={builder_sha}:prefer_lua={prefer_lua}:os={}:arch={}:config={config_sha}",
+        env::consts::OS,
+        env::consts::ARCH
+    )
+}
+
+fn stamp_matches(existing: Option<&str>, expected: &str) -> bool {
+    existing.is_some_and(|stamp| stamp.trim() == expected)
+}
+
 #[derive(Clone, Default)]
 struct CompilerEnv {
     vars: Vec<(String, String)>,
+    flags: Vec<String>,
 }
 
 impl CompilerEnv {
@@ -228,7 +413,92 @@ impl CompilerEnv {
                 vars.push((k.to_string(), v.to_string()));
             }
         }
-        Self { vars }
+        Self {
+            vars,
+            flags: Vec::new(),
+        }
+    }
+
+    fn with_flags(&self, flags: &[String]) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            flags: flags.to_vec(),
+        }
+    }
+
+    fn tool_identity(&self, program: &str) -> String {
+        let path_var = self
+            .vars
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| std::ffi::OsString::from(value))
+            .unwrap_or_else(|| env::var_os("PATH").unwrap_or_default());
+        let path = env::split_paths(&path_var)
+            .map(|dir| dir.join(program))
+            .find(|path| path.is_file())
+            .or_else(|| Path::new(program).is_file().then(|| PathBuf::from(program)))
+            .unwrap_or_else(|| panic!("cannot find native tool {program}"));
+        let canonical = fs::canonicalize(&path).expect("failed to resolve native tool");
+        // Cargo does not otherwise notice a compiler update at the same path.
+        if env::var_os("OUT_DIR").is_some() {
+            println!("cargo:rerun-if-changed={}", path.display());
+            println!("cargo:rerun-if-changed={}", canonical.display());
+        }
+        let metadata = fs::metadata(&canonical).expect("failed to inspect native tool");
+        let mut cmd = Command::new(program);
+        self.apply(&mut cmd);
+        cmd.arg(if program == "cl.exe" || program == "lib.exe" {
+            "/?"
+        } else {
+            "--version"
+        });
+        let output = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("cannot identify native tool {program}: {e}"));
+        format!(
+            "{canonical:?}:{}:{:?}:{:?}:{:?}:{:?}",
+            metadata.len(),
+            metadata.modified().ok(),
+            output.status.code(),
+            output.stdout,
+            output.stderr
+        )
+    }
+
+    fn native_target_identity(&self, program: &str, flags: &NativeFlags) -> Option<String> {
+        let mut native: Vec<_> = flags
+            .groups
+            .values()
+            .flatten()
+            .filter(|flag| {
+                matches!(
+                    flag.as_str(),
+                    "-march=native" | "-mtune=native" | "-mcpu=native"
+                )
+            })
+            .cloned()
+            .collect();
+        native.sort();
+        native.dedup();
+        if native.is_empty() {
+            return None;
+        }
+        // A cache copied between machines must not reuse another CPU's native
+        // instructions. Both GCC and Clang expand these switches in -###.
+        let mut cmd = Command::new(program);
+        self.apply(&mut cmd);
+        let output = cmd
+            .args(&native)
+            .args(["-###", "-E", "-x", "c", "-"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("failed to resolve native CPU flags");
+        assert!(
+            output.status.success(),
+            "native CPU probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(format!("native:{:?}:{:?}", output.stdout, output.stderr))
     }
 
     fn apply<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
@@ -240,6 +510,11 @@ impl CompilerEnv {
 }
 
 fn run_cmd(cmd: &mut Command, desc: &str) {
+    eprintln!(
+        "[deps] {:?} {:?}",
+        cmd.get_program(),
+        cmd.get_args().collect::<Vec<_>>()
+    );
     let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("failed to start {desc}: {e}"));
@@ -377,6 +652,7 @@ fn compile_c_static_lib(
                         let mut cmd = Command::new("cl.exe");
                         c_env.apply(&mut cmd);
                         cmd.args(["/nologo", "/O2", "/MD", "/W0", "/utf-8", "/std:c11", "/c"]);
+                        cmd.args(&c_env.flags);
                         for inc in includes {
                             cmd.arg(format!("/I{}", inc.display()));
                         }
@@ -397,6 +673,7 @@ fn compile_c_static_lib(
                             "-fvisibility=hidden",
                             "-c",
                         ]);
+                        cmd.args(&c_env.flags);
                         for inc in includes {
                             cmd.arg("-I").arg(inc);
                         }
@@ -452,6 +729,7 @@ fn compile_c_shared_module(
         let mut cmd = Command::new("cl.exe");
         c_env.apply(&mut cmd);
         cmd.args(["/nologo", "/O2", "/MD", "/W0", "/utf-8", "/std:c11"]);
+        cmd.args(&c_env.flags);
         for inc in includes {
             cmd.arg(format!("/I{}", inc.display()));
         }
@@ -472,6 +750,7 @@ fn compile_c_shared_module(
         let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
         let mut cmd = Command::new(&cc);
         cmd.args(["-O2", "-fPIC", "-w"]);
+        cmd.args(&c_env.flags);
         if cfg!(target_os = "macos") {
             cmd.args(["-dynamiclib", "-Wl,-undefined,dynamic_lookup"]);
         } else {
@@ -672,6 +951,21 @@ fn build_luajit(
         let mut cmd = Command::new("cmd.exe");
         c_env.apply(&mut cmd);
         cmd.current_dir(&lj_src).args(["/d", "/c", "msvcbuild.bat"]);
+        if !c_env.flags.is_empty() {
+            let inherited = c_env
+                .vars
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("_CL_"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| env::var("_CL_").unwrap_or_default());
+            let flags = c_env
+                .flags
+                .iter()
+                .map(|flag| format!("\"{}\"", flag.replace('"', "\\\"")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            cmd.env("_CL_", format!("{inherited} {flags}"));
+        }
         run_cmd(&mut cmd, "luajit msvcbuild.bat");
 
         let bin_dir = deps_prefix.join("bin");
@@ -701,6 +995,12 @@ fn build_luajit(
         let jobs = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let mut clean = Command::new(&make);
+        clean
+            .current_dir(&src_dir)
+            .arg("clean")
+            .arg(format!("CC={cc}"));
+        run_cmd(&mut clean, "luajit clean before rebuilding");
         let mut cmd = Command::new(&make);
         cmd.current_dir(&src_dir)
             .arg(format!("-j{jobs}"))
@@ -711,6 +1011,18 @@ fn build_luajit(
             .arg("CFLAGS+=-funwind-tables")
             .arg("CCDEBUG+=-g")
             .arg("Q=");
+        if let Some(archiver) = luajit_archiver_override(env::var("AR").ok()) {
+            cmd.arg(archiver);
+        }
+        if !c_env.flags.is_empty() {
+            // Only tune target code, not minilua/buildvm host tools. Keep API
+            // checks, PIC and external error-unwind support enabled.
+            cmd.arg(format!(
+                "TARGET_CFLAGS={} {} -DLUA_USE_APICHECK -funwind-tables -fPIC",
+                env::var("TARGET_CFLAGS").unwrap_or_default(),
+                make_cflags(&c_env.flags)
+            ));
+        }
         if cfg!(target_os = "macos") {
             cmd.arg("CFLAGS+=-fno-stack-check");
             if env::var("MACOSX_DEPLOYMENT_TARGET").is_err()
@@ -1025,20 +1337,70 @@ pub fn ensure_deps(manifest_dir: &Path, deps_prefix: &Path, prefer_lua: bool, fo
     if !deps_txt_path.exists() {
         return;
     }
-    let deps_sha = sha256_file(&deps_txt_path).unwrap_or_default();
-    let stamp_expected = format!("{deps_sha}:prefer_lua={prefer_lua}:os={}", env::consts::OS);
-    let stamp_path = deps_prefix.join(".deps-stamp");
-
-    if !force && deps_are_present(deps_prefix, prefer_lua) {
-        if let Ok(existing) = fs::read_to_string(&stamp_path)
-            && existing.trim() == stamp_expected
+    let flags = NativeFlags::from_env(|key| env::var(key).ok())
+        .unwrap_or_else(|error| panic!("invalid bundled dependency flags: {error}"));
+    let c_env = CompilerEnv::detect();
+    let cc = if cfg!(target_os = "windows") {
+        "cl.exe".to_string()
+    } else {
+        env::var("CC").unwrap_or_else(|_| "cc".to_string())
+    };
+    let ar = if cfg!(target_os = "windows") {
+        "lib.exe".to_string()
+    } else {
+        env::var("AR").unwrap_or_else(|_| "ar".to_string())
+    };
+    let mut tools = vec![c_env.tool_identity(&cc), c_env.tool_identity(&ar)];
+    if !cfg!(target_os = "windows") {
+        for linker in configured_linkers(&flags, prefer_lua, |key| env::var(key).ok())
+            .unwrap_or_else(|error| panic!("invalid native linker flags: {error}"))
         {
-            return;
+            tools.push(c_env.tool_identity(&linker));
         }
-        if !stamp_path.exists() {
-            let _ = fs::write(&stamp_path, &stamp_expected);
-            return;
-        }
+    }
+    if let Some(native) = c_env.native_target_identity(&cc, &flags) {
+        tools.push(native);
+    }
+    let mut inputs: Vec<_> = BUILD_ENV_VARS
+        .iter()
+        // Cargo and xtask can have different PATHs. Hash the resolved tools,
+        // not unrelated directories, so both callers share a valid cache.
+        .filter(|&&key| key != "PATH" && key != "DEPS_PREFIX")
+        .map(|key| {
+            let value = c_env
+                .vars
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.clone())
+                .or_else(|| env::var(key).ok());
+            (key.to_string(), value)
+        })
+        .collect();
+    // LuaJIT embeds PREFIX in its search paths. A copied cache must not retain
+    // the previous installation's paths, even when the environment is unset.
+    inputs.push((
+        "DEPS_PREFIX".into(),
+        Some(deps_prefix.to_string_lossy().into_owned()),
+    ));
+    let deps_sha = sha256_file(&deps_txt_path).expect("failed to hash deps.txt");
+    let builder_sha = sha256_reader(include_bytes!("deps_build.rs").as_slice())
+        .expect("hashing bytes cannot fail");
+    let stamp_expected = deps_stamp(&deps_sha, &builder_sha, prefer_lua, &inputs, &tools);
+    let stamp_path = deps_prefix.join(".deps-stamp");
+    let existing = fs::read_to_string(&stamp_path).ok();
+
+    if !force
+        && deps_are_present(deps_prefix, prefer_lua)
+        && stamp_matches(existing.as_deref(), &stamp_expected)
+    {
+        return;
+    }
+    // A failed rebuild can partially replace libraries. Do not leave a stamp
+    // that would accept this mixed set when flags are later reverted.
+    match fs::remove_file(&stamp_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => panic!("failed to invalidate dependency stamp: {error}"),
     }
 
     let deps = parse_deps_txt(manifest_dir);
@@ -1053,18 +1415,260 @@ pub fn ensure_deps(manifest_dir: &Path, deps_prefix: &Path, prefer_lua: bool, fo
     fs::create_dir_all(&build_src_dir).expect("failed to create build_src_dir");
     fs::create_dir_all(deps_prefix).expect("failed to create deps_prefix");
 
-    let c_env = CompilerEnv::detect();
-
-    build_libuv(&c_env, &deps, &downloads_dir, &build_src_dir, deps_prefix);
+    build_libuv(
+        &c_env.with_flags(flags.for_group("LIBUV")),
+        &deps,
+        &downloads_dir,
+        &build_src_dir,
+        deps_prefix,
+    );
     if prefer_lua {
-        build_lua(&c_env, &deps, &downloads_dir, &build_src_dir, deps_prefix);
+        build_lua(
+            &c_env.with_flags(flags.for_group("LUA")),
+            &deps,
+            &downloads_dir,
+            &build_src_dir,
+            deps_prefix,
+        );
     } else {
-        build_luajit(&c_env, &deps, &downloads_dir, &build_src_dir, deps_prefix);
+        build_luajit(
+            &c_env.with_flags(flags.for_group("LUAJIT")),
+            &deps,
+            &downloads_dir,
+            &build_src_dir,
+            deps_prefix,
+        );
     }
-    build_luv(&c_env, &deps, &downloads_dir, &build_src_dir, deps_prefix);
-    build_treesitter(&c_env, &deps, &downloads_dir, &build_src_dir, deps_prefix);
-    build_treesitter_parsers(&c_env, &deps, &downloads_dir, &build_src_dir, deps_prefix);
+    build_luv(
+        &c_env.with_flags(flags.for_group("LUV")),
+        &deps,
+        &downloads_dir,
+        &build_src_dir,
+        deps_prefix,
+    );
+    build_treesitter(
+        &c_env.with_flags(flags.for_group("TREESITTER")),
+        &deps,
+        &downloads_dir,
+        &build_src_dir,
+        deps_prefix,
+    );
+    build_treesitter_parsers(
+        &c_env.with_flags(flags.for_group("PARSERS")),
+        &deps,
+        &downloads_dir,
+        &build_src_dir,
+        deps_prefix,
+    );
     build_win32yank(&deps, &downloads_dir, &build_src_dir, deps_prefix);
 
-    let _ = fs::write(&stamp_path, &stamp_expected);
+    fs::write(&stamp_path, &stamp_expected).expect("failed to write dependency stamp");
+}
+
+#[cfg(test)]
+mod native_flags_tests {
+    use super::*;
+
+    #[test]
+    fn default_flags_leave_every_dependency_unchanged() {
+        let flags = NativeFlags::from_env(|_| None).unwrap();
+        for group in FLAG_GROUPS {
+            assert!(flags.for_group(group).is_empty());
+        }
+    }
+
+    #[test]
+    fn group_flags_follow_common_flags_without_affecting_other_groups() {
+        let flags = NativeFlags::from_env(|key| match key {
+            "NERO_DEPS_CFLAGS" => Some("-O3 -march=native".into()),
+            "NERO_DEPS_LUAJIT_CFLAGS" => Some("-O2".into()),
+            "NERO_DEPS_PARSERS_CFLAGS" => Some("-mtune=generic".into()),
+            // Ambient CFLAGS must not silently change scoped native builds.
+            "CFLAGS" => Some("-Ofast".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(flags.for_group("LUAJIT"), ["-O3", "-march=native", "-O2"]);
+        assert_eq!(flags.for_group("LIBUV"), ["-O3", "-march=native"]);
+        assert_eq!(
+            flags.for_group("PARSERS"),
+            ["-O3", "-march=native", "-mtune=generic"]
+        );
+    }
+
+    #[test]
+    fn compiler_flags_support_quoting_without_shell_expansion() {
+        assert_eq!(
+            parse_cflags(
+                r#"-O3 '-DNAME="two words"' "-IC:\Program Files\SDK" escaped\ space '$HOME'"#
+            )
+            .unwrap(),
+            [
+                "-O3",
+                "-DNAME=\"two words\"",
+                "-IC:\\Program Files\\SDK",
+                "escaped space",
+                "$HOME"
+            ]
+        );
+        assert_eq!(parse_cflags("'' \"\"").unwrap(), ["", ""]);
+        assert!(parse_cflags("-O3 '").is_err());
+        assert!(parse_cflags("-O3 \\").is_err());
+        assert!(
+            NativeFlags::from_env(|key| (key == "NERO_DEPS_LUV_CFLAGS").then(|| "'".into()))
+                .unwrap_err()
+                .contains("NERO_DEPS_LUV_CFLAGS")
+        );
+    }
+
+    #[test]
+    fn luajit_flags_are_quoted_for_make_and_shell() {
+        assert_eq!(
+            make_cflags(&["-O3".into(), "-DNAME=a'b $value".into()]),
+            "'-O3' '-DNAME=a'\\''b $$value'"
+        );
+    }
+
+    #[test]
+    fn native_stamp_covers_every_rebuild_input() {
+        let base: Vec<_> = BUILD_ENV_VARS
+            .iter()
+            .filter(|&&key| key != "PATH")
+            .map(|key| (key.to_string(), None))
+            .collect();
+        let tools = vec!["cc:/usr/bin/gcc:version1".into(), "ar:version1".into()];
+        let expected = deps_stamp("sources", "builder", false, &base, &tools);
+        assert_ne!(
+            expected,
+            deps_stamp("new sources", "builder", false, &base, &tools)
+        );
+        assert_ne!(
+            expected,
+            deps_stamp("sources", "new builder", false, &base, &tools)
+        );
+        assert_ne!(
+            expected,
+            deps_stamp("sources", "builder", true, &base, &tools)
+        );
+        for key in BUILD_ENV_VARS.iter().filter(|&&key| key != "PATH") {
+            let mut changed = base.clone();
+            changed.iter_mut().find(|(name, _)| name == key).unwrap().1 = Some("changed".into());
+            assert_ne!(
+                expected,
+                deps_stamp("sources", "builder", false, &changed, &tools)
+            );
+        }
+        let new_tools = vec!["cc:/usr/bin/clang:version2".into(), "ar:version1".into()];
+        assert_ne!(
+            expected,
+            deps_stamp("sources", "builder", false, &base, &new_tools)
+        );
+        let mut empty = base.clone();
+        empty
+            .iter_mut()
+            .find(|(name, _)| name == "NERO_DEPS_CFLAGS")
+            .unwrap()
+            .1 = Some(String::new());
+        assert_ne!(
+            expected,
+            deps_stamp("sources", "builder", false, &empty, &tools)
+        );
+        assert_eq!(
+            expected,
+            deps_stamp("sources", "builder", false, &base, &tools)
+        );
+    }
+
+    #[test]
+    fn missing_old_or_failed_build_stamps_are_never_adopted() {
+        assert!(!stamp_matches(None, "v2:new"));
+        assert!(!stamp_matches(
+            Some("old:prefer_lua=false:os=linux"),
+            "v2:new"
+        ));
+        assert!(!stamp_matches(Some("v2:previous-flags"), "v2:new"));
+        assert!(stamp_matches(Some("v2:new\n"), "v2:new"));
+    }
+
+    #[test]
+    fn luajit_archiver_is_explicit_only_when_configured() {
+        assert_eq!(luajit_archiver_override(None), None);
+        assert_eq!(
+            luajit_archiver_override(Some("llvm-ar".into())),
+            Some("TARGET_AR='llvm-ar' rcus".into())
+        );
+        assert_eq!(
+            luajit_archiver_override(Some("/tools/LLVM SDK/llvm-ar".into())),
+            Some("TARGET_AR='/tools/LLVM SDK/llvm-ar' rcus".into())
+        );
+    }
+
+    #[test]
+    fn native_linker_selection_honors_overrides_and_deduplicates_tools() {
+        let flags = NativeFlags::from_env(|key| match key {
+            "NERO_DEPS_CFLAGS" => Some("-O3 -flto=thin -fuse-ld=gold".into()),
+            "NERO_DEPS_PARSERS_CFLAGS" => Some("-fuse-ld=lld".into()),
+            _ => None,
+        })
+        .unwrap();
+        let linkers = configured_linkers(&flags, false, |key| match key {
+            "TARGET_FLAGS" => Some("-fuse-ld=gold".into()),
+            "TARGET_LDFLAGS" | "TARGET_SHLDFLAGS" => Some("-flto=thin -fuse-ld=lld".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(linkers, ["ld.lld"]);
+        assert_eq!(
+            selected_linker(&["-fuse-ld=bfd".into()]),
+            Some("ld.bfd".into())
+        );
+        assert_eq!(
+            selected_linker(&["-fuse-ld=/tools/ld.lld".into()]),
+            Some("/tools/ld.lld".into())
+        );
+    }
+
+    #[test]
+    fn unset_linkers_preserve_defaults_and_puc_lua_ignores_luajit_links() {
+        let flags = NativeFlags::from_env(|_| None).unwrap();
+        assert!(
+            configured_linkers(&flags, false, |_| None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            configured_linkers(&flags, true, |_| Some("-fuse-ld=nonexistent".into()))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            configured_linkers(&flags, false, |key| (key == "TARGET_LDFLAGS")
+                .then(|| "'".into()))
+            .unwrap_err()
+            .contains("TARGET_LDFLAGS")
+        );
+    }
+
+    #[test]
+    fn cache_key_changes_when_selected_linker_changes() {
+        let first = ["clang:23".into(), "llvm-ar:23".into(), "ld.lld:23.1".into()];
+        let second = ["clang:23".into(), "llvm-ar:23".into(), "ld.lld:23.2".into()];
+        assert_ne!(
+            deps_stamp("deps", "builder", false, &[], &first),
+            deps_stamp("deps", "builder", false, &[], &second)
+        );
+    }
+
+    #[test]
+    fn cache_keys_cannot_alias_delimiter_containing_inputs() {
+        let first = vec![("CC".into(), Some("gcc:AR=clang".into()))];
+        let second = vec![
+            ("CC".into(), Some("gcc".into())),
+            ("AR".into(), Some("clang".into())),
+        ];
+        assert_ne!(
+            deps_stamp("deps", "build", false, &first, &[]),
+            deps_stamp("deps", "build", false, &second, &[])
+        );
+    }
 }

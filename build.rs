@@ -280,6 +280,10 @@ fn parse_nvim_metadata(cargo_toml: &str, key: &str) -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=deps.txt");
+    println!("cargo:rerun-if-changed=src/deps_build.rs");
+    for env_var in deps_build::BUILD_ENV_VARS {
+        println!("cargo:rerun-if-env-changed={env_var}");
+    }
     for env_var in [
         "DEPS_PREFIX",
         "NVIM_VERSION_MAJOR",

@@ -150,6 +150,91 @@ The directory workload performs 2,000 `readdir()` calls on the source directory 
   USE_BUNDLED=0 cargo build
   ```
 
+### Bundled dependency compiler flags
+
+Bundled libraries keep their existing portable `-O2` defaults. To experiment
+without changing Rust optimization or ambient `CFLAGS`, append explicitly scoped
+flags:
+
+```bash
+# Targeted portable experiment: optimize only LuaJIT's native code.
+NERO_DEPS_LUAJIT_CFLAGS="-O3" cargo xtask build --release
+
+# Broader experiment: only native code changes, not the Rust profile.
+NERO_DEPS_CFLAGS="-O3" cargo xtask build --release
+
+# Tune one dependency instead of everything.
+NERO_DEPS_TREESITTER_CFLAGS="-O3" cargo xtask build --release
+
+# Local-machine-only experiment; do not distribute this build to other CPUs.
+NERO_DEPS_LUAJIT_CFLAGS="-O2 -march=native" cargo xtask build --release
+```
+
+`NERO_DEPS_CFLAGS` applies to all bundled native code. Group-specific flags
+are appended afterwards and can override the common optimization switches:
+`NERO_DEPS_LIBUV_CFLAGS`, `NERO_DEPS_LUAJIT_CFLAGS`, `NERO_DEPS_LUA_CFLAGS`
+(PUC Lua), `NERO_DEPS_LUV_CFLAGS`, `NERO_DEPS_TREESITTER_CFLAGS` (runtime), and
+`NERO_DEPS_PARSERS_CFLAGS` (all eight bundled parser modules). Values support
+shell-style quotes and escapes, but no variable expansion or command execution.
+Use compiler-native switches: GCC/Clang flags on Unix, MSVC switches such as
+`/O2 /arch:AVX2` on Windows. LuaJIT tuning on Unix applies to target code, not
+its host generators; API checks, PIC and error-unwind support are retained.
+
+The same options work with `cargo build`, `cargo xtask deps`, build, install,
+and dist. The dependency stamp covers the builder, source versions, compiler
+and archiver identity, explicitly selected native linker identity, installation
+prefix, effective compiler environment, scoped flags, and the
+compiler's resolved CPU target when using `-march=native`, `-mtune=native`, or
+`-mcpu=native`. Old or missing stamps trigger a rebuild; LuaJIT objects are
+cleaned when rebuilding.
+A failed rebuild invalidates the stamp, so reverting flags cannot accept a mixed
+set of partially replaced libraries. Clearing a flag also rebuilds its old output.
+`USE_BUNDLED=0` bypasses this machinery; system libraries are not recompiled.
+
+For isolated experiments, set `DEPS_PREFIX` to a separate `<directory>/usr`
+and `CARGO_TARGET_DIR` to a separate Rust target directory. Quick screening can
+use `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`;
+build both baseline and candidate with identical Rust settings, then repeat the
+winning workload with the normal release profile. Native switches do not tune
+LuaJIT-generated machine code, and `-O3` or `-march=native` is not assumed faster.
+
+### Bundled dependency ThinLTO (Linux)
+
+Use a matching Clang, llvm-ar, and LLD toolchain. The following command was
+verified with LLVM 23.1.5 on x86-64 Linux; it keeps the current Rust release
+profile and isolates both native libraries and Rust build artifacts:
+
+```bash
+CC=clang \
+AR=llvm-ar \
+DEPS_PREFIX="$PWD/.deps/lto/usr" \
+CARGO_TARGET_DIR="$PWD/target/lto" \
+NERO_DEPS_CFLAGS="-O3 -flto=thin" \
+NERO_DEPS_PARSERS_CFLAGS="-fuse-ld=lld" \
+TARGET_LDFLAGS="-flto=thin -fuse-ld=lld" \
+TARGET_SHLDFLAGS="-flto=thin -fuse-ld=lld" \
+RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld" \
+cargo xtask build --release
+```
+
+The binary is `target/lto/release/nero`. LuaJIT, libuv, luv, and Tree-sitter
+runtime archives contain LLVM bitcode; LLD performs native ThinLTO during the
+final editor link. Each parser module is optimized at its own shared-library
+link. LuaJIT's assembly remains native object code, not LLVM bitcode.
+
+`AR` is forwarded to LuaJIT's `TARGET_AR`; its standalone executable and shared
+library use `TARGET_LDFLAGS` and `TARGET_SHLDFLAGS`. Parser modules use the
+scoped parser compiler flags for both compilation and linking. Rust's linker
+must also use LLD to consume the native bitcode. Do not mix GCC LTO objects
+with this LLVM toolchain. This does not enable Rust/C cross-language LTO
+(`-C linker-plugin-lto` is deliberately absent).
+
+This is an opt-in build experiment, not a demonstrated speedup or a new default.
+When running build, test, install, or dist again, retain the same environment
+so they use the same libraries and build directory. Before installation, run
+with `VIMRUNTIME="$PWD/runtime"`; `cargo xtask` sets up its staged runtime and
+bundled parsers automatically.
+
 ## Platform Prerequisites
 
 ### Windows
