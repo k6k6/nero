@@ -233,6 +233,22 @@ const RAMP24: [u8; 24] = [
     0xB1, 0xBC, 0xC7, 0xD2, 0xDD, 0xE8, 0xF3, 0xFF,
 ];
 
+/// Preserve Neovim's palette independently of the selected terminal engine.
+#[cfg(feature = "ghostty-vt")]
+pub(crate) fn default_palette() -> [[u8; 3]; 256] {
+    std::array::from_fn(|index| match index {
+        0..16 => {
+            let c = ANSI_COLORS[index];
+            [c.red, c.green, c.blue]
+        }
+        16..232 => {
+            let i = index - 16;
+            [RAMP6[i / 36], RAMP6[(i / 6) % 6], RAMP6[i % 6]]
+        }
+        _ => [RAMP24[index - 232]; 3],
+    })
+}
+
 impl VTermColor {
     #[inline]
     pub const fn type_byte(&self) -> u8 {

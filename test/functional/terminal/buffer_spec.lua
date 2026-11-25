@@ -988,13 +988,15 @@ describe(':terminal buffer', function()
     local screen = Screen.new(50, 7)
     feed 'i'
     local chan = api.nvim_open_term(0, {})
-    api.nvim_chan_send(chan, '🏴‍☠️ yarrr')
-    screen:expect([[
-      🏴‍☠️ yarrr^                                          |
+    for _, case in ipairs({ { '', 'yarrr' }, { '\027c', 'ahoy!' } }) do
+      api.nvim_chan_send(chan, case[1] .. '🏴‍☠️ ' .. case[2])
+      screen:expect(([[
+      🏴‍☠️ %s^                                          |
                                                         |*5
       {5:-- TERMINAL --}                                    |
-    ]])
-    eq('🏴‍☠️ yarrr', api.nvim_get_current_line())
+    ]]):format(case[2]))
+      eq('🏴‍☠️ ' .. case[2], api.nvim_get_current_line())
+    end
   end)
 
   it('[Process exited] message does not hide last line #42334', function()

@@ -1,0 +1,3024 @@
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -24,6 +24,18 @@
+ #include <ghostty/vt/selection.h>
+ #include <ghostty/vt/style.h>
+ 
++/** Private Nero extension: preserve both pen colors on erased blank cells. */
++#define GHOSTTY_NERO_COMPAT_RETAIN_ERASE_COLORS UINT32_C(1)
++
++/** Private Nero extension: trim inactive primary blanks on height-only shrink. */
++#define GHOSTTY_NERO_COMPAT_INACTIVE_PRIMARY_SHRINK UINT32_C(2)
++
++/** Private Nero extension: retain FEFF and reserve its six display columns. */
++#define GHOSTTY_NERO_COMPAT_PRESERVE_FEFF UINT32_C(4)
++
++/** Private Nero extension: IL and DL leave the cursor column unchanged. */
++#define GHOSTTY_NERO_COMPAT_PRESERVE_LINE_EDIT_CURSOR_COL UINT32_C(8)
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -3229,6 +3241,87 @@
+                                    GhosttyTerminalOption option,
+                                    const void* value);
+ 
++/**
++ * Configure the private Nero terminal compatibility extensions.
++ *
++ * This symbol is specific to the Nero experimental library patch. It is not
++ * part of the upstream libghostty-vt API. Consumers should detect the symbol
++ * before using it and must not infer its presence from the library version.
++ *
++ * `flags` replaces the current extension configuration. Zero disables every
++ * extension and is the default for newly created terminals. The flags persist
++ * across RIS, DECSTR, and ghostty_terminal_reset(). Existing cells are not
++ * rewritten when changing this configuration.
++ *
++ * GHOSTTY_NERO_COMPAT_RETAIN_ERASE_COLORS keeps the pen's foreground and
++ * background colors, but no text attributes, on erased blank cells.
++ * GHOSTTY_NERO_COMPAT_INACTIVE_PRIMARY_SHRINK permits trimming trailing blank
++ * primary rows when the height decreases without a width change while the
++ * alternate screen is active. Live and saved primary cursors on discarded
++ * blank rows are clamped to the new last row. Other tracked references retain
++ * their ordinary protection against trimming, and width reflow is unchanged.
++ *
++ * @param terminal The terminal handle
++ * @param flags Bitwise OR of GHOSTTY_NERO_COMPAT_* flags
++ * @return GHOSTTY_SUCCESS, or GHOSTTY_INVALID_VALUE for a NULL handle or
++ *         unknown flags. Invalid input leaves the configuration unchanged.
++ * @ingroup terminal
++ */
++GHOSTTY_API GhosttyResult ghostty_nero_terminal_set_compat(
++    GhosttyTerminal terminal, uint32_t flags);
++
++/** Read a private FEFF display span (1..6 columns) from a borrowed grid ref.
++ * Ordinary cells return 1. This is separate from the upstream cell-width ABI.
++ * The reference must be valid and out_width must be non-NULL.
++ */
++GHOSTTY_API GhosttyResult ghostty_nero_grid_ref_feff_width(
++    const GhosttyGridRef* ref, uint8_t* out_width);
++
++
++/**
++ * Read the primary screen's history length, even while the alternate is active.
++ *
++ * Private Nero extension. The returned count excludes the primary screen's
++ * active area. This call does not switch screens or affect the VT parser.
++ *
++ * @return GHOSTTY_SUCCESS, or GHOSTTY_INVALID_VALUE if either pointer is NULL.
++ * @ingroup terminal
++ */
++GHOSTTY_API GhosttyResult ghostty_nero_terminal_primary_history_rows(
++    GhosttyTerminal terminal, size_t *out_rows);
++
++/**
++ * Resolve a point on the primary screen without switching the active screen.
++ *
++ * Private Nero extension. Every GhosttyPoint tag is relative to the primary
++ * screen. The reference is valid until the next mutating terminal call, as for
++ * ghostty_terminal_grid_ref(). `out_ref` may be NULL to validate a point.
++ *
++ * @return GHOSTTY_SUCCESS, GHOSTTY_INVALID_VALUE for a NULL terminal, unknown
++ *         point tag or out-of-bounds point, or GHOSTTY_UNSUPPORTED when grid
++ *         introspection and selection are both disabled.
++ * @ingroup terminal
++ */
++GHOSTTY_API GhosttyResult ghostty_nero_terminal_primary_grid_ref(
++    GhosttyTerminal terminal, GhosttyPoint point, GhosttyGridRef *out_ref);
++
++/**
++ * Track a primary-screen point without switching the active screen.
++ *
++ * Private Nero extension. The owned reference follows primary-screen content
++ * even while the alternate screen is active. Release it with
++ * ghostty_tracked_grid_ref_free(). The normal tracked-reference invalidation
++ * and terminal-destruction rules apply.
++ *
++ * @return GHOSTTY_SUCCESS, GHOSTTY_INVALID_VALUE for NULL arguments, an unknown
++ *         point tag or an out-of-bounds point, GHOSTTY_OUT_OF_MEMORY on
++ *         allocation failure, or GHOSTTY_UNSUPPORTED when grid introspection
++ *         is disabled. `out_ref` is required.
++ * @ingroup terminal
++ */
++GHOSTTY_API GhosttyResult ghostty_nero_terminal_primary_grid_ref_track(
++    GhosttyTerminal terminal, GhosttyPoint point, GhosttyTrackedGridRef *out_ref);
++
+ /** @} */
+ 
+ /** @name Writing
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -314,6 +314,11 @@
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
++        @export(&c.nero_grid_ref_feff_width, .{ .name = "ghostty_nero_grid_ref_feff_width" });
++        @export(&c.nero_terminal_set_compat, .{ .name = "ghostty_nero_terminal_set_compat" });
++        @export(&c.nero_terminal_primary_history_rows, .{ .name = "ghostty_nero_terminal_primary_history_rows" });
++        @export(&c.nero_terminal_primary_grid_ref, .{ .name = "ghostty_nero_terminal_primary_grid_ref" });
++        @export(&c.nero_terminal_primary_grid_ref_track, .{ .name = "ghostty_nero_terminal_primary_grid_ref_track" });
+         @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
+         @export(&c.terminal_vt_write_until, .{ .name = "ghostty_terminal_vt_write_until" });
+         @export(&c.terminal_scroll_viewport, .{ .name = "ghostty_terminal_scroll_viewport" });
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -1251,6 +1251,11 @@
+     /// resize/reflow behavior depends on the cursor position.
+     cursor: ?Cursor = null,
+ 
++    /// Tracked pins that may move to the previous row when trailing blank
++    /// rows are trimmed. All other tracked pins continue to protect their
++    /// rows. Used for inactive-screen cursors that may clamp on shrink.
++    trim_blank_pins: []const *Pin = &.{},
++
+     /// Whether the resize may pull rows out of scrollback back into the
+     /// active area. If false, growing rows always appends blank rows at the
+     /// bottom and a column reflow keeps the top of the active area on the
+@@ -1862,7 +1867,27 @@
+         }
+ 
+         var x: usize = 0;
++        var feff_skip_from: usize = 0;
++        var feff_skip_to: usize = 0;
+         while (x < cols_len) {
++            // Compatibility FEFF occupies up to six narrow cells. Padding
++            // before a wrapped span is not text, and a viewport narrower
++            // than the span truncates its trailing cells without adding rows.
++            // Process skips before pending_wrap so a discarded tail cannot
++            // create a spurious line break. Pins clamp to the retained cell.
++            if (cells[x].nero_feff == 7 or
++                (x >= feff_skip_from and x < feff_skip_to))
++            {
++                if (row_has_pins) for (list.tracked_pins.keys()) |p| {
++                    if (p.node != row.node or p.y != src_y or p.x != x) continue;
++                    p.node = self.node;
++                    p.x = self.x;
++                    p.y = self.y;
++                };
++                x += 1;
++                continue;
++            }
++
+             if (self.pending_wrap) {
+                 self.page_row.wrap = true;
+                 try self.cursorScrollOrNewPage(list, cap);
+@@ -1879,6 +1904,22 @@
+                 if (self.page_row.semantic_prompt == .prompt) {
+                     self.page_row.semantic_prompt = .prompt_continuation;
+                 }
++            }
++
++            if (cells[x].nero_feff == 1) {
++                const span = pagepkg.Cell.neroFeffWidth(cells, x);
++                const retained = @min(span, self.page.size.cols);
++                if (retained > self.page.size.cols - self.x) {
++                    // As with a wide-character spacer head, these cells
++                    // disappear on a later widening instead of becoming text.
++                    while (!self.pending_wrap) {
++                        self.page_cell.* = .{ .nero_feff = 7 };
++                        self.cursorForward();
++                    }
++                    continue;
++                }
++                feff_skip_from = x + retained;
++                feff_skip_to = x + span;
+             }
+ 
+             // Fast path: bulk-copy a run of simple cells directly
+@@ -2063,6 +2104,7 @@
+     /// these cells writeCell reduces to a copy of the raw cell plus
+     /// a style ref count adjustment.
+     inline fn bulkCopyable(cell: pagepkg.Cell) bool {
++        if (cell.nero_feff != 0) return false;
+         return switch (cell.content_tag) {
+             .codepoint => copyable: {
+                 if (cell.wide != .narrow) break :copyable false;
+@@ -2082,10 +2124,9 @@
+             // Grapheme data must be cloned cell-by-cell.
+             .codepoint_grapheme => false,
+ 
+-            // These are guaranteed to have no style or grapheme data
+-            // (see writeCell) so they are pure copies. The style
+-            // check is defensive so that a bg cell can never join or
+-            // extend a styled run.
++            // An inline background may carry a foreground style under the
++            // erase-colors policy. Styled backgrounds use writeCell, which
++            // remaps their page-local style IDs.
+             .bg_color_palette,
+             .bg_color_rgb,
+             => cell.style_id == stylepkg.default_id,
+@@ -2113,6 +2154,7 @@
+         "style_id",
+         "wide",
+         "hyperlink",
++        "nero_feff",
+     }, bulk_group_len);
+ 
+     /// Masked compare helper for detecting the Kitty virtual
+@@ -2134,7 +2176,8 @@
+         // A run may start on a bulk-copyable narrow cell or on a wide pair.
+         const pair_start = first.content_tag == .codepoint and
+             first.wide == .wide and
+-            !first.hyperlink;
++            !first.hyperlink and
++            first.nero_feff == 0;
+         if (!pair_start and !bulkCopyable(first)) return 0;
+ 
+         // Patterns for each cell shape admitted to the run.
+@@ -2398,18 +2441,23 @@
+                 .bg_color_palette,
+                 .bg_color_rgb,
+                 => {
+-                    // These are guaranteed to have no style or grapheme
+-                    // data associated with them so we can fast path them.
+                     self.page_cell.* = cell.*;
+-                    self.cursorForward();
+-                    return .success;
++                    // Compatibility erases retain a foreground style even
++                    // on inline-background cells. It must be remapped below.
++                    if (!cell.hasStyling()) {
++                        self.cursorForward();
++                        return .success;
++                    }
+                 },
+             }
+ 
+             // These will create issues by trying to clone managed memory that
+             // isn't set if the current dst row needs to be moved to a new page.
+             // They'll be fixed once we do properly copy the relevant memory.
+-            self.page_cell.content_tag = .codepoint;
++            self.page_cell.content_tag = switch (cell.content_tag) {
++                .codepoint_grapheme => .codepoint,
++                else => cell.content_tag,
++            };
+             self.page_cell.hyperlink = false;
+             self.page_cell.style_id = stylepkg.default_id;
+ 
+@@ -3060,7 +3108,7 @@
+                 // behavior because it seemed fine in an ocean of differing behavior
+                 // between terminal apps. I'm completely open to changing it as long
+                 // as resize behavior isn't regressed in a user-hostile way.
+-                const trimmed = self.trimTrailingBlankRows(self.rows - rows);
++                const trimmed = self.trimTrailingBlankRows(self.rows - rows, opts.trim_blank_pins);
+ 
+                 // Account for our trimmed rows in the total row cache
+                 self.total_rows -= trimmed;
+@@ -3419,6 +3467,7 @@
+ fn trimTrailingBlankRows(
+     self: *PageList,
+     max: size.CellCountInt,
++    movable_pins: []const *Pin,
+ ) size.CellCountInt {
+     var trimmed: size.CellCountInt = 0;
+     var invalidated_node: ?*List.Node = null;
+@@ -3431,14 +3480,22 @@
+         if (!rac.row.blank and
+             pagepkg.Cell.hasTextAny(row_pin.cells(.all))) return trimmed;
+ 
+-        // If our tracked pins are in this row then we cannot trim it
+-        // because it implies some sort of importance. If we trimmed this
+-        // we'd invalidate this pin, as well.
++        // A tracked pin normally protects its row. A caller may explicitly
++        // allow cursor pins to clamp upward, but an unrelated reference on
++        // that same row must still stop trimming before any pin is moved.
+         const pin_keys = self.tracked_pins.keys();
+         for (pin_keys) |p| {
+             if (p.node != row_pin.node or
+                 p.y != row_pin.y) continue;
++            if (std.mem.indexOfScalar(*Pin, movable_pins, p) != null) continue;
+             return trimmed;
++        }
++
++        for (movable_pins) |p| {
++            if (p.node != row_pin.node or p.y != row_pin.y) continue;
++            const garbage = p.garbage;
++            p.* = p.up(1).?;
++            p.garbage = garbage;
+         }
+ 
+         // No text, we can trim this row. Because it has
+@@ -12706,7 +12763,7 @@
+ 
+     const node = s.pages.last.?;
+     const old_serial = node.serial;
+-    const trimmed = s.trimTrailingBlankRows(1);
++    const trimmed = s.trimTrailingBlankRows(1, &.{});
+     s.total_rows -= trimmed;
+     try testing.expectEqual(@as(size.CellCountInt, 1), trimmed);
+     try testing.expect(!s.nodeIsValid(node, old_serial));
+@@ -16275,6 +16332,35 @@
+             .x = 0,
+             .y = 9,
+         } }, pt);
++    }
++}
++
++test "PageList Nero inactive primary shrink moves only permitted cursor pins" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    for ([_]size.CellCountInt{ 10, 2000 }) |cols| {
++        for ([_]bool{ false, true }) |protected| {
++            var s = try init(alloc, .{ .cols = cols, .rows = 6 });
++            defer s.deinit();
++            if (cols == 2000) {
++                // Put exactly one trailing row on a new page so trimming
++                // must move the cursor pin across a reclaimed page boundary.
++                while (s.pages.first == s.pages.last) _ = try s.grow();
++                try testing.expectEqual(@as(size.CellCountInt, 1), s.pages.last.?.rows());
++            }
++            const total_rows = s.totalRows();
++            const original = s.pin(.{ .active = .{ .x = 3, .y = 5 } }).?;
++            const cursor = try s.trackPin(original);
++            defer s.untrackPin(cursor);
++            const other = if (protected) try s.trackPin(original) else null;
++            defer if (other) |p| s.untrackPin(p);
++
++            try s.resize(.{ .rows = 2, .trim_blank_pins = &.{cursor} });
++            try testing.expectEqual(total_rows - @as(usize, if (protected) 0 else 4), s.totalRows());
++            try testing.expectEqual(point.Point{ .active = .{ .x = 3, .y = 1 } }, s.pointFromPin(.active, cursor.*).?);
++            if (other) |p| try testing.expect(p.eql(original));
++            try s.expectLivePageSerialsValidForTest();
++        }
+     }
+ }
+ 
+@@ -22678,3 +22764,85 @@
+     try testing.expect(next.string_bytes > standard.string_bytes and
+         next.string_bytes < 16 * standard.string_bytes);
+ }
++
++test "Nero FEFF PageList reflow keeps a span together and removes wrap padding" {
++    const testing = std.testing;
++    for ([_]bool{ false, true }) |tracked| {
++        var s = try init(testing.allocator, .{ .cols = 9, .rows = 1, .max_size = 0 });
++        defer s.deinit();
++        const original = s.pages.first.?;
++        const page = original.page();
++        page.getRowAndCell(0, 0).cell.* = .init('A');
++        page.getRowAndCell(1, 0).cell.* = .init('A');
++        for (0..6) |i| {
++            const cell = page.getRowAndCell(@intCast(i + 2), 0).cell;
++            cell.* = .init(if (i == 0) 0xFEFF else 0);
++            cell.nero_feff = @intCast(i + 1);
++        }
++        page.getRowAndCell(8, 0).cell.* = .init('Z');
++        const base = if (tracked) try s.trackPin(.{ .node = original, .x = 2, .y = 0 }) else null;
++        defer if (base) |p| s.untrackPin(p);
++        const tail = if (tracked) try s.trackPin(.{ .node = original, .x = 7, .y = 0 }) else null;
++        defer if (tail) |p| s.untrackPin(p);
++
++        try s.resize(.{ .cols = 6, .reflow = true });
++        try testing.expectEqual(@as(usize, 3), s.totalRows());
++        for (2..6) |x| {
++            const cell = s.getCell(.{ .screen = .{ .x = @intCast(x), .y = 0 } }).?.cell;
++            try testing.expectEqual(@as(u3, 7), cell.nero_feff);
++        }
++        for (0..6) |x| {
++            const cell = s.getCell(.{ .screen = .{ .x = @intCast(x), .y = 1 } }).?.cell;
++            try testing.expectEqual(@as(u3, @intCast(x + 1)), cell.nero_feff);
++            try testing.expectEqual(@as(u21, if (x == 0) 0xFEFF else 0), cell.codepoint());
++        }
++        try testing.expectEqual(@as(u21, 'Z'), s.getCell(.{ .screen = .{ .x = 0, .y = 2 } }).?.cell.codepoint());
++        if (base) |p| {
++            try testing.expectEqual(@as(size.CellCountInt, 0), p.x);
++            try testing.expectEqual(@as(u21, 0xFEFF), p.rowAndCell().cell.codepoint());
++        }
++        if (tail) |p| {
++            try testing.expectEqual(@as(size.CellCountInt, 5), p.x);
++            try testing.expectEqual(@as(u3, 6), p.rowAndCell().cell.nero_feff);
++        }
++
++        try s.resize(.{ .cols = 9, .reflow = true });
++        try testing.expectEqual(@as(u21, 'A'), s.getCell(.{ .screen = .{ .x = 0, .y = 0 } }).?.cell.codepoint());
++        try testing.expectEqual(@as(u21, 'A'), s.getCell(.{ .screen = .{ .x = 1, .y = 0 } }).?.cell.codepoint());
++        for (0..6) |x| {
++            const cell = s.getCell(.{ .screen = .{ .x = @intCast(x + 2), .y = 0 } }).?.cell;
++            try testing.expectEqual(@as(u3, @intCast(x + 1)), cell.nero_feff);
++        }
++        try testing.expectEqual(@as(u21, 'Z'), s.getCell(.{ .screen = .{ .x = 8, .y = 0 } }).?.cell.codepoint());
++    }
++}
++
++test "Nero FEFF PageList reflow truncates narrow spans and clamps tracked tails" {
++    const testing = std.testing;
++    for (1..6) |cols| {
++        var s = try init(testing.allocator, .{ .cols = 8, .rows = 1, .max_size = 0 });
++        defer s.deinit();
++        const original = s.pages.first.?;
++        const page = original.page();
++        page.getRowAndCell(0, 0).cell.* = .init('A');
++        for (0..6) |i| {
++            const cell = page.getRowAndCell(@intCast(i + 1), 0).cell;
++            cell.* = .init(if (i == 0) 0xFEFF else 0);
++            cell.nero_feff = @intCast(i + 1);
++        }
++        page.getRowAndCell(7, 0).cell.* = .init('Z');
++        const tail = try s.trackPin(.{ .node = original, .x = 6, .y = 0 });
++        defer s.untrackPin(tail);
++
++        try s.resize(.{ .cols = @intCast(cols), .reflow = true });
++        try testing.expectEqual(@as(usize, 3), s.totalRows());
++        try testing.expectEqual(@as(u21, 'A'), s.getCell(.{ .screen = .{ .x = 0, .y = 0 } }).?.cell.codepoint());
++        for (0..cols) |x| {
++            const cell = s.getCell(.{ .screen = .{ .x = @intCast(x), .y = 1 } }).?.cell;
++            try testing.expectEqual(@as(u3, @intCast(x + 1)), cell.nero_feff);
++        }
++        try testing.expectEqual(@as(u21, 'Z'), s.getCell(.{ .screen = .{ .x = 0, .y = 2 } }).?.cell.codepoint());
++        try testing.expectEqual(cols - 1, tail.x);
++        try testing.expectEqual(@as(u3, @intCast(cols)), tail.rowAndCell().cell.nero_feff);
++    }
++}
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -49,6 +49,9 @@
+ /// we can always have an active screen.
+ no_scrollback: bool = false,
+ 
++/// Nero compatibility policy; independent of SGR and terminal reset.
++retain_erase_colors: bool = false,
++
+ /// The current cursor position
+ cursor: Cursor,
+ 
+@@ -269,6 +272,7 @@
+ };
+ 
+ pub const Options = struct {
++    retain_erase_colors: bool = false,
+     cols: size.CellCountInt,
+     rows: size.CellCountInt,
+ 
+@@ -336,6 +340,7 @@
+         .alloc = alloc,
+         .pages = pages,
+         .no_scrollback = opts.max_scrollback_bytes == 0,
++        .retain_erase_colors = opts.retain_erase_colors,
+         .cursor = .{
+             .x = 0,
+             .y = 0,
+@@ -653,6 +658,7 @@
+         .alloc = alloc,
+         .pages = pages,
+         .no_scrollback = self.no_scrollback,
++        .retain_erase_colors = self.retain_erase_colors,
+         .cursor = cursor,
+         .selection = sel,
+         .semantic_prompt = self.semantic_prompt,
+@@ -996,16 +1002,12 @@
+         // the cells.
+         if (self.pages.rows == 1) {
+             const page: *Page = self.cursor.page_pin.node.page();
+-            self.clearCells(
+-                page,
+-                self.cursor.page_row,
+-                page.getCells(self.cursor.page_row),
+-            );
++            _ = self.clearCells(self.cursor.page_pin.*, 0, page.size.cols);
+ 
+             // The row is a fresh blank row now and must not retain
+             // metadata (wrap state, semantic prompt) from the
+             // discarded content.
+-            self.cursor.page_row.reset();
++            self.cursor.page_row.resetAfterErase();
+ 
+             self.cursorMarkDirty();
+         } else {
+@@ -1272,22 +1274,23 @@
+     // Rotating the cursor-page suffix changes its cached row coordinates.
+     self.pages.invalidateNodeLayout(current);
+     fastmem.rotateOnceR(Row, cur_rows[self.cursor.page_pin.y..cur_page.size.rows]);
+-    self.clearCells(
+-        cur_page,
+-        &cur_rows[self.cursor.page_pin.y],
+-        cur_page.getCells(&cur_rows[self.cursor.page_pin.y]),
+-    );
++    // A retained erase style may grow this page. Refresh the cursor cache
++    // before that operation inspects/migrates its page-local references.
++    const rotated = self.cursor.page_pin.rowAndCell();
++    self.cursor.page_row = rotated.row;
++    self.cursor.page_cell = rotated.cell;
++    _ = self.clearCells(self.cursor.page_pin.*, 0, cur_page.size.cols);
+ 
+     // The recycled storage becomes the new blank cursor row and must
+     // not retain metadata (wrap state, semantic prompt) from the row
+     // whose content was moved to the next page.
+-    cur_rows[self.cursor.page_pin.y].reset();
++    self.cursor.page_pin.rowAndCell().row.resetAfterErase();
+ 
+     // Mark the whole page as dirty.
+     //
+     // Technically we only need to mark from the cursor row to the
+     // end but this is a hot function, so we want to minimize work.
+-    cur_page.dirty = true;
++    self.cursor.page_pin.node.page().dirty = true;
+ 
+     // Setup cursor cache data after all the rotations so our
+     // row is valid.
+@@ -1318,6 +1321,9 @@
+     assert(self.cursor.y >= limit);
+     defer self.assertIntegrity();
+ 
++    if (self.retain_erase_colors and self.cursor.style.fg_color.tag != .none)
++        return try self.cursorScrollRegionUpSlow(limit);
++
+     const pin: *Pin = self.cursor.page_pin;
+ 
+     // If the region crosses a page boundary we take a slower path. This
+@@ -1355,7 +1361,7 @@
+         } else {
+             // The generic clear handles managed memory and fills the
+             // row with our blank cell, preserving the background color.
+-            self.clearCells(page, row, page.getCells(row));
++            page.clearCells(row, 0, page.size.cols, self.blankCell());
+         }
+ 
+         // The row becomes the new blank cursor row after the rotation
+@@ -1461,10 +1467,9 @@
+ /// Fill the blank cursor row exposed by scrolling with our
+ /// background color, if we have one.
+ fn cursorRowFillBackground(self: *Screen) void {
+-    const blank = self.blankCell();
+-    if (blank.isZero()) return;
+-    const page: *Page = self.cursor.page_pin.node.page();
+-    page.clearCells(self.cursor.page_row, 0, page.size.cols, blank);
++    if (self.blankCell().isZero() and
++        !(self.retain_erase_colors and self.cursor.style.fg_color.tag != .none)) return;
++    _ = self.clearCells(self.cursor.page_pin.*, 0, self.cursor.page_pin.node.cols());
+ }
+ 
+ /// Move the cursor down if we're not at the bottom of the screen. Otherwise
+@@ -1667,11 +1672,7 @@
+     const cells = self.cursor.page_pin.cells(.all);
+     const cell = cells[self.cursor.page_pin.node.cols() - 1];
+     if (cell.wide == .spacer_head) {
+-        self.clearCells(
+-            self.cursor.page_pin.node.page(),
+-            page_row,
+-            cells[self.cursor.page_pin.node.cols() - 1 ..][0..1],
+-        );
++        _ = self.clearCells(self.cursor.page_pin.*, self.cursor.page_pin.node.cols() - 1, self.cursor.page_pin.node.cols());
+     }
+ }
+ 
+@@ -1838,24 +1839,32 @@
+     protected: bool,
+ ) void {
+     defer self.assertIntegrity();
+-
+-    // If the blank cell is the zero cell, a row already marked blank
+-    // already holds exactly what the clear would write.
+-    const blank_zero = self.blankCell().isZero();
+-
++    if (self.retain_erase_colors and self.cursor.style.fg_color.tag != .none) {
++        // Derive the range once. Each erase returns a relocated pin after
++        // any page growth/split, so advancing it is safe and avoids scanning
++        // the whole scrollback once per row to resolve absolute coordinates.
++        var pin = self.pages.pin(tl).?;
++        const first = self.pages.pointFromPin(.screen, pin).?.screen.y;
++        const last_pin = if (bl) |pt| self.pages.pin(pt).? else self.pages.getBottomRight(tl) orelse return;
++        const last = self.pages.pointFromPin(.screen, last_pin).?.screen.y;
++        const count = last - first + 1;
++        for (0..count) |i| {
++            const result = self.clearCellsImpl(pin, 0, pin.node.cols(), protected);
++            const row = result.rowAndCell().row;
++            if (!protected) row.resetAfterErase() else row.dirty = true;
++            if (i + 1 < count) pin = result.down(1).?;
++        }
++        return;
++    }
++
++    const blank = self.blankCell();
++    const blank_zero = blank.isZero();
+     var it = self.pages.pageIterator(.right_down, tl, bl);
+     while (it.next()) |chunk| {
+         const page = chunk.node.page();
+-        for (chunk.rows()) |*row| {
++        for (chunk.rows(), 0..) |*row, i| {
+             const cells_offset = row.cells;
+-
+-            // Already empty: only reset metadata. The cells don't
+-            // change, so the dirty state is kept as is.
+             if (row.blank and blank_zero) {
+-                // Most rows are empty when shells and `clear` redraw.
+-                @branchHint(.likely);
+-
+-                // A protected clear keeps metadata, so it has nothing to do.
+                 if (!protected) row.* = .{
+                     .cells = cells_offset,
+                     .blank = true,
+@@ -1863,73 +1872,143 @@
+                 };
+                 continue;
+             }
+-
+-            const cells = page.getCells(row);
+-
+-            // Clear all cells
+             if (protected) {
+-                self.clearUnprotectedCells(page, row, cells);
+-                // We need to preserve other row attributes since we only
+-                // cleared unprotected cells.
+-                row.cells = cells_offset;
++                _ = self.clearUnprotectedCells(.{ .node = chunk.node, .y = @intCast(chunk.start + i) }, 0, page.size.cols);
+                 row.dirty = true;
+             } else {
+-                self.clearCells(page, row, cells);
+-                // Reset the metadata but keep the blank flag that
+-                // clearCells just set.
+-                row.* = .{
+-                    .cells = cells_offset,
+-                    .blank = row.blank,
+-                    .dirty = true,
+-                };
++                page.clearCells(row, 0, page.size.cols, blank);
++                row.* = .{ .cells = cells_offset, .blank = row.blank, .dirty = true };
+             }
+         }
+     }
+ }
+ 
+-/// Clear the cells with the blank cell. See `Page.clearCells`.
++/// Erase a range identified by a stable row position. The returned pin must
++/// replace any untracked input pin: interning the erase style can grow or
++/// split a page. No page, row, or cell pointer may survive this call.
+ pub fn clearCells(
+     self: *Screen,
+-    page: *Page,
+-    row: *Row,
+-    cells: []Cell,
+-) void {
+-    if (cells.len == 0) return;
+-    defer self.assertIntegrity();
+-
+-    const row_cells = page.getCells(row);
+-    if (comptime std.debug.runtime_safety) {
+-        assert(@intFromPtr(&cells[0]) >= @intFromPtr(&row_cells[0]));
+-    }
+-    const left = (@intFromPtr(cells.ptr) - @intFromPtr(row_cells.ptr)) / @sizeOf(Cell);
+-    page.clearCells(row, left, left + cells.len, self.blankCell());
+-}
+-
+-/// Clear cells but only if they are not protected.
++    pin: Pin,
++    left: usize,
++    end: usize,
++) Pin {
++    return self.clearCellsImpl(pin, left, end, false);
++}
++
+ pub fn clearUnprotectedCells(
+     self: *Screen,
+-    page: *Page,
+-    row: *Row,
+-    cells: []Cell,
+-) void {
+-    var x0: usize = 0;
+-    var x1: usize = 0;
+-
+-    while (x0 < cells.len) clear: {
+-        while (cells[x0].protected) {
+-            x0 += 1;
+-            if (x0 >= cells.len) break :clear;
++    pin: Pin,
++    left: usize,
++    end: usize,
++) Pin {
++    return self.clearCellsImpl(pin, left, end, true);
++}
++
++fn clearCellsImpl(
++    self: *Screen,
++    pin: Pin,
++    left: usize,
++    end: usize,
++    selective: bool,
++) Pin {
++    assert(left <= end and end <= pin.node.cols());
++    if (left == end) return pin;
++    var target = pin;
++    var blank = self.blankCell();
++    var owned_style: style.Id = style.default_id;
++    if (self.retain_erase_colors and self.cursor.style.fg_color.tag != .none) {
++        // Keep only the original colors. Inverse does not swap them: erase
++        // clears all text attributes, including inverse, as libvterm does.
++        const erase_style: style.Style = .{
++            .fg_color = self.cursor.style.fg_color,
++            .bg_color = self.cursor.style.bg_color,
++        };
++        owned_style = self.prepareEraseStyle(&target, erase_style) catch |err| fallback: {
++            // Allocation failure follows the native cursor-style policy:
++            // preserve the erase and its background, report the degradation,
++            // and keep the grid valid. Capacity pressure normally grows or
++            // splits a page and never takes this fallback.
++            log.warn("unable to retain erased foreground, err={}", .{err});
++            break :fallback style.default_id;
++        };
++        if (owned_style != style.default_id)
++            blank.style_id = owned_style;
++    }
++
++    const page = target.node.page();
++    defer if (owned_style != style.default_id)
++        page.styles.release(page.memory, owned_style);
++    const row = target.rowAndCell().row;
++    if (!selective) {
++        page.clearCells(row, left, end, blank);
++    } else {
++        const cells = page.getCells(row);
++        var x = left;
++        while (x < end) {
++            if (cells[x].protected) {
++                x += 1;
++                continue;
++            }
++            const start = x;
++            while (x < end and !cells[x].protected) : (x += 1) {}
++            page.clearCells(row, start, x, blank);
+         }
+-        x1 = x0 + 1;
+-        while (x1 < cells.len and !cells[x1].protected) {
+-            x1 += 1;
+-        }
+-        self.clearCells(page, row, cells[x0..x1]);
+-        x0 = x1;
+-    }
+-
+-    page.assertIntegrity();
+-    self.assertIntegrity();
++    }
++    return target;
++}
++
++const erase_style_tw = tripwire.module(enum {
++    track_pin,
++    grow,
++    after_grow,
++    split,
++}, PageList.IncreaseCapacityError);
++
++/// Prepare the style before borrowing any row/cell pointers. The common
++/// case only interns into the existing page. A tracked pin is needed only
++/// when capacity changes; even on error the caller receives its new value.
++fn prepareEraseStyle(
++    self: *Screen,
++    pin: *Pin,
++    erase_style: style.Style,
++) PageList.IncreaseCapacityError!style.Id {
++    const first = pin.node.page();
++    var failure: style.Set.AddError = if (first.styles.add(first.memory, erase_style)) |id|
++        return id
++    else |err|
++        err;
++    try erase_style_tw.check(.track_pin);
++    const tracked = try self.pages.trackPin(pin.*);
++    defer {
++        pin.* = tracked.*;
++        self.pages.untrackPin(tracked);
++    }
++    while (true) {
++        _ = self.growErasePage(tracked.node, switch (failure) {
++            error.OutOfMemory => .styles,
++            error.NeedsRehash => null,
++        }) catch |err| switch (err) {
++            error.OutOfMemory => return err,
++            error.OutOfSpace => split: {
++                try erase_style_tw.check(.split);
++                try self.splitForCapacity(tracked.*);
++                self.cursorReload();
++                break :split tracked.node;
++            },
++        };
++        try erase_style_tw.check(.after_grow);
++        const page = tracked.node.page();
++        if (page.styles.add(page.memory, erase_style)) |id| return id else |err| failure = err;
++    }
++}
++
++fn growErasePage(
++    self: *Screen,
++    node: *PageList.List.Node,
++    adjustment: ?PageList.IncreaseCapacity,
++) PageList.IncreaseCapacityError!*PageList.List.Node {
++    try erase_style_tw.check(.grow);
++    return self.increaseCapacity(node, adjustment);
+ }
+ 
+ /// Clean up boundary conditions where a cell will become discontiguous with
+@@ -1968,11 +2047,6 @@
+     self: *Screen,
+     x: size.CellCountInt,
+ ) void {
+-    const page = self.cursor.page_pin.node.page();
+-
+-    page.pauseIntegrityChecks(true);
+-    defer page.pauseIntegrityChecks(false);
+-
+     const cols = self.cursor.page_pin.node.cols();
+ 
+     // `x` may be up to an INCLUDING `cols`, since that signifies splitting
+@@ -1988,14 +2062,16 @@
+ 
+         // Spacer head at end of wrapped row.
+         if (cells[cols - 1].wide == .spacer_head) {
+-            self.clearCells(
+-                page,
+-                self.cursor.page_row,
+-                cells[cols - 1 ..][0..1],
+-            );
++            _ = self.clearCells(self.cursor.page_pin.*, cols - 1, cols);
+         }
+ 
+         return;
++    }
++
++    if (self.cursor.page_pin.cells(.all)[x].nero_feff > 1 and
++        self.cursor.page_pin.cells(.all)[x].nero_feff < 7)
++    {
++        _ = self.clearCells(self.cursor.page_pin.*, x, x + 1);
+     }
+ 
+     // [|A B C D E F ]
+@@ -2015,20 +2091,15 @@
+         // may have a spacer head which needs to be cleared.
+         if (cells[0].wide == .wide) {
+             if (self.cursor.page_pin.up(1)) |p_row| {
+-                const p_rac = p_row.rowAndCell();
+                 const p_cells = p_row.cells(.all);
+                 const p_cell = p_cells[p_row.node.cols() - 1];
+                 if (p_cell.wide == .spacer_head) {
+-                    self.clearCells(
+-                        p_row.node.page(),
+-                        p_rac.row,
+-                        p_cells[p_row.node.cols() - 1 ..][0..1],
+-                    );
++                    const cleared = self.clearCells(p_row, p_row.node.cols() - 1, p_row.node.cols());
+ 
+                     // `clearCells` does not mark rows dirty, and our
+                     // callers only mark the cursor row, so mark the
+                     // previous row here.
+-                    p_row.markDirty();
++                    cleared.markDirty();
+                 }
+             }
+         }
+@@ -2055,11 +2126,7 @@
+ 
+             // A wide char would be split, so must be cleared.
+             .wide => {
+-                self.clearCells(
+-                    page,
+-                    self.cursor.page_row,
+-                    cells[x - 1 ..][0..2],
+-                );
++                _ = self.clearCells(self.cursor.page_pin.*, x - 1, x + 1);
+             },
+         }
+     }
+@@ -2093,6 +2160,12 @@
+     /// Whether the resize may pull rows out of scrollback back into the
+     /// active area. See PageList.Resize for details.
+     pull_scrollback: bool = true,
++
++    /// Permit a height-only shrink to trim blank rows containing the live
++    /// or saved cursor, moving those cursors to the last retained row.
++    /// Intended for an inactive primary screen; other tracked pins still
++    /// protect their rows from trimming.
++    trim_cursor_blank_rows: bool = false,
+ };
+ 
+ const resize_tw = tripwire.module(enum {
+@@ -2193,6 +2266,21 @@
+         self.cursor.hyperlink = null;
+     }
+ 
++    // Only the two cursor pins may follow a trimmed blank row upward.
++    // Keep all other tracked references protected by the ordinary policy.
++    var trim_pins: [2]*Pin = undefined;
++    var trim_pins_len: usize = 0;
++    if (opts.trim_cursor_blank_rows and
++        opts.cols == self.pages.cols and opts.rows < self.pages.rows)
++    {
++        trim_pins[trim_pins_len] = self.cursor.page_pin;
++        trim_pins_len += 1;
++        if (saved_cursor_pin) |p| {
++            trim_pins[trim_pins_len] = p;
++            trim_pins_len += 1;
++        }
++    }
++
+     // Perform the resize operation.
+     try tw.check(.pages);
+     try self.pages.resize(.{
+@@ -2205,6 +2293,7 @@
+             .pin = self.cursor.page_pin,
+         },
+         .pull_scrollback = opts.pull_scrollback,
++        .trim_blank_pins = trim_pins[0..trim_pins_len],
+         .blank = if (prompt_pin) |p| .{
+             .start = p,
+             .extent = switch (opts.prompt_redraw) {
+@@ -2394,10 +2483,9 @@
+     // be available.
+     var it = start.rowIterator(.right_down, null);
+     while (it.next()) |pin| {
+-        const page = pin.node.page();
+-        const row = pin.rowAndCell().row;
+-        const cells = page.getCells(row);
+-        self.clearCells(page, row, cells);
++        // Resize temporarily resets the cursor pen before prompt clearing,
++        // so this path cannot allocate a retained erase style.
++        _ = self.clearCells(pin, 0, pin.node.cols());
+ 
+         switch (redraw) {
+             .false => unreachable,
+@@ -4711,10 +4799,7 @@
+     var s = try Screen.init(testing.io, testing.allocator, .default);
+     defer s.deinit();
+ 
+-    const page = s.cursor.page_pin.node.page();
+-    const row = s.cursor.page_row;
+-    const cells = page.getCells(row);
+-    s.clearCells(page, row, cells[0..0]);
++    _ = s.clearCells(s.cursor.page_pin.*, 0, 0);
+ }
+ 
+ test "Screen clearRows uses stored page width" {
+@@ -12977,3 +13062,94 @@
+         try testing.expect(list_cell.cell.hyperlink);
+     }
+ }
++
++test "Nero erase colors allocation failures preserve page ownership" {
++    const testing = std.testing;
++    for ([_]erase_style_tw.FailPoint{ .track_pin, .grow, .after_grow }) |failure| {
++        var s = try Screen.init(testing.io, testing.allocator, .{
++            .cols = 256,
++            .rows = 4,
++            .retain_erase_colors = true,
++        });
++        defer s.deinit();
++        try s.setAttribute(.{ .direct_color_fg = .{ .r = 9, .g = 8, .b = 7 } });
++        try s.setAttribute(.{ .@"256_bg" = 4 });
++        try s.setAttribute(.bold);
++        const page = s.cursor.page_pin.node.page();
++        const row = s.cursor.page_row;
++        var used: usize = 0;
++        for (page.getCells(row), 0..) |_, x| {
++            const id = page.styles.add(page.memory, .{ .fg_color = .palette(@intCast(x)) }) catch break;
++            page.clearCells(row, x, x + 1, .{ .style_id = id });
++            page.styles.release(page.memory, id);
++            used += 1;
++        }
++        try testing.expect(used > 0 and used < page.size.cols);
++        const original = s.cursor.page_pin.*;
++        const serial = original.node.serial;
++        const pins_before = s.pages.tracked_pins.count();
++        erase_style_tw.errorAlways(failure, error.OutOfMemory);
++        const cleared = s.clearCells(s.cursor.page_pin.*, 0, 256);
++        try erase_style_tw.end(.reset);
++        try testing.expectEqual(pins_before, s.pages.tracked_pins.count());
++        if (failure == .after_grow)
++            try testing.expect(!s.pages.nodeIsValid(original.node, serial));
++        const current = cleared.node.page();
++        try current.verifyIntegrity(testing.allocator);
++        for (current.getCells(cleared.rowAndCell().row)) |cell| {
++            try testing.expectEqual(Cell.ContentTag.bg_color_palette, cell.content_tag);
++            try testing.expectEqual(@as(u8, 4), cell.content.color_palette.data);
++        }
++        // Recovery must succeed with the same screen after the failed erase.
++        _ = s.clearCells(cleared, 0, 256);
++        const recovered = s.cursor.page_pin.node.page();
++        try recovered.verifyIntegrity(testing.allocator);
++        const cell = s.cursor.page_cell;
++        try testing.expect(cell.style_id != 0);
++        try testing.expectEqual(@as(usize, 256), recovered.styles.refCount(recovered.memory, cell.style_id));
++    }
++}
++
++test "Nero erase colors split refreshes cursor and tracked erase target" {
++    const testing = std.testing;
++    var s = try Screen.init(testing.io, testing.allocator, .{
++        .cols = 16,
++        .rows = 32,
++        .retain_erase_colors = true,
++    });
++    defer s.deinit();
++    try s.setAttribute(.{ .@"256_fg" = 1 });
++    try s.setAttribute(.{ .@"256_bg" = 4 });
++    try s.setAttribute(.bold);
++    // Exhaust style capacity across several rows, so splitting leaves room
++    // for the new erase style in either resulting page.
++    const page = s.cursor.page_pin.node.page();
++    var count: usize = 0;
++    fill: for (0..page.size.rows) |y| {
++        const row = page.getRow(y);
++        for (0..16) |x| {
++            const id = page.styles.add(page.memory, .{
++                .fg_color = .rgb(.{ .r = @truncate(count), .g = @truncate(count >> 8), .b = 119 }),
++            }) catch break :fill;
++            page.clearCells(row, x, x + 1, .{ .style_id = id });
++            page.styles.release(page.memory, id);
++            count += 1;
++        }
++    }
++    try testing.expect(count > 32);
++    const y: u16 = @intCast(count / 32);
++    s.cursorAbsolute(0, y);
++    const old_node = s.cursor.page_pin.node;
++    erase_style_tw.errorAlways(.grow, error.OutOfSpace);
++    const target = s.clearCells(s.cursor.page_pin.*, 0, 16);
++    try erase_style_tw.end(.reset);
++    try testing.expect(s.pages.pages.first.?.next != null);
++    try testing.expect(target.node == s.cursor.page_pin.node);
++    try testing.expect(s.cursor.page_row == s.cursor.page_pin.rowAndCell().row);
++    try testing.expect(s.cursor.page_cell == s.cursor.page_pin.rowAndCell().cell);
++    try testing.expect(old_node != s.cursor.page_pin.node);
++    const current = target.node.page();
++    try current.verifyIntegrity(testing.allocator);
++    try testing.expectEqual(@as(usize, 16), current.styles.refCount(current.memory, s.cursor.page_cell.style_id));
++    try testing.expect(s.cursor.style.flags.bold);
++}
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -141,6 +141,22 @@
+     /// sync with it. See PageList.Resize for details. This is configuration
+     /// rather than terminal state so it is preserved across a full reset.
+     resize_pull_scrollback: bool = true,
++
++    /// Preserve foreground and background colors on erased blank cells for
++    /// embedders that expose cell attributes. This is configuration, so a
++    /// terminal reset preserves it.
++    retain_erase_colors: bool = false,
++
++    /// Trim trailing blank rows on an inactive primary-screen height reduction.
++    /// Width changes keep the ordinary reflow policy.
++    /// This embedder compatibility policy survives terminal resets.
++    inactive_primary_shrink: bool = false,
++
++    /// Preserve FEFF as a six-column editor escape instead of dropping it.
++    preserve_feff: bool = false,
++
++    /// Match libvterm line insertion/deletion without resetting the column.
++    preserve_line_edit_cursor_col: bool = false,
+ 
+     /// True if the terminal is in a password entry mode. This is set
+     /// to true based on termios state. This is set
+@@ -293,6 +309,9 @@
+     /// standard page and only complete historical pages are pruned.
+     max_scrollback_lines: ?usize = null,
+ 
++    /// Keep both pen colors on erased blank cells, without text attributes.
++    retain_erase_colors: bool = false,
++
+     colors: Colors = .default,
+ 
+     /// The default mode state. When the terminal gets a reset, it
+@@ -358,6 +377,7 @@
+         .rows = rows,
+         .max_scrollback_bytes = opts.max_scrollback_bytes,
+         .max_scrollback_lines = opts.max_scrollback_lines,
++        .retain_erase_colors = opts.retain_erase_colors,
+         .kitty_image_storage_limit = opts.kitty_image_storage_limit,
+         .kitty_image_loading_limits = opts.kitty_image_loading_limits,
+     });
+@@ -388,6 +408,7 @@
+         .default_xt_checksum = opts.default_xt_checksum,
+     };
+     result.flags.xt_checksum = opts.default_xt_checksum;
++    result.flags.retain_erase_colors = opts.retain_erase_colors;
+     result.setCursorStyle(.default);
+     return result;
+ }
+@@ -434,6 +455,14 @@
+ pub fn setDefaultXtChecksum(self: *Terminal, flags: xt_checksum.Flags) void {
+     self.default_xt_checksum = flags;
+     self.flags.xt_checksum = flags;
++}
++
++/// Configure the erased-cell colors of existing and future screens.
++/// Existing cells are not rewritten when the policy changes.
++pub fn setRetainEraseColors(self: *Terminal, enabled: bool) void {
++    self.flags.retain_erase_colors = enabled;
++    var it = self.screens.all.iterator();
++    while (it.next()) |entry| entry.value.*.retain_erase_colors = enabled;
+ }
+ 
+ /// Compute the DECRQCRA checksum of a rectangle of the active area,
+@@ -985,6 +1014,7 @@
+     "style_id",
+     "wide",
+     "hyperlink",
++    "nero_feff",
+ }, 4);
+ 
+ /// The row-filling portion of the printSlice fast path, specialized by
+@@ -1348,7 +1378,8 @@
+                 const cell = &cells[k + offset];
+                 if (cell.wide != .narrow or
+                     cell.hasGrapheme() or
+-                    cell.hyperlink) break :fill;
++                    cell.hyperlink or
++                    cell.nero_feff != 0) break :fill;
+             }
+             for (0..general_count) |offset| {
+                 const cell = &cells[k + offset];
+@@ -1923,6 +1954,14 @@
+     else
+         self.scrolling_region.right + 1;
+ 
++    // Nero renders this unprintable codepoint as <feff> while retaining the
++    // original UTF-8 in its buffer. Reserve the display columns here so cursor
++    // reports and subsequent terminal positioning use the editor's width.
++    if (self.flags.preserve_feff and c == 0xFEFF) {
++        try self.printNeroFeff(right_limit, charset);
++        return;
++    }
++
+     // Perform grapheme clustering if grapheme support is enabled (mode 2027).
+     // This is MUCH slower than the normal path so the conditional below is
+     // purposely ordered in least-likely to most-likely so we can drop out
+@@ -2266,6 +2305,54 @@
+     self.screens.active.cursorRight(1);
+ }
+ 
++/// Store an unprintable FEFF without replacing its original text with an
++/// ASCII escape. The remaining cells are blank display columns; Nero's cell
++/// adapter consumes the entire span when exporting the original codepoint.
++fn printNeroFeff(self: *Terminal, initial_right: usize, charset: charsets.Charset) !void {
++    const width = 6;
++    var right_limit = initial_right;
++    if (self.screens.active.cursor.pending_wrap or
++        self.screens.active.cursor.x + width > right_limit)
++    {
++        if (self.modes.get(.wraparound)) {
++            if (!self.screens.active.cursor.pending_wrap) {
++                const padding_start = self.screens.active.cursor.x;
++                for (padding_start..right_limit) |_| {
++                    self.printCell(0, .narrow, charset);
++                    self.screens.active.cursor.page_cell.nero_feff = 7;
++                    if (self.screens.active.cursor.x + 1 < right_limit)
++                        self.screens.active.cursorRight(1);
++                }
++            }
++            try self.printWrap();
++            right_limit = self.scrolling_region.right + 1;
++        } else {
++            self.screens.active.cursor.pending_wrap = false;
++        }
++    }
++    const start = self.screens.active.cursor.x;
++    const count = @min(width, right_limit - start);
++    if (self.modes.get(.insert) and
++        self.screens.active.cursor.x + count < right_limit)
++    {
++        self.insertBlanks(count);
++    }
++    self.previous_char = 0xFEFF;
++    for (0..count) |i| {
++        self.printCell(if (i == 0) 0xFEFF else 0, .narrow, charset);
++        if (self.screens.active.cursor.x == right_limit - 1) {
++            self.screens.active.cursor.pending_wrap = true;
++        } else {
++            self.screens.active.cursorRight(1);
++        }
++    }
++    // A styled write can replace the backing page, so resolve cells only once
++    // all writes have completed. No borrowed cell pointer crosses a write.
++    const screen = self.screens.active;
++    const cells = screen.cursor.page_pin.node.page().getCells(screen.cursor.page_row);
++    for (0..count) |i| cells[start + i].nero_feff = @intCast(i + 1);
++}
++
+ /// Prints the character unmapped_c into the cell under the cursor, mapped
+ /// through set, the charset print chose for it. Spacers and cells that
+ /// already hold a mapped character are written with writeCell instead.
+@@ -2311,7 +2398,14 @@
+     // including the spacer head written before a wide char wraps.
+     self.screens.active.cursor.page_row.markWritten();
+ 
+-    const cell = self.screens.active.cursor.page_cell;
++    // Overwriting any display column replaces the entire unprintable glyph.
++    // clearCells also releases every style/grapheme/hyperlink exactly once.
++    if (self.screens.active.cursor.page_cell.nero_feff != 0) {
++        const x = self.screens.active.cursor.x;
++        _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, x, x + 1);
++    }
++
++    var cell = self.screens.active.cursor.page_cell;
+ 
+     // If the wide property of this cell is the same, then we don't
+     // need to do the special handling here because the structure will
+@@ -2326,12 +2420,8 @@
+             .wide => wide: {
+                 if (self.screens.active.cursor.x >= self.cols - 1) break :wide;
+ 
+-                const spacer_cell = self.screens.active.cursorCellRight(1);
+-                self.screens.active.clearCells(
+-                    self.screens.active.cursor.page_pin.node.page(),
+-                    self.screens.active.cursor.page_row,
+-                    spacer_cell[0..1],
+-                );
++                const x = self.screens.active.cursor.x;
++                _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, x, x + 2);
+ 
+                 // If we're near the left edge, a wide char may have
+                 // wrapped from the previous row, leaving a spacer_head
+@@ -2346,18 +2436,8 @@
+             .spacer_tail => {
+                 assert(self.screens.active.cursor.x > 0);
+ 
+-                // So integrity checks pass. We fix this up later so we don't
+-                // need to do this without safety checks.
+-                if (comptime build_options.slow_runtime_safety) {
+-                    cell.wide = .narrow;
+-                }
+-
+-                const wide_cell = self.screens.active.cursorCellLeft(1);
+-                self.screens.active.clearCells(
+-                    self.screens.active.cursor.page_pin.node.page(),
+-                    self.screens.active.cursor.page_row,
+-                    wide_cell[0..1],
+-                );
++                const x = self.screens.active.cursor.x;
++                _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, x - 1, x + 1);
+                 // If we're near the left edge, a wide char may have
+                 // wrapped from the previous row, leaving a spacer_head
+                 // at the end of that row. Clear it so the previous row
+@@ -2374,6 +2454,10 @@
+             .spacer_head => {},
+         }
+     }
++
++    // A colored erase may replace the backing page.
++    cell = self.screens.active.cursor.page_cell;
++    self.screens.active.cursor.page_row.markWritten();
+ 
+     // If the prior value had graphemes, clear those
+     if (cell.hasGrapheme()) {
+@@ -3610,6 +3694,11 @@
+     row: *Row,
+ ) void {
+     const cells = row.cells.ptr(page.memory.ptr);
++    const row_cells = cells[0..page.size.cols];
++    for ([_]usize{ self.scrolling_region.left, self.scrolling_region.right + 1 }) |boundary| {
++        if (boundary < row_cells.len and row_cells[boundary].nero_feff > 1)
++            page.clearCells(row, boundary, boundary + 1, .{});
++    }
+ 
+     // With left or right margins, rows are only partly moved. If the
+     // region includes the rightmost column, any spacer heads need to
+@@ -3732,7 +3821,8 @@
+ ///
+ /// All cleared space is colored according to the current SGR state.
+ ///
+-/// Moves the cursor to the left margin.
++/// Moves the cursor to the left margin, unless the embedder opts into
++/// retaining the cursor column for libvterm compatibility.
+ pub fn insertLines(self: *Terminal, count: usize) void {
+     // Rare, but happens
+     if (count == 0) return;
+@@ -3750,8 +3840,12 @@
+ 
+     // At the end we need to return the cursor to the row it started on.
+     const start_y = self.screens.active.cursor.y;
++    const restore_x = if (self.flags.preserve_line_edit_cursor_col)
++        self.screens.active.cursor.x
++    else
++        self.scrolling_region.left;
+     defer {
+-        self.screens.active.cursorAbsolute(self.scrolling_region.left, start_y);
++        self.screens.active.cursorAbsolute(restore_x, start_y);
+ 
+         // Always unset pending wrap
+         self.screens.active.cursor.pending_wrap = false;
+@@ -3856,12 +3950,10 @@
+         } else {
+             // Clear the cells for this row, it has been shifted.
+             self.rowWillBeShifted(cur_p.node.page(), cur_row);
+-            const page = cur_p.node.page();
+-            const cells = page.getCells(cur_row);
+-            self.screens.active.clearCells(
+-                page,
+-                cur_row,
+-                cells[self.scrolling_region.left .. self.scrolling_region.right + 1],
++            _ = self.screens.active.clearCells(
++                cur_p.*,
++                self.scrolling_region.left,
++                self.scrolling_region.right + 1,
+             );
+ 
+             // With a full-width scroll region the entire row is a
+@@ -3870,7 +3962,7 @@
+             // storage it recycles. With left/right margins the row
+             // keeps content outside the margins so the metadata is
+             // preserved, matching the shift case above.
+-            if (!left_right) cur_row.reset();
++            if (!left_right) cur_p.rowAndCell().row.resetAfterErase();
+         }
+ 
+         // Mark the row as dirty
+@@ -3918,7 +4010,8 @@
+ /// by replacing it by spaces, keeping its current attributes. All other
+ /// cleared space is colored according to the current SGR state.
+ ///
+-/// Moves the cursor to the left margin.
++/// Moves the cursor to the left margin, unless the embedder opts into
++/// retaining the cursor column for libvterm compatibility.
+ pub fn deleteLines(self: *Terminal, count: usize) void {
+     // Rare, but happens
+     if (count == 0) return;
+@@ -3936,8 +4029,12 @@
+ 
+     // At the end we need to return the cursor to the row it started on.
+     const start_y = self.screens.active.cursor.y;
++    const restore_x = if (self.flags.preserve_line_edit_cursor_col)
++        self.screens.active.cursor.x
++    else
++        self.scrolling_region.left;
+     defer {
+-        self.screens.active.cursorAbsolute(self.scrolling_region.left, start_y);
++        self.screens.active.cursorAbsolute(restore_x, start_y);
+         // Always unset pending wrap
+         self.screens.active.cursor.pending_wrap = false;
+     }
+@@ -4036,12 +4133,10 @@
+         } else {
+             // Clear the cells for this row, it's from out of bounds.
+             self.rowWillBeShifted(cur_p.node.page(), cur_row);
+-            const page = cur_p.node.page();
+-            const cells = page.getCells(cur_row);
+-            self.screens.active.clearCells(
+-                page,
+-                cur_row,
+-                cells[self.scrolling_region.left .. self.scrolling_region.right + 1],
++            _ = self.screens.active.clearCells(
++                cur_p.*,
++                self.scrolling_region.left,
++                self.scrolling_region.right + 1,
+             );
+ 
+             // With a full-width scroll region the entire row is a
+@@ -4050,7 +4145,7 @@
+             // storage it recycles. With left/right margins the row
+             // keeps content outside the margins so the metadata is
+             // preserved, matching the shift case above.
+-            if (!left_right) cur_row.reset();
++            if (!left_right) cur_p.rowAndCell().row.resetAfterErase();
+         }
+ 
+         // Mark the row as dirty
+@@ -4115,15 +4210,11 @@
+     //     return;
+     // }
+ 
+-    // left is just the cursor position but as a multi-pointer
+-    const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
+-    var page = self.screens.active.cursor.page_pin.node.page();
+-
+     // If our X is a wide spacer tail then we need to erase the
+     // previous cell too so we don't split a multi-cell character.
+     if (self.screens.active.cursor.page_cell.wide == .spacer_tail) {
+         assert(self.screens.active.cursor.x > 0);
+-        self.screens.active.clearCells(page, self.screens.active.cursor.page_row, (left - 1)[0..2]);
++        _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, self.screens.active.cursor.x - 1, self.screens.active.cursor.x + 1);
+     }
+ 
+     // Remaining cols from our cursor to the right margin.
+@@ -4133,11 +4224,11 @@
+     // outside the scroll region and would be orphaned by either the
+     // shift or the clear. Clean up both halves up front.
+     {
+-        const right_cell: *Cell = @ptrCast(left + (rem - 1));
+-        if (right_cell.wide == .wide) self.screens.active.clearCells(
+-            page,
+-            self.screens.active.cursor.page_row,
+-            @as([*]Cell, @ptrCast(right_cell))[0..2],
++        const right_cell = self.screens.active.cursorCellRight(rem - 1);
++        if (right_cell.wide == .wide) _ = self.screens.active.clearCells(
++            self.screens.active.cursor.page_pin.*,
++            self.scrolling_region.right,
++            self.scrolling_region.right + 2,
+         );
+     }
+ 
+@@ -4148,35 +4239,31 @@
+     // that will NOT be blank, so we need to shift the correct cols right.
+     // "scroll_amount" is the number of such cols.
+     const scroll_amount = rem - adjusted_count;
++    self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
++    self.screens.active.splitCellBoundary(self.screens.active.cursor.x + scroll_amount);
++    self.screens.active.splitCellBoundary(self.scrolling_region.right + 1);
+     if (scroll_amount > 0) {
++        const end = self.screens.active.cursorCellRight(@intCast(scroll_amount - 1));
++        if (end.wide == .wide) {
++            const x = self.screens.active.cursor.x + scroll_amount - 1;
++            _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, x, x + 2);
++        }
++        const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
++        const page = self.screens.active.cursor.page_pin.node.page();
+         page.pauseIntegrityChecks(true);
+         defer page.pauseIntegrityChecks(false);
+-
+         var x: [*]Cell = left + (scroll_amount - 1);
+-
+-        // If our last cell we're shifting is wide, then we need to clear
+-        // it to be empty so we don't split the multi-cell char.
+-        const end: *Cell = @ptrCast(x);
+-        if (end.wide == .wide) {
+-            const end_multi: [*]Cell = @ptrCast(end);
+-            assert(end_multi[1].wide == .spacer_tail);
+-            self.screens.active.clearCells(
+-                page,
+-                self.screens.active.cursor.page_row,
+-                end_multi[0..2],
+-            );
+-        }
+-
+-        // We work backwards so we don't overwrite data.
+         while (@intFromPtr(x) >= @intFromPtr(left)) : (x -= 1) {
+             const src: *Cell = @ptrCast(x);
+             const dst: *Cell = @ptrCast(x + adjusted_count);
+             page.swapCells(src, dst);
+         }
+     }
+-
+-    // Insert blanks. The blanks preserve the background color.
+-    self.screens.active.clearCells(page, self.screens.active.cursor.page_row, left[0..adjusted_count]);
++    _ = self.screens.active.clearCells(
++        self.screens.active.cursor.page_pin.*,
++        self.screens.active.cursor.x,
++        self.screens.active.cursor.x + adjusted_count,
++    );
+ 
+     // Our row is always dirty
+     self.screens.active.cursorMarkDirty();
+@@ -4198,10 +4285,6 @@
+     if (self.screens.active.cursor.x < self.scrolling_region.left or
+         self.screens.active.cursor.x > self.scrolling_region.right) return;
+ 
+-    // left is just the cursor position but as a multi-pointer
+-    const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
+-    var page = self.screens.active.cursor.page_pin.node.page();
+-
+     // Remaining cols from our cursor to the right margin.
+     const rem = self.scrolling_region.right - self.screens.active.cursor.x + 1;
+ 
+@@ -4216,6 +4299,8 @@
+     // that will NOT be blank, so we need to shift the correct cols right.
+     // "scroll_amount" is the number of such cols.
+     const scroll_amount = rem - count;
++    const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
++    const page = self.screens.active.cursor.page_pin.node.page();
+     var x: [*]Cell = left;
+     if (scroll_amount > 0) {
+         page.pauseIntegrityChecks(true);
+@@ -4231,7 +4316,7 @@
+     }
+ 
+     // Insert blanks. The blanks preserve the background color.
+-    self.screens.active.clearCells(page, self.screens.active.cursor.page_row, x[0 .. rem - scroll_amount]);
++    _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, self.screens.active.cursor.x + scroll_amount, self.scrolling_region.right + 1);
+ 
+     // Our row's soft-wrap is always reset.
+     self.screens.active.cursorResetWrap();
+@@ -4352,35 +4437,32 @@
+     // TODO(qwerasd): This isn't actually correct if you take in to account
+     // protected modes. We need to figure out how to make `clearCells` or at
+     // least `clearUnprotectedCells` handle boundary conditions...
+-    self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
+-    self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
++    for ([_]size.CellCountInt{
++        self.screens.active.cursor.x,
++        @intCast(self.screens.active.cursor.x + count),
++    }) |boundary| {
++        if (boundary < self.cols and self.screens.active.protected_mode == .iso) {
++            const cell = self.screens.active.cursor.page_pin.cells(.all)[boundary];
++            if (cell.protected and cell.nero_feff > 1 and cell.nero_feff < 7) continue;
++        }
++        self.screens.active.splitCellBoundary(boundary);
++    }
+ 
+     // Reset our row's soft-wrap.
+     self.screens.active.cursorResetWrap();
+ 
+     // Mark our cursor row as dirty
+     self.screens.active.cursorMarkDirty();
+-
+-    // Clear the cells
+-    const cells: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
+ 
+     // If we never had a protection mode, then we can assume no cells
+     // are protected and go with the fast path. If the last protection
+     // mode was not ISO we also always ignore protection attributes.
+     if (self.screens.active.protected_mode != .iso) {
+-        self.screens.active.clearCells(
+-            self.screens.active.cursor.page_pin.node.page(),
+-            self.screens.active.cursor.page_row,
+-            cells[0..count],
+-        );
++        _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, self.screens.active.cursor.x, self.screens.active.cursor.x + count);
+         return;
+     }
+ 
+-    self.screens.active.clearUnprotectedCells(
+-        self.screens.active.cursor.page_pin.node.page(),
+-        self.screens.active.cursor.page_row,
+-        cells[0..count],
+-    );
++    _ = self.screens.active.clearUnprotectedCells(self.screens.active.cursor.page_pin.*, self.screens.active.cursor.x, self.screens.active.cursor.x + count);
+ }
+ 
+ /// Erase the line.
+@@ -4439,12 +4521,6 @@
+     // We always mark our row as dirty
+     self.screens.active.cursorMarkDirty();
+ 
+-    // Start of our cells
+-    const cells: [*]Cell = cells: {
+-        const cells: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
+-        break :cells cells - self.screens.active.cursor.x;
+-    };
+-
+     // We respect protected attributes if explicitly requested (probably
+     // a DECSEL sequence) or if our last protected mode was ISO even if its
+     // not currently set.
+@@ -4453,19 +4529,11 @@
+     // If we're not respecting protected attributes, we can use a fast-path
+     // to fill the entire line.
+     if (!protected) {
+-        self.screens.active.clearCells(
+-            self.screens.active.cursor.page_pin.node.page(),
+-            self.screens.active.cursor.page_row,
+-            cells[start..end],
+-        );
++        _ = self.screens.active.clearCells(self.screens.active.cursor.page_pin.*, start, end);
+         return;
+     }
+ 
+-    self.screens.active.clearUnprotectedCells(
+-        self.screens.active.cursor.page_pin.node.page(),
+-        self.screens.active.cursor.page_row,
+-        cells[start..end],
+-    );
++    _ = self.screens.active.clearUnprotectedCells(self.screens.active.cursor.page_pin.*, start, end);
+ }
+ 
+ /// Erase the display (ED, `CSI Ps J`). The mode picks what is erased:
+@@ -4682,6 +4750,9 @@
+         const row = self.screens.active.cursor.page_row;
+         const cells_multi: [*]Cell = row.cells.ptr(page.memory);
+         const cells = cells_multi[0..page.size.cols];
++        // clearRows can leave ref-counted color-only blank styles under
++        // the compatibility policy. Release those before installing Es.
++        page.clearCells(row, 0, page.size.cols, .{});
+         row.blank = false;
+         @memset(cells, .{
+             .content_tag = .codepoint,
+@@ -5036,6 +5107,12 @@
+         .reflow = self.modes.get(.wraparound),
+         .prompt_redraw = self.flags.shell_redraws_prompt,
+         .pull_scrollback = self.flags.resize_pull_scrollback,
++        // Nero's inactive primary screen may discard trailing empty rows
++        // even when its live or saved cursor is on one of those rows.
++        // Keep column reflow outside this compatibility policy.
++        .trim_cursor_blank_rows = self.flags.inactive_primary_shrink and
++            self.screens.active_key == .alternate and
++            opts.cols == self.cols and opts.rows < self.rows,
+     });
+ 
+     // Alternate screen, if it exists, doesn't reflow. The primary resize
+@@ -5086,6 +5163,7 @@
+                 .cols = opts.cols,
+                 .rows = opts.rows,
+                 .max_scrollback_bytes = 0,
++                .retain_erase_colors = self.flags.retain_erase_colors,
+                 .kitty_image_storage_limit = if (comptime build_options.kitty_graphics)
+                     primary.kitty_images.total_limit
+                 else
+@@ -5318,6 +5396,98 @@
+     );
+     try testing.expect(alternate.no_scrollback);
+     try testing.expectEqual(alternate, t.screens.active);
++}
++
++test "Terminal: Nero inactive primary shrink trims cursor blanks" {
++    const alloc = testing.allocator;
++    for ([_]bool{ false, true }) |enabled| {
++        var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
++        defer t.deinit(alloc);
++        t.flags.inactive_primary_shrink = enabled;
++        try t.printString("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
++        try t.switchScreenMode(.@"1049", true);
++        t.setCursorPos(1, 1);
++        try t.printString("alt-first\nalt-second");
++        try t.resize(alloc, .{ .cols = 20, .rows = 4 });
++
++        try testing.expectEqual(.alternate, t.screens.active_key);
++        try testing.expectEqual(@as(size.CellCountInt, 1), t.screens.active.cursor.y);
++        try testing.expectEqual(@as(size.CellCountInt, 10), t.screens.active.cursor.x);
++        const alternate = try t.plainString(alloc);
++        defer alloc.free(alternate);
++        try testing.expectEqualStrings("alt-first\nalt-second", alternate);
++
++        const primary = t.screens.get(.primary).?;
++        try testing.expectEqual(@as(usize, if (enabled) 8 else 9), primary.pages.total_rows);
++        try testing.expectEqual(@as(size.CellCountInt, 3), primary.saved_cursor.?.y);
++        const all = try primary.dumpStringAlloc(alloc, .{ .screen = .{} });
++        defer alloc.free(all);
++        try testing.expectEqualStrings("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight", all);
++        try t.switchScreenMode(.@"1049", false);
++        const visible = try t.plainString(alloc);
++        defer alloc.free(visible);
++        try testing.expectEqualStrings(if (enabled)
++            "five\nsix\nseven\neight"
++        else
++            "six\nseven\neight", visible);
++        try t.print('X');
++        const after = try t.plainString(alloc);
++        defer alloc.free(after);
++        try testing.expectEqualStrings(if (enabled)
++            "five\nsix\nseven\nXight"
++        else
++            "six\nseven\neight\nX", after);
++    }
++}
++
++test "Terminal: Nero inactive primary shrink clamps multiple blank cursor rows" {
++    const alloc = testing.allocator;
++    var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
++    defer t.deinit(alloc);
++    t.flags.inactive_primary_shrink = true;
++    try t.printString("first\nsecond");
++    t.setCursorPos(6, 5);
++    try t.switchScreenMode(.@"1049", true);
++    t.setCursorPos(1, 1);
++    try t.printString("alternate");
++    try t.resize(alloc, .{ .cols = 20, .rows = 3 });
++    try t.switchScreenMode(.@"1049", false);
++    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.y);
++    try testing.expectEqual(@as(size.CellCountInt, 4), t.screens.active.cursor.x);
++    try testing.expectEqual(@as(usize, 3), t.screens.active.pages.total_rows);
++    try t.print('X');
++    const text = try t.plainString(alloc);
++    defer alloc.free(text);
++    try testing.expectEqualStrings("first\nsecond\n    X", text);
++}
++
++test "Terminal: Nero inactive primary shrink excludes active screen and column changes" {
++    const alloc = testing.allocator;
++    for ([_]bool{ false, true }) |alternate| {
++        for ([_]size.CellCountInt{ 10, 20, 30 }) |cols| {
++            var baseline = try init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
++            defer baseline.deinit(alloc);
++            var compat = try init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
++            defer compat.deinit(alloc);
++            compat.flags.inactive_primary_shrink = true;
++            if (alternate and cols == 20) continue;
++            for ([_]*Terminal{ &baseline, &compat }) |t| {
++                try t.printString("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
++                if (alternate) try t.switchScreenMode(.@"1049", true);
++                try t.resize(alloc, .{ .cols = cols, .rows = 4 });
++            }
++            const expected = baseline.screens.get(.primary).?;
++            const actual = compat.screens.get(.primary).?;
++            try testing.expectEqual(expected.pages.total_rows, actual.pages.total_rows);
++            try testing.expectEqual(expected.cursor.x, actual.cursor.x);
++            try testing.expectEqual(expected.cursor.y, actual.cursor.y);
++            const expected_text = try expected.dumpStringAlloc(alloc, .{ .screen = .{} });
++            defer alloc.free(expected_text);
++            const actual_text = try actual.dumpStringAlloc(alloc, .{ .screen = .{} });
++            defer alloc.free(actual_text);
++            try testing.expectEqualStrings(expected_text, actual_text);
++        }
++    }
+ }
+ 
+ test "Terminal: resize resets synchronized output" {
+@@ -5602,6 +5772,33 @@
+     try testing.expect(alternate.pages.getCell(.{ .active = .{} }).?.cell.isEmpty());
+     try testing.expectEqual(.G1, alternate.charset.gl);
+     try testing.expectEqual(generation +% 1, t.screens.generation(.alternate));
++}
++
++test "Terminal: Nero compatibility survives alternate resize replacement" {
++    const alloc = testing.allocator;
++    const tw = resize_tw;
++    defer tw.end(.reset) catch unreachable;
++
++    var t = try init(testing.io, alloc, .{
++        .cols = 8,
++        .rows = 3,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(alloc);
++    try testing.expect(t.flags.retain_erase_colors);
++    try testing.expect(t.screens.active.retain_erase_colors);
++    _ = try t.switchScreen(.alternate);
++    try testing.expect(t.screens.active.retain_erase_colors);
++
++    // The failed resize frees the old alternate screen and allocates a new
++    // one. The replacement must keep the configured blank-cell semantics.
++    const generation = t.screens.generation(.alternate);
++    tw.errorAlways(.alternate_screen, error.OutOfMemory);
++    try t.resize(alloc, .{ .cols = 10, .rows = 4 });
++    try testing.expectEqual(generation +% 1, t.screens.generation(.alternate));
++    try testing.expectEqual(.alternate, t.screens.active_key);
++    try testing.expect(t.screens.active.retain_erase_colors);
++    try testing.expect(t.screens.get(.primary).?.retain_erase_colors);
+ }
+ 
+ test "Terminal: alternate resize replacement failure falls back to primary" {
+@@ -5756,6 +5953,7 @@
+             .{
+                 .cols = self.cols,
+                 .rows = self.rows,
++                .retain_erase_colors = self.flags.retain_erase_colors,
+                 .max_scrollback_bytes = switch (key) {
+                     .primary => primary.pages.limits.bytes.explicit,
+                     .alternate => 0,
+@@ -5944,6 +6142,12 @@
+         // This is configuration based on the pty rather than terminal
+         // state, so a terminal reset must not change it.
+         .resize_pull_scrollback = self.flags.resize_pull_scrollback,
++
++        // Embedded cell-attribute compatibility is configuration too.
++        .retain_erase_colors = self.flags.retain_erase_colors,
++        .inactive_primary_shrink = self.flags.inactive_primary_shrink,
++        .preserve_feff = self.flags.preserve_feff,
++        .preserve_line_edit_cursor_col = self.flags.preserve_line_edit_cursor_col,
+ 
+         .xt_checksum = self.default_xt_checksum,
+     };
+@@ -20212,3 +20416,198 @@
+         try testing.expectEqual(y == 2 or y == 4, row.wrap_continuation);
+     }
+ }
++
++test "Nero compatibility line edits preserve cursor column only when enabled" {
++    for ([_]bool{ false, true }) |enabled| {
++        for ([_]bool{ false, true }) |insert| {
++            var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = 12 });
++            defer t.deinit(testing.allocator);
++            t.flags.preserve_line_edit_cursor_col = enabled;
++            try t.printString("FIRST");
++            t.setCursorPos(2, 1);
++            try t.printString("SECOND");
++            t.setCursorPos(3, 1);
++            try t.printString("THIRD");
++            t.setCursorPos(2, 4);
++            if (insert) t.insertLines(1) else t.deleteLines(1);
++            try testing.expectEqual(@as(usize, if (enabled) 3 else 0), t.screens.active.cursor.x);
++            try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
++            try t.print('!');
++            const str = try t.plainString(testing.allocator);
++            defer testing.allocator.free(str);
++            try testing.expectEqualStrings(if (insert)
++                (if (enabled) "FIRST\n   !\nSECOND\nTHIRD" else "FIRST\n!\nSECOND\nTHIRD")
++            else
++                (if (enabled) "FIRST\nTHI!D" else "FIRST\n!HIRD"), str);
++        }
++    }
++}
++
++test "Nero compatibility line edits preserve column with margins and outside region" {
++    for ([_]bool{ false, true }) |enabled| {
++        for ([_]bool{ false, true }) |insert| {
++            var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = 12 });
++            defer t.deinit(testing.allocator);
++            t.flags.preserve_line_edit_cursor_col = enabled;
++            t.modes.set(.enable_left_and_right_margin, true);
++            t.setLeftAndRightMargin(3, 9);
++            t.setTopAndBottomMargin(2, 3);
++            t.setCursorPos(2, 5);
++            if (insert) t.insertLines(1) else t.deleteLines(1);
++            try testing.expectEqual(@as(usize, if (enabled) 4 else 2), t.screens.active.cursor.x);
++            try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
++
++            // An operation outside the margins must not move the cursor.
++            t.setCursorPos(1, 5);
++            if (insert) t.insertLines(1) else t.deleteLines(1);
++            try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
++            try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
++        }
++    }
++}
++
++fn expectNeroFeffSpan(t: *Terminal, x: usize, y: usize, width: usize) !void {
++    const pin = t.screens.active.pages.pin(.{ .active = .{ .x = @intCast(x), .y = @intCast(y) } }).?;
++    const cells = pin.cells(.all);
++    try testing.expectEqual(@as(u21, 0xFEFF), cells[x].codepoint());
++    try testing.expectEqual(width, Cell.neroFeffWidth(cells, x));
++    for (0..width) |i| {
++        try testing.expectEqual(@as(u3, @intCast(i + 1)), cells[x + i].nero_feff);
++        if (i != 0) try testing.expect(!cells[x + i].hasText());
++    }
++}
++
++test "Nero FEFF text and cursor use original codepoint and six columns" {
++    var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = 20 });
++    defer t.deinit(testing.allocator);
++    try t.print(0xFEFF);
++    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.x);
++    t.flags.preserve_feff = true;
++    try t.print('A');
++    try t.print(0xFEFF);
++    try expectNeroFeffSpan(&t, 1, 0, 6);
++    try testing.expectEqual(@as(usize, 7), t.screens.active.cursor.x);
++    try t.printString("B");
++    try testing.expectEqual(@as(u21, 'B'), t.screens.active.cursorCellLeft(1).codepoint());
++    try testing.expectEqual(@as(usize, 8), t.screens.active.cursor.x);
++}
++
++test "Nero FEFF overwrite and erase do not swallow following text" {
++    for (0..6) |offset| {
++        for ([_]bool{ false, true }) |erase| {
++            var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = 20 });
++            defer t.deinit(testing.allocator);
++            t.flags.preserve_feff = true;
++            try t.printString("A\u{FEFF}B");
++            t.setCursorPos(1, @intCast(2 + offset));
++            if (erase) t.eraseChars(1) else try t.printString("XYZ");
++            const cells = t.screens.active.cursor.page_pin.cells(.all);
++            for (cells[1..7]) |cell| try testing.expectEqual(@as(u3, 0), cell.nero_feff);
++            try testing.expectEqual(@as(u21, 'A'), cells[0].codepoint());
++            if (erase or offset < 4) try testing.expectEqual(@as(u21, 'B'), cells[7].codepoint());
++            if (!erase) {
++                try testing.expectEqual(@as(u21, 'X'), cells[1 + offset].codepoint());
++                try testing.expectEqual(@as(u21, 'Y'), cells[2 + offset].codepoint());
++                try testing.expectEqual(@as(u21, 'Z'), cells[3 + offset].codepoint());
++            }
++        }
++    }
++}
++
++test "Nero FEFF insertion deletion and partial spans" {
++    for ([_]bool{ false, true }) |insert| {
++        for (0..6) |offset| {
++            var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = 20 });
++            defer t.deinit(testing.allocator);
++            t.flags.preserve_feff = true;
++            try t.printString("A\u{FEFF}B");
++            t.setCursorPos(1, @intCast(2 + offset));
++            if (insert) t.insertBlanks(1) else t.deleteChars(1);
++            if (insert and offset == 0) {
++                try expectNeroFeffSpan(&t, 2, 0, 6);
++            } else {
++                const cells = t.screens.active.cursor.page_pin.cells(.all);
++                for (cells[0..10]) |cell| try testing.expectEqual(@as(u3, 0), cell.nero_feff);
++            }
++            const cells = t.screens.active.cursor.page_pin.cells(.all);
++            try testing.expectEqual(@as(u21, 'B'), cells[if (insert) 8 else 6].codepoint());
++        }
++    }
++}
++
++test "Nero FEFF wraps as a span and clips narrow terminals" {
++    for (1..14) |cols| {
++        var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = @intCast(cols) });
++        defer t.deinit(testing.allocator);
++        t.flags.preserve_feff = true;
++        try t.print('A');
++        try t.print(0xFEFF);
++        const wrapped = cols < 7;
++        const x: usize = if (wrapped) 0 else 1;
++        const y: usize = if (wrapped) 1 else 0;
++        const width = @min(cols - x, 6);
++        try expectNeroFeffSpan(&t, x, y, width);
++        try testing.expectEqual(y, t.screens.active.cursor.y);
++        try testing.expectEqual(@min(x + width, cols - 1), t.screens.active.cursor.x);
++        try testing.expectEqual(x + width == cols, t.screens.active.cursor.pending_wrap);
++    }
++}
++
++test "Nero FEFF protection and erase retain valid spans" {
++    var t = try init(testing.io, testing.allocator, .{ .rows = 4, .cols = 20 });
++    defer t.deinit(testing.allocator);
++    t.flags.preserve_feff = true;
++    t.setProtectedMode(.iso);
++    try t.print(0xFEFF);
++    t.setCursorPos(1, 3);
++    t.eraseChars(1);
++    try expectNeroFeffSpan(&t, 0, 0, 6);
++    _ = t.screens.active.clearUnprotectedCells(t.screens.active.cursor.page_pin.*, 2, 3);
++    try expectNeroFeffSpan(&t, 0, 0, 6);
++    _ = t.screens.active.clearCells(t.screens.active.cursor.page_pin.*, 2, 3);
++    for (t.screens.active.cursor.page_pin.cells(.all)[0..6]) |cell| {
++        try testing.expectEqual(@as(u3, 0), cell.nero_feff);
++        try testing.expect(!cell.hasText());
++    }
++}
++
++test "Nero FEFF history alternate screen and line moves retain markers" {
++    var t = try init(testing.io, testing.allocator, .{ .rows = 3, .cols = 12, .max_scrollback_lines = 100 });
++    defer t.deinit(testing.allocator);
++    t.flags.preserve_feff = true;
++    try t.printString("A\u{FEFF}B\nsecond\nthird\nfourth");
++    const history = t.screens.active.pages.pin(.{ .screen = .{ .x = 1, .y = 0 } }).?;
++    try testing.expectEqual(@as(usize, 6), Cell.neroFeffWidth(history.cells(.all), 1));
++    _ = try t.switchScreen(.alternate);
++    t.setCursorPos(1, 1);
++    try t.printString("X\u{FEFF}Y");
++    try expectNeroFeffSpan(&t, 1, t.screens.active.cursor.y, 6);
++    _ = try t.switchScreen(.primary);
++    const restored = t.screens.active.pages.pin(.{ .screen = .{ .x = 1, .y = 0 } }).?;
++    try testing.expectEqual(@as(usize, 6), Cell.neroFeffWidth(restored.cells(.all), 1));
++
++    t.setCursorPos(1, 1);
++    try t.printString("A\u{FEFF}B");
++    t.setCursorPos(1, 1);
++    t.insertLines(1);
++    try expectNeroFeffSpan(&t, 1, 1, 6);
++    t.deleteLines(1);
++    try expectNeroFeffSpan(&t, 1, 0, 6);
++}
++
++test "Nero FEFF line margins cannot split a span" {
++    for ([_]bool{ false, true }) |insert| {
++        var t = try init(testing.io, testing.allocator, .{ .rows = 3, .cols = 12 });
++        defer t.deinit(testing.allocator);
++        t.flags.preserve_feff = true;
++        try t.printString("A\u{FEFF}B");
++        t.modes.set(.enable_left_and_right_margin, true);
++        t.setLeftAndRightMargin(4, 10);
++        t.setCursorPos(1, 4);
++        if (insert) t.insertLines(1) else t.deleteLines(1);
++        for (0..3) |y| {
++            const pin = t.screens.active.pages.pin(.{ .active = .{ .y = @intCast(y) } }).?;
++            for (pin.cells(.all)) |cell| try testing.expectEqual(@as(u3, 0), cell.nero_feff);
++        }
++    }
++}
+diff --git a/src/terminal/c/abi/symbols.txt b/src/terminal/c/abi/symbols.txt
+--- a/src/terminal/c/abi/symbols.txt
++++ b/src/terminal/c/abi/symbols.txt
+@@ -84,6 +84,11 @@
+ ghostty_mouse_event_set_button
+ ghostty_mouse_event_set_mods
+ ghostty_mouse_event_set_position
++ghostty_nero_grid_ref_feff_width
++ghostty_nero_terminal_primary_grid_ref
++ghostty_nero_terminal_primary_grid_ref_track
++ghostty_nero_terminal_primary_history_rows
++ghostty_nero_terminal_set_compat
+ ghostty_osc_command_data
+ ghostty_osc_command_type
+ ghostty_osc_end
+diff --git a/src/terminal/c/abi_test.zig b/src/terminal/c/abi_test.zig
+--- a/src/terminal/c/abi_test.zig
++++ b/src/terminal/c/abi_test.zig
+@@ -141,6 +141,36 @@
+     try std.testing.expectEqual(0, failures);
+ }
+ 
++test "C header Nero compatibility extension" {
++    const terminal = @import("terminal.zig");
++    try std.testing.expectEqual(
++        terminal.nero_compat_retain_erase_colors,
++        c.GHOSTTY_NERO_COMPAT_RETAIN_ERASE_COLORS,
++    );
++    try std.testing.expectEqual(
++        terminal.nero_compat_inactive_primary_shrink,
++        c.GHOSTTY_NERO_COMPAT_INACTIVE_PRIMARY_SHRINK,
++    );
++    try std.testing.expectEqual(
++        terminal.nero_compat_preserve_feff,
++        c.GHOSTTY_NERO_COMPAT_PRESERVE_FEFF,
++    );
++    try std.testing.expectEqual(
++        terminal.nero_compat_preserve_line_edit_cursor_col,
++        c.GHOSTTY_NERO_COMPAT_PRESERVE_LINE_EDIT_CURSOR_COL,
++    );
++    // C header translation checks these declarations. Do not take their
++    // function values here: Zig's test binary does not export the C library,
++    // and extern function reflection emits unresolved debug-info relocations.
++    inline for (.{
++        "ghostty_nero_grid_ref_feff_width",
++        "ghostty_nero_terminal_set_compat",
++        "ghostty_nero_terminal_primary_history_rows",
++        "ghostty_nero_terminal_primary_grid_ref",
++        "ghostty_nero_terminal_primary_grid_ref_track",
++    }) |name| try std.testing.expect(@hasDecl(c, name));
++}
++
+ test "C header types are all in the type registry" {
+     @setEvalBranchQuota(1_000_000);
+     var failures: usize = 0;
+diff --git a/src/terminal/c/grid_ref.zig b/src/terminal/c/grid_ref.zig
+--- a/src/terminal/c/grid_ref.zig
++++ b/src/terminal/c/grid_ref.zig
+@@ -63,6 +63,21 @@
+     return .success;
+ }
+ 
++/// Private Nero extension. The borrowed reference follows ordinary grid-ref
++/// lifetime rules; this call does not mutate the terminal or retain pointers.
++pub fn nero_feff_width(
++    ref_: ?*const CGridRef,
++    out_width: ?*u8,
++) callconv(lib.calling_conv) Result {
++    if (comptime !lib.feature(.grid_introspection)) return .unsupported;
++    const ref = ref_ orelse return .invalid_value;
++    const p = ref.toPin() orelse return .invalid_value;
++    const out = out_width orelse return .invalid_value;
++    const cells = p.cells(.all);
++    out.* = @intCast(page.Cell.neroFeffWidth(cells, p.x));
++    return .success;
++}
++
+ pub fn grid_ref_row(
+     ref_: ?*const CGridRef,
+     out: ?*row_c.CRow,
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -197,6 +197,10 @@
+ pub const terminal_reset = terminal.reset;
+ pub const terminal_resize = terminal.resize;
+ pub const terminal_set = terminal.set;
++pub const nero_terminal_set_compat = terminal.nero_set_compat;
++pub const nero_terminal_primary_history_rows = terminal.nero_primary_history_rows;
++pub const nero_terminal_primary_grid_ref = terminal.nero_primary_grid_ref;
++pub const nero_terminal_primary_grid_ref_track = terminal.nero_primary_grid_ref_track;
+ pub const terminal_vt_write = terminal.vt_write;
+ pub const terminal_vt_write_until = terminal.vt_write_until;
+ pub const terminal_scroll_viewport = terminal.scroll_viewport;
+@@ -259,6 +263,7 @@
+ pub const unicode_codepoint_width = unicode.codepoint_width;
+ pub const unicode_grapheme_width = unicode.grapheme_width;
+ 
++pub const nero_grid_ref_feff_width = grid_ref.nero_feff_width;
+ pub const grid_ref_cell = grid_ref.grid_ref_cell;
+ pub const grid_ref_row = grid_ref.grid_ref_row;
+ pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1562,6 +1562,67 @@
+ /// The option defaults `new` creates a terminal with, so a NULL value can
+ /// restore them. The size fields are placeholders that are never read.
+ const default_options: ZigTerminal.Options = .{ .cols = 1, .rows = 1 };
++
++/// Private Nero extension. Keep these flags separate from official option
++/// numbers so callers can detect this exact capability by its exported symbol.
++pub const nero_compat_retain_erase_colors: u32 = 1 << 0;
++pub const nero_compat_inactive_primary_shrink: u32 = 1 << 1;
++pub const nero_compat_preserve_feff: u32 = 1 << 2;
++pub const nero_compat_preserve_line_edit_cursor_col: u32 = 1 << 3;
++
++pub fn nero_set_compat(
++    terminal_: Terminal,
++    flags: u32,
++) callconv(lib.calling_conv) Result {
++    const supported = nero_compat_retain_erase_colors |
++        nero_compat_inactive_primary_shrink |
++        nero_compat_preserve_feff |
++        nero_compat_preserve_line_edit_cursor_col;
++    if (flags & ~supported != 0) return .invalid_value;
++    const t = (terminal_ orelse return .invalid_value).terminal;
++    t.setRetainEraseColors(flags & nero_compat_retain_erase_colors != 0);
++    t.flags.inactive_primary_shrink = flags & nero_compat_inactive_primary_shrink != 0;
++    t.flags.preserve_feff = flags & nero_compat_preserve_feff != 0;
++    t.flags.preserve_line_edit_cursor_col = flags & nero_compat_preserve_line_edit_cursor_col != 0;
++    return .success;
++}
++
++pub fn nero_primary_history_rows(
++    terminal_: Terminal,
++    out_rows: ?*usize,
++) callconv(lib.calling_conv) Result {
++    const t = (terminal_ orelse return .invalid_value).terminal;
++    const out = out_rows orelse return .invalid_value;
++    const pages = &t.screens.get(.primary).?.pages;
++    out.* = pages.total_rows - pages.rows;
++    return .success;
++}
++
++pub fn nero_primary_grid_ref(
++    terminal_: Terminal,
++    pt: point.Point.C,
++    out_ref: ?*grid_ref_c.CGridRef,
++) callconv(lib.calling_conv) Result {
++    if (comptime !(lib.feature(.grid_introspection) or lib.feature(.selection))) return .unsupported;
++    const t = (terminal_ orelse return .invalid_value).terminal;
++    const zig_pt = point.Point.fromC(pt) orelse return .invalid_value;
++    const p = t.screens.get(.primary).?.pages.pin(zig_pt) orelse return .invalid_value;
++    if (out_ref) |out| out.* = grid_ref_c.CGridRef.fromPin(p);
++    return .success;
++}
++
++pub fn nero_primary_grid_ref_track(
++    terminal_: Terminal,
++    pt: point.Point.C,
++    out_ref: ?*grid_ref_tracked_c.CTrackedGridRef,
++) callconv(lib.calling_conv) Result {
++    if (comptime !lib.feature(.grid_introspection)) {
++        if (out_ref) |o| o.* = null;
++        return .unsupported;
++    }
++    const wrapper = terminal_ orelse return .invalid_value;
++    return gridRefTrackScreen(wrapper, .primary, pt, out_ref);
++}
+ 
+ pub fn set(
+     terminal_: Terminal,
+@@ -2195,11 +2256,20 @@
+         return .unsupported;
+     }
+     const wrapper = terminal_ orelse return .invalid_value;
++    return gridRefTrackScreen(wrapper, wrapper.terminal.screens.active_key, pt, out_ref);
++}
++
++fn gridRefTrackScreen(
++    wrapper: *TerminalWrapper,
++    key: ScreenSet.Key,
++    pt: point.Point.C,
++    out_ref: ?*grid_ref_tracked_c.CTrackedGridRef,
++) Result {
+     const out = out_ref orelse return .invalid_value;
+     out.* = null;
+ 
+     const t: *ZigTerminal = wrapper.terminal;
+-    const list = &t.screens.active.pages;
++    const list = &t.screens.get(key).?.pages;
+     const p = list.pin(point.Point.fromC(pt) orelse return .invalid_value) orelse
+         return .invalid_value;
+     const tracked_pin = list.trackPin(p) catch return .out_of_memory;
+@@ -2212,8 +2282,8 @@
+     ref.* = .{
+         .alloc = alloc,
+         .terminal = wrapper,
+-        .screen_key = t.screens.active_key,
+-        .screen_generation = t.screens.generation(t.screens.active_key),
++        .screen_key = key,
++        .screen_generation = t.screens.generation(key),
+         .pin = tracked_pin,
+     };
+ 
+@@ -4636,6 +4706,198 @@
+     // NULL restores the default.
+     try testing.expectEqual(Result.success, set(t, .resize_pull_scrollback, null));
+     try testing.expect(t.?.terminal.flags.resize_pull_scrollback);
++}
++
++test "Nero compatibility configuration and validation" {
++    var t: Terminal = null;
++    try testing.expectEqual(Result.success, new(
++        &lib.alloc.test_allocator,
++        &t,
++        8,
++        3,
++    ));
++    defer free(t);
++    const term = t.?.terminal;
++    try testing.expect(!term.flags.retain_erase_colors);
++    try testing.expect(!term.flags.inactive_primary_shrink);
++    try testing.expect(!term.screens.active.retain_erase_colors);
++
++    try testing.expectEqual(Result.invalid_value, nero_set_compat(null, 0));
++    try testing.expectEqual(Result.success, nero_set_compat(t, 15));
++    try testing.expect(term.flags.retain_erase_colors);
++    try testing.expect(term.flags.inactive_primary_shrink);
++    try testing.expect(term.flags.preserve_feff);
++    try testing.expect(term.flags.preserve_line_edit_cursor_col);
++    try testing.expect(term.screens.active.retain_erase_colors);
++
++    // Newly created alternate screens inherit the policy.
++    const enter = "\x1b[?1049h";
++    vt_write(t, enter, enter.len);
++    try testing.expectEqual(.alternate, term.screens.active_key);
++    try testing.expect(term.screens.active.retain_erase_colors);
++
++    // Reject unknown bits before modifying any valid flag.
++    try testing.expectEqual(Result.invalid_value, nero_set_compat(t, 16));
++    try testing.expect(term.flags.retain_erase_colors);
++    try testing.expect(term.flags.inactive_primary_shrink);
++    try testing.expect(term.flags.preserve_feff);
++    try testing.expect(term.flags.preserve_line_edit_cursor_col);
++
++    // DECSTR and RIS both preserve embedder configuration, including when
++    // RIS destroys the alternate screen and it must later be recreated.
++    const soft_reset = "\x1b[!p";
++    vt_write(t, soft_reset, soft_reset.len);
++    try testing.expect(term.flags.retain_erase_colors);
++    try testing.expect(term.flags.inactive_primary_shrink);
++    try testing.expect(term.flags.preserve_feff);
++    try testing.expect(term.flags.preserve_line_edit_cursor_col);
++    reset(t);
++    try testing.expect(term.flags.retain_erase_colors);
++    try testing.expect(term.flags.inactive_primary_shrink);
++    try testing.expect(term.flags.preserve_feff);
++    try testing.expect(term.flags.preserve_line_edit_cursor_col);
++    try testing.expect(term.screens.active.retain_erase_colors);
++    vt_write(t, enter, enter.len);
++    try testing.expect(term.screens.active.retain_erase_colors);
++
++    // Each call replaces the flags and updates both allocated screens.
++    try testing.expectEqual(Result.success, nero_set_compat(t, 2));
++    try testing.expect(!term.flags.preserve_feff);
++    try testing.expect(!term.flags.preserve_line_edit_cursor_col);
++    try testing.expect(!term.flags.retain_erase_colors);
++    try testing.expect(term.flags.inactive_primary_shrink);
++    try testing.expect(!term.screens.get(.primary).?.retain_erase_colors);
++    try testing.expect(!term.screens.get(.alternate).?.retain_erase_colors);
++    try testing.expectEqual(Result.success, nero_set_compat(t, 1));
++    try testing.expect(term.flags.retain_erase_colors);
++    try testing.expect(!term.flags.inactive_primary_shrink);
++    try testing.expect(term.screens.get(.primary).?.retain_erase_colors);
++    try testing.expect(term.screens.get(.alternate).?.retain_erase_colors);
++    try testing.expectEqual(Result.success, nero_set_compat(t, 0));
++    try testing.expect(!term.flags.retain_erase_colors);
++    try testing.expect(!term.flags.inactive_primary_shrink);
++    try testing.expect(!term.screens.get(.primary).?.retain_erase_colors);
++    try testing.expect(!term.screens.get(.alternate).?.retain_erase_colors);
++}
++
++test "Nero compatibility primary queries preserve alternate state and parser" {
++    var t: Terminal = null;
++    try testing.expectEqual(Result.success, new(&lib.alloc.test_allocator, &t, 8, 3));
++    defer free(t);
++    const term = t.?.terminal;
++    const output = "P0\r\nP1\r\nP2\r\nP3";
++    vt_write(t, output, output.len);
++    const enter = "\x1b[?1049hALT\x1b[2;3H\x1b[31m\x1b[?1h\x1b[3";
++    vt_write(t, enter, enter.len);
++
++    const saved_cursor = term.screens.active.cursor;
++    const saved_modes = term.modes;
++    const saved_screen = try term.plainString(testing.allocator);
++    defer testing.allocator.free(saved_screen);
++    var rows: usize = 99;
++    try testing.expectEqual(Result.success, nero_primary_history_rows(t, &rows));
++    try testing.expectEqual(@as(usize, 1), rows);
++    var active_rows: usize = 99;
++    try testing.expectEqual(Result.success, get(t, .scrollback_rows, &active_rows));
++    try testing.expectEqual(@as(usize, 0), active_rows);
++
++    var ref: grid_ref_c.CGridRef = .{};
++    const history_point: point.Point.C = .{
++        .tag = .history,
++        .value = .{ .history = .{ .x = 1, .y = 0 } },
++    };
++    try testing.expectEqual(Result.success, nero_primary_grid_ref(t, history_point, &ref));
++    var cell: cell_c.CCell = undefined;
++    try testing.expectEqual(Result.success, grid_ref_c.grid_ref_cell(&ref, &cell));
++    var cp: u32 = 0;
++    try testing.expectEqual(Result.success, cell_c.get(cell, .codepoint, &cp));
++    try testing.expectEqual(@as(u32, '0'), cp);
++
++    // All point spaces are relative to the primary screen. Validation-only
++    // calls are read-only too, including unknown C tags and out-of-range rows.
++    try testing.expectEqual(Result.success, nero_primary_grid_ref(t, history_point, null));
++    try testing.expectEqual(Result.success, nero_primary_grid_ref(t, .{
++        .tag = .active,
++        .value = .{ .active = .{ .x = 1, .y = 0 } },
++    }, &ref));
++    try testing.expectEqual(Result.success, grid_ref_c.grid_ref_cell(&ref, &cell));
++    try testing.expectEqual(Result.success, cell_c.get(cell, .codepoint, &cp));
++    try testing.expectEqual(@as(u32, '1'), cp);
++    try testing.expectEqual(Result.invalid_value, nero_primary_history_rows(null, &rows));
++    try testing.expectEqual(Result.invalid_value, nero_primary_history_rows(t, null));
++    try testing.expectEqual(Result.invalid_value, nero_primary_grid_ref(null, history_point, &ref));
++    var bad_point = history_point;
++    const raw_tag: *c_int = @ptrCast(&bad_point.tag);
++    raw_tag.* = 999;
++    try testing.expectEqual(Result.invalid_value, nero_primary_grid_ref(t, bad_point, &ref));
++    try testing.expectEqual(Result.invalid_value, nero_primary_grid_ref(t, .{
++        .tag = .history,
++        .value = .{ .history = .{ .x = 0, .y = 999 } },
++    }, &ref));
++
++    try testing.expectEqual(.alternate, term.screens.active_key);
++    try testing.expect(std.meta.eql(saved_cursor, term.screens.active.cursor));
++    try testing.expect(std.meta.eql(saved_modes, term.modes));
++    const after_screen = try term.plainString(testing.allocator);
++    defer testing.allocator.free(after_screen);
++    try testing.expectEqualStrings(saved_screen, after_screen);
++
++    // Finish the CSI that was split before the queries. Neither API may
++    // flush or replace the parser to access the other screen.
++    vt_write(t, "2mX", 3);
++    const written = term.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 1 } }).?;
++    try testing.expectEqual(@as(u21, 'X'), written.cell.codepoint());
++    try testing.expectEqual(@as(u8, 2), term.screens.active.cursor.style.fg_color.value().palette);
++}
++
++test "Nero compatibility primary tracked reference ownership" {
++    var t: Terminal = null;
++    try testing.expectEqual(Result.success, new(&lib.alloc.test_allocator, &t, 8, 3));
++    defer free(t);
++    const output = "P0\r\nP1\r\nP2\r\nP3\x1b[?1049hALT";
++    vt_write(t, output, output.len);
++    const saved_cursor = t.?.terminal.screens.active.cursor;
++    const saved_modes = t.?.terminal.modes;
++    const pt: point.Point.C = .{
++        .tag = .history,
++        .value = .{ .history = .{ .x = 1, .y = 0 } },
++    };
++    var tracked: grid_ref_tracked_c.CTrackedGridRef = null;
++    try testing.expectEqual(Result.invalid_value, nero_primary_grid_ref_track(null, pt, &tracked));
++    try testing.expectEqual(Result.invalid_value, nero_primary_grid_ref_track(t, pt, null));
++    try testing.expectEqual(Result.success, nero_primary_grid_ref_track(t, pt, &tracked));
++    defer grid_ref_tracked_c.tracked_grid_ref_free(tracked);
++    try testing.expectEqual(.primary, tracked.?.screen_key);
++    try testing.expectEqual(.alternate, t.?.terminal.screens.active_key);
++    try testing.expect(std.meta.eql(saved_cursor, t.?.terminal.screens.active.cursor));
++    try testing.expect(std.meta.eql(saved_modes, t.?.terminal.modes));
++
++    var coord: point.Coordinate = undefined;
++    try testing.expectEqual(Result.success, grid_ref_tracked_c.tracked_grid_ref_point(
++        tracked,
++        .history,
++        &coord,
++    ));
++    try testing.expectEqual(@as(u32, 0), coord.y);
++    try testing.expectEqual(@as(size.CellCountInt, 1), coord.x);
++
++    const leave = "\x1b[?1049l\r\nP4";
++    vt_write(t, leave, leave.len);
++    try testing.expect(grid_ref_tracked_c.tracked_grid_ref_has_value(tracked));
++    var ref: grid_ref_c.CGridRef = .{};
++    try testing.expectEqual(Result.success, grid_ref_tracked_c.tracked_grid_ref_snapshot(tracked, &ref));
++    var cell: cell_c.CCell = undefined;
++    try testing.expectEqual(Result.success, grid_ref_c.grid_ref_cell(&ref, &cell));
++    var cp: u32 = 0;
++    try testing.expectEqual(Result.success, cell_c.get(cell, .codepoint, &cp));
++    try testing.expectEqual(@as(u32, '0'), cp);
++
++    // The terminal owns the registration, but not the caller's ref handle.
++    // Destroying it detaches the handle, which can then be queried and freed.
++    free(t);
++    t = null;
++    try testing.expect(!grid_ref_tracked_c.tracked_grid_ref_has_value(tracked));
++    try testing.expectEqual(Result.no_value, grid_ref_tracked_c.tracked_grid_ref_snapshot(tracked, &ref));
+ }
+ 
+ test "set and get selection" {
+@@ -8178,3 +8440,32 @@
+     try testing.expectEqual(Result.success, get(t, .mouse_shape, @ptrCast(&shape)));
+     try testing.expectEqual(mouse.Shape.wait, shape);
+ }
++
++test "Nero FEFF C API preserves split UTF8 and reports span" {
++    var t: Terminal = null;
++    try testing.expectEqual(Result.success, new(&lib.alloc.test_allocator, &t, 20, 4));
++    defer free(t);
++    try testing.expectEqual(Result.success, nero_set_compat(t, 15));
++    var ref: grid_ref_c.CGridRef = .{};
++    var width: u8 = 99;
++    try testing.expectEqual(Result.invalid_value, grid_ref_c.nero_feff_width(null, &width));
++    try testing.expectEqual(Result.invalid_value, grid_ref_c.nero_feff_width(&ref, &width));
++    const pt: point.Point.C = .{ .tag = .active, .value = .{ .active = .{ .x = 1, .y = 0 } } };
++    vt_write(t, "A\xEF", 2);
++    vt_write(t, "\xBB", 1);
++    vt_write(t, "\xBFB", 2);
++    try testing.expectEqual(Result.success, grid_ref(t, pt, &ref));
++    try testing.expectEqual(Result.success, grid_ref_c.nero_feff_width(&ref, &width));
++    try testing.expectEqual(@as(u8, 6), width);
++    var cps: [8]u32 = undefined;
++    var written: usize = 0;
++    try testing.expectEqual(Result.success, grid_ref_c.grid_ref_graphemes(&ref, &cps, cps.len, &written));
++    try testing.expectEqualSlices(u32, &.{0xFEFF}, cps[0..written]);
++    try testing.expectEqual(@as(usize, 8), t.?.terminal.screens.active.cursor.x);
++    const overwrite = "\x1b[1;4HX";
++    vt_write(t, overwrite, overwrite.len);
++    try testing.expectEqual(Result.success, grid_ref(t, pt, &ref));
++    try testing.expectEqual(Result.success, grid_ref_c.nero_feff_width(&ref, &width));
++    try testing.expectEqual(@as(u8, 1), width);
++    try testing.expectEqual(Result.invalid_value, grid_ref_c.nero_feff_width(&ref, null));
++}
+diff --git a/src/terminal/formatter.zig b/src/terminal/formatter.zig
+--- a/src/terminal/formatter.zig
++++ b/src/terminal/formatter.zig
+@@ -2038,7 +2038,7 @@
+ 
+     /// Whether two cells both only carry the same background color.
+     fn sameBackground(a: *const Cell, b: *const Cell) bool {
+-        if (a.content_tag != b.content_tag) return false;
++        if (a.content_tag != b.content_tag or a.style_id != b.style_id) return false;
+         return switch (a.content_tag) {
+             .bg_color_palette => a.content.color_palette.data ==
+                 b.content.color_palette.data,
+@@ -2199,14 +2199,9 @@
+         self: *const PageFormatter,
+         cell: *const Cell,
+     ) Style {
++        if (cell.hasStyling()) return self.page.styles.get(self.page.memory, cell.style_id).*;
+         return switch (cell.content_tag) {
+-            inline .codepoint, .codepoint_grapheme => if (!cell.hasStyling())
+-                .{}
+-            else
+-                self.page.styles.get(
+-                    self.page.memory,
+-                    cell.style_id,
+-                ).*,
++            .codepoint, .codepoint_grapheme => .{},
+ 
+             .bg_color_palette => .{
+                 .bg_color = .palette(cell.content.color_palette.data),
+diff --git a/src/terminal/main.zig b/src/terminal/main.zig
+--- a/src/terminal/main.zig
++++ b/src/terminal/main.zig
+@@ -104,5 +104,6 @@
+     _ = @import("hash_map.zig");
+     _ = @import("mem.zig");
+     _ = @import("ref_counted_set.zig");
++    _ = @import("nero_erase_tests.zig");
+     _ = @import("size.zig");
+ }
+diff --git a/src/terminal/nero_erase_tests.zig b/src/terminal/nero_erase_tests.zig
+--- /dev/null
++++ b/src/terminal/nero_erase_tests.zig
+@@ -0,0 +1,428 @@
++const std = @import("std");
++const testing = std.testing;
++const Terminal = @import("Terminal.zig");
++const Page = @import("page.zig").Page;
++const Style = @import("style.zig").Style;
++
++fn colors(t: *Terminal, x: u16, y: u32) Style {
++    const cell = t.screens.active.pages.getCell(.{ .active = .{ .x = x, .y = y } }).?;
++    if (cell.cell.style_id == 0) return .{};
++    const page = cell.node.page();
++    return page.styles.get(page.memory, cell.cell.style_id).*;
++}
++
++fn expectColors(t: *Terminal, x: u16, y: u32, fg: Style.Color, bg: Style.Color) !void {
++    const got = colors(t, x, y);
++    try testing.expect(got.eql(.{ .fg_color = fg, .bg_color = bg }));
++    const cell = t.screens.active.pages.getCell(.{ .active = .{ .x = x, .y = y } }).?;
++    try testing.expectEqual(@as(u21, 0), cell.cell.codepoint());
++    try testing.expect(!cell.cell.hyperlink);
++    try testing.expect(!cell.cell.protected);
++}
++
++fn integrity(t: *Terminal) !void {
++    var it = t.screens.all.iterator();
++    while (it.next()) |entry| {
++        const screen = entry.value.*;
++        var node = screen.pages.pages.first;
++        while (node) |n| : (node = n.next) {
++            const page = n.page();
++            try page.verifyIntegrity(testing.allocator);
++            var styles = page.styles.iterator(page.memory);
++            while (styles.next()) |item| {
++                var count: usize = if (n == screen.cursor.page_pin.node and
++                    item.id == screen.cursor.style_id) 1 else 0;
++                for (0..page.size.rows) |y| {
++                    for (page.getCells(page.getRow(y))) |cell| {
++                        if (cell.style_id == item.id) count += 1;
++                    }
++                }
++                try testing.expectEqual(count, page.styles.refCount(page.memory, item.id));
++            }
++        }
++    }
++}
++
++test "Nero erase colors retains independent regions and clears text attributes" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 10,
++        .rows = 4,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    // Fragmented CSI input, an actual styled space, and two erased regions.
++    stream.nextSlice("\x1b[31;44;1;3;4;7m ");
++    stream.nextSlice("\x1b[");
++    stream.nextSlice("K\x1b[2;1H\x1b[32;45mX\x1b[K\x1b[0m");
++    try expectColors(&t, 1, 0, .palette(1), .palette(4));
++    try expectColors(&t, 1, 1, .palette(2), .palette(5));
++    const space = colors(&t, 0, 0);
++    try testing.expect(space.flags.bold and space.flags.inverse and space.flags.italic);
++    try testing.expectEqual(@as(u21, ' '), t.screens.active.pages.getCell(.{ .active = .{} }).?.cell.codepoint());
++    stream.nextSlice("\x1b[1;3H\x1b[38;2;10;20;30;48;2;40;50;60m\x1b[2X\x1b[0m");
++    try expectColors(&t, 2, 0, .rgb(.{ .r = 10, .g = 20, .b = 30 }), .rgb(.{ .r = 40, .g = 50, .b = 60 }));
++    try expectColors(&t, 4, 0, .palette(1), .palette(4));
++    try integrity(&t);
++}
++
++test "Nero erase colors selective erase keeps protected cells" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 8,
++        .rows = 3,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("\x1b[1\"q\x1b[31mP\x1b[0\"qU\x1b[32;44m\r\x1b[?2K");
++    const protected = t.screens.active.pages.getCell(.{ .active = .{} }).?.cell;
++    try testing.expect(protected.protected);
++    try testing.expectEqual(@as(u21, 'P'), protected.codepoint());
++    try testing.expectEqual(Style.Color.palette(1), colors(&t, 0, 0).fg_color);
++    try expectColors(&t, 1, 0, .palette(2), .palette(4));
++    try integrity(&t);
++}
++
++test "Nero erase colors follows insertion deletion scroll and history" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 8,
++        .rows = 3,
++        .max_scrollback_bytes = 100_000,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("\x1b[31;44m\x1b[2J\x1b[32;45m\x1b[2@\x1b[1P");
++    try expectColors(&t, 0, 0, .palette(2), .palette(5));
++    try expectColors(&t, 1, 0, .palette(1), .palette(4));
++    try expectColors(&t, 7, 0, .palette(2), .palette(5));
++    stream.nextSlice("\x1b[2;1H\x1b[1L");
++    try expectColors(&t, 0, 1, .palette(2), .palette(5));
++    try expectColors(&t, 0, 2, .palette(1), .palette(4));
++    stream.nextSlice("\x1b[1M");
++    try expectColors(&t, 0, 1, .palette(1), .palette(4));
++    try expectColors(&t, 0, 2, .palette(2), .palette(5));
++    stream.nextSlice("\x1b[3;1H\n");
++    try expectColors(&t, 0, 2, .palette(2), .palette(5));
++    const history = t.screens.active.pages.getCell(.{ .history = .{ .x = 1 } }).?;
++    const page = history.node.page();
++    try testing.expectEqual(Style.Color.palette(1), page.styles.get(page.memory, history.cell.style_id).fg_color);
++    try integrity(&t);
++    stream.nextSlice("\x1b[?1049h\x1b[31;44m\x1b[2;3r\x1b[3;1H\n");
++    try expectColors(&t, 0, 2, .palette(1), .palette(4));
++    try integrity(&t);
++}
++
++test "Nero erase colors retains layout through width and height resize" {
++    var a = try Terminal.init(testing.io, testing.allocator, .{ .cols = 8, .rows = 4 });
++    defer a.deinit(testing.allocator);
++    var b = try Terminal.init(testing.io, testing.allocator, .{ .cols = 8, .rows = 4, .retain_erase_colors = true });
++    defer b.deinit(testing.allocator);
++    var as = a.vtStream();
++    defer as.deinit();
++    var bs = b.vtStream();
++    defer bs.deinit();
++    const input = "\x1b[31;44mabc\x1b[K\r\nDEF\x1b[K\x1b[0m";
++    as.nextSlice(input);
++    bs.nextSlice(input);
++    for ([_]u16{ 4, 12, 1, 8 }) |cols| {
++        try a.resize(testing.allocator, .{ .cols = cols, .rows = 4 });
++        try b.resize(testing.allocator, .{ .cols = cols, .rows = 4 });
++        const at = try a.plainString(testing.allocator);
++        defer testing.allocator.free(at);
++        const bt = try b.plainString(testing.allocator);
++        defer testing.allocator.free(bt);
++        try testing.expectEqualStrings(at, bt);
++        try testing.expectEqual(a.screens.active.cursor.x, b.screens.active.cursor.x);
++        try testing.expectEqual(a.screens.active.cursor.y, b.screens.active.cursor.y);
++        try integrity(&b);
++    }
++    for ([_]u16{ 2, 6, 4 }) |rows| {
++        try a.resize(testing.allocator, .{ .cols = 8, .rows = rows });
++        try b.resize(testing.allocator, .{ .cols = 8, .rows = rows });
++        const at = try a.plainString(testing.allocator);
++        defer testing.allocator.free(at);
++        const bt = try b.plainString(testing.allocator);
++        defer testing.allocator.free(bt);
++        try testing.expectEqualStrings(at, bt);
++        try testing.expectEqual(a.screens.active.cursor.x, b.screens.active.cursor.x);
++        try testing.expectEqual(a.screens.active.cursor.y, b.screens.active.cursor.y);
++        try integrity(&b);
++    }
++}
++
++test "Nero erase colors page fill retains exact references" {
++    var page = try Page.init(.{ .cols = 8, .rows = 1, .styles = 8 });
++    defer page.deinit();
++    page.size.rows = 1;
++    const id = try page.styles.add(page.memory, .{ .fg_color = .palette(1), .bg_color = .palette(4) });
++    const row = page.getRow(0);
++    page.clearCells(row, 0, 8, .{ .style_id = id });
++    try testing.expectEqual(@as(usize, 9), page.styles.refCount(page.memory, id));
++    page.clearCells(row, 2, 6, .{ .style_id = id });
++    try testing.expectEqual(@as(usize, 9), page.styles.refCount(page.memory, id));
++    page.styles.release(page.memory, id);
++    try page.verifyIntegrity(testing.allocator);
++    page.clearCells(row, 0, 8, .{});
++    try testing.expectEqual(@as(usize, 0), page.styles.count());
++    try testing.expect(!row.styled and row.blank);
++}
++
++fn fillStyleTable(page: *Page) !void {
++    var count: usize = 0;
++    for (0..page.size.rows) |y| {
++        const row = page.getRow(y);
++        for (0..page.size.cols) |x| {
++            const id = page.styles.add(page.memory, .{
++                .fg_color = .rgb(.{ .r = @truncate(count), .g = @truncate(count >> 8), .b = 119 }),
++            }) catch {
++                try testing.expect(count > 0);
++                return;
++            };
++            page.clearCells(row, x, x + 1, .{ .style_id = id });
++            page.styles.release(page.memory, id);
++            count += 1;
++        }
++    }
++    return error.StyleTableNotFilled;
++}
++
++test "Nero erase colors grows full style tables across pages" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 256,
++        .rows = 16,
++        .max_scrollback_bytes = 100_000,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    const first_page_rows = t.screens.active.pages.pages.first.?.capacity().rows;
++    for (0..first_page_rows + 1) |_| try t.linefeed();
++    stream.nextSlice("\x1b[31;44;1m");
++    t.setCursorPos(1, 1);
++    const first = t.screens.active.pages.pin(.{ .active = .{} }).?.node;
++    const serial = first.serial;
++    try testing.expect(first.next != null);
++    var node = t.screens.active.pages.pages.first;
++    while (node) |n| : (node = n.next) try fillStyleTable(n.page());
++    // An explicitly bounded erase crosses pages but must not touch the
++    // last row or the preceding history. Growth relocates the iterator.
++    t.screens.active.clearRows(.{ .active = .{} }, .{ .active = .{ .y = 14 } }, false);
++    try expectColors(&t, 255, 14, .palette(1), .palette(4));
++    try testing.expect(!colors(&t, 0, 15).eql(.{ .fg_color = .palette(1), .bg_color = .palette(4) }));
++    // ED then prepares the color independently in every remaining page.
++    // The cursor retains its full SGR style throughout both erases.
++    stream.nextSlice("\x1b[2J");
++    try testing.expect(!t.screens.active.pages.nodeIsValid(first, serial));
++    try testing.expect(t.screens.active.cursor.style.flags.bold);
++    for (0..16) |y| try expectColors(&t, 255, @intCast(y), .palette(1), .palette(4));
++    try integrity(&t);
++    // Moving and deleting these full styled rows must release all refs.
++    stream.nextSlice("\x1b[2;1H\x1b[2L\x1b[2M\x1b[0m\x1b[2J");
++    try integrity(&t);
++}
++
++test "Nero erase colors wide overwrite and boundaries after style growth" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 256,
++        .rows = 4,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("\x1b[31;44;1m界");
++    // Fill elsewhere so the wide head and tail are still valid.
++    const page = t.screens.active.cursor.page_pin.node.page();
++    const row = page.getRow(1);
++    for (0..256) |x| {
++        const id = page.styles.add(page.memory, .{ .fg_color = .palette(@intCast(x)) }) catch break;
++        page.clearCells(row, x, x + 1, .{ .style_id = id });
++        page.styles.release(page.memory, id);
++    }
++    stream.nextSlice("\x1b[1;2HX");
++    try expectColors(&t, 0, 0, .palette(1), .palette(4));
++    try testing.expectEqual(@as(u21, 'X'), t.screens.active.pages.getCell(.{ .active = .{ .x = 1 } }).?.cell.codepoint());
++    try integrity(&t);
++    stream.nextSlice("\x1b[3;1H界界\x1b[3;2H\x1b[@\x1b[P");
++    try integrity(&t);
++}
++
++test "Nero erase colors survive snapshots and formatted VT runs" {
++    const snapshot = @import("snapshot/main.zig");
++    const formatter = @import("formatter.zig");
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 8,
++        .rows = 3,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("A\x1b[31;44m\x1b[X\x1b[C\x1b[32m\x1b[X\x1b[CB\x1b[0m");
++    var encoded: std.Io.Writer.Allocating = .init(testing.allocator);
++    defer encoded.deinit();
++    try snapshot.encode(testing.allocator, &encoded.writer, &t, .{ .continuation = .ground });
++    var source: std.Io.Reader = .fixed(encoded.written());
++    var decoded = try snapshot.decodeExact(testing.allocator, testing.io, &source, .{ .max_continuation_bytes = 0 });
++    defer decoded.deinit(testing.allocator);
++    var restored = decoded.toOwned();
++    defer restored.deinit(testing.allocator);
++    try expectColors(&restored, 1, 0, .palette(1), .palette(4));
++    try expectColors(&restored, 2, 0, .palette(2), .palette(4));
++    try integrity(&restored);
++
++    var formatted: std.Io.Writer.Allocating = .init(testing.allocator);
++    defer formatted.deinit();
++    const fmt = formatter.ScreenFormatter.init(t.screens.active, .{ .emit = .vt, .trim = false });
++    try fmt.format(&formatted.writer);
++    var replay = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 8,
++        .rows = 3,
++        .retain_erase_colors = true,
++    });
++    defer replay.deinit(testing.allocator);
++    var rs = replay.vtStream();
++    defer rs.deinit();
++    rs.nextSlice(formatted.written());
++    try testing.expectEqual(Style.Color.palette(1), colors(&replay, 1, 0).fg_color);
++    try testing.expectEqual(Style.Color.palette(2), colors(&replay, 2, 0).fg_color);
++    try integrity(&replay);
++}
++
++test "Nero erase colors cloning and disabling release retained styles" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 8,
++        .rows = 3,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("\x1b[31;44m\x1b[2J\x1b[0m");
++    var copied = try t.screens.active.clone(testing.io, testing.allocator, .{ .active = .{} }, null);
++    defer copied.deinit();
++    try testing.expect(copied.retain_erase_colors);
++    const page = copied.cursor.page_pin.node.page();
++    try page.verifyIntegrity(testing.allocator);
++    try testing.expectEqual(Style.Color.palette(1), page.styles.get(page.memory, copied.cursor.page_cell.style_id).fg_color);
++    t.setRetainEraseColors(false);
++    stream.nextSlice("\x1b[2J");
++    try integrity(&t);
++    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.page_pin.node.page().styles.count());
++}
++
++test "Nero erase colors DECALN releases blank style references" {
++    var t = try Terminal.init(testing.io, testing.allocator, .{
++        .cols = 8,
++        .rows = 3,
++        .retain_erase_colors = true,
++    });
++    defer t.deinit(testing.allocator);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("\x1b[31;44;1m\x1b[2J");
++    for (0..3) |_| {
++        stream.nextSlice("\x1b#8");
++        try integrity(&t);
++        const page = t.screens.active.cursor.page_pin.node.page();
++        try testing.expectEqual(@as(usize, 25), page.styles.refCount(page.memory, t.screens.active.cursor.style_id));
++    }
++}
++
++test "Nero erase colors narrow screens overwritten wide cells remain written" {
++    for ([_]bool{ false, true }) |enabled| {
++        var t = try Terminal.init(testing.io, testing.allocator, .{
++            .cols = 2,
++            .rows = 2,
++            .retain_erase_colors = enabled,
++        });
++        defer t.deinit(testing.allocator);
++        var stream = t.vtStream();
++        defer stream.deinit();
++        stream.nextSlice("界\rX");
++        try testing.expect(!t.screens.active.cursor.page_row.blank);
++        try testing.expectEqual(@as(u21, 'X'), t.screens.active.pages.getCell(.{ .active = .{} }).?.cell.codepoint());
++        try integrity(&t);
++    }
++}
++
++test "Nero erase colors preserve grid geometry under mixed VT operations" {
++    const operations = [_][]const u8{
++        "abc",
++        "界",
++        "x\xcc\x81",
++        "  ",
++        "\r\n",
++        "\x1bD",
++        "\x1bM",
++        "\x1b[H",
++        "\x1b[2;2H",
++        "\x1b[4;8H",
++        "\x1b[K",
++        "\x1b[1K",
++        "\x1b[2K",
++        "\x1b[J",
++        "\x1b[1J",
++        "\x1b[2J",
++        "\x1b[2X",
++        "\x1b[2@",
++        "\x1b[2P",
++        "\x1b[L",
++        "\x1b[M",
++        "\x1b[S",
++        "\x1b[T",
++        "\x1b[2;4r",
++        "\x1b[r",
++        "\x1b[31;44;1;7m",
++        "\x1b[32;45m",
++        "\x1b[39;49m",
++        "\x1b[0m",
++        "\x1b[?69h\x1b[2;7s",
++        "\x1b[?69l",
++        "\x1b[?1049h",
++        "\x1b[?1049l",
++        "\x1b[1\"q",
++        "\x1b[0\"q",
++        "\x1b[?2K",
++        "\x1b#8",
++    };
++    for ([_]u16{ 2, 8, 17 }) |cols| {
++        var a = try Terminal.init(testing.io, testing.allocator, .{ .cols = cols, .rows = 4, .max_scrollback_bytes = 1_000_000 });
++        defer a.deinit(testing.allocator);
++        var b = try Terminal.init(testing.io, testing.allocator, .{ .cols = cols, .rows = 4, .max_scrollback_bytes = 1_000_000, .retain_erase_colors = true });
++        defer b.deinit(testing.allocator);
++        var as = a.vtStream();
++        defer as.deinit();
++        var bs = b.vtStream();
++        defer bs.deinit();
++        var prng = std.Random.DefaultPrng.init(0xc0100000 + @as(u64, cols));
++        const random = prng.random();
++        for (0..300) |iteration| {
++            const op = operations[random.uintLessThan(usize, operations.len)];
++            as.nextSlice(op);
++            bs.nextSlice(op);
++            try testing.expectEqual(a.screens.active_key, b.screens.active_key);
++            try testing.expectEqual(a.screens.active.cursor.x, b.screens.active.cursor.x);
++            try testing.expectEqual(a.screens.active.cursor.y, b.screens.active.cursor.y);
++            try testing.expectEqual(a.screens.active.cursor.pending_wrap, b.screens.active.cursor.pending_wrap);
++            try testing.expectEqual(a.screens.active.pages.total_rows, b.screens.active.pages.total_rows);
++            for (0..4) |y| {
++                for (0..cols) |x| {
++                    const pt: @import("point.zig").Point = .{ .active = .{ .x = @as(u16, @intCast(x)), .y = @as(u32, @intCast(y)) } };
++                    const ac = a.screens.active.pages.getCell(pt).?.cell;
++                    const bc = b.screens.active.pages.getCell(pt).?.cell;
++                    try testing.expectEqual(ac.codepoint(), bc.codepoint());
++                    try testing.expectEqual(ac.wide, bc.wide);
++                    try testing.expectEqual(ac.protected, bc.protected);
++                }
++            }
++            if (iteration % 20 == 0) try integrity(&b);
++        }
++        try integrity(&b);
++    }
++}
+diff --git a/src/terminal/page.zig b/src/terminal/page.zig
+--- a/src/terminal/page.zig
++++ b/src/terminal/page.zig
+@@ -1313,7 +1313,10 @@
+             assert(@intFromPtr(row) <= @intFromPtr(&rows[self.size.rows - 1]));
+         }
+         const blank_zero = blank.isZero();
+-        const cells = row.cells.ptr(self.memory)[left..end];
++        const row_cells = self.getCells(row);
++        const begin = if (left < end) Cell.neroFeffRange(row_cells, left).start else left;
++        const finish = if (left < end) Cell.neroFeffRange(row_cells, end - 1).end else end;
++        const cells = row_cells[begin..finish];
+         const full_row = cells.len == self.size.cols;
+         if (cells.len == 0 or (blank_zero and row.blank)) return;
+ 
+@@ -1325,6 +1328,12 @@
+             self.assertIntegrity();
+         }
+ 
++        // Retain before releasing: the overwritten cells may own the last
++        // existing references to the same style. The caller also owns a
++        // temporary reference while a whole erase spans several runs.
++        if (blank.style_id != stylepkg.default_id) {
++            self.styles.useMultiple(self.memory, blank.style_id, @intCast(cells.len));
++        }
+         if (row.managedMemory()) self.releaseCells(row, cells, full_row);
+ 
+         if (comptime build_options.kitty_graphics) {
+@@ -1334,6 +1343,7 @@
+         }
+ 
+         @memset(cells, blank);
++        if (blank.style_id != stylepkg.default_id) row.styled = true;
+ 
+         // Update Row.blank as described in the doc comment above.
+         if (full_row) {
+@@ -2443,6 +2453,19 @@
+         return self.styled or self.hyperlink or self.grapheme;
+     }
+ 
++    /// Reset logical metadata after a colored erase, retaining the managed
++    /// flags of the freshly filled cells. Storage reclamation uses reset().
++    pub fn resetAfterErase(self: *Row) void {
++        if (!self.styled) return self.reset();
++        assert(!self.grapheme and !self.hyperlink);
++        self.* = .{
++            .cells = self.cells,
++            .styled = self.styled,
++            .blank = self.blank,
++            .dirty = true,
++        };
++    }
++
+     /// Reset all row metadata to the default state, preserving only
+     /// the cells offset, and mark the row dirty. This is a single
+     /// 8-byte store.
+@@ -2518,7 +2541,10 @@
+     /// boundary points for content.
+     semantic_content: SemanticContent = .output,
+ 
+-    _padding: u16 = 0,
++    /// Private Nero FEFF span. 1 marks the original codepoint and 2..6
++    /// mark its additional display columns. The packed Cell remains 64 bits.
++    nero_feff: u3 = 0,
++    _padding: u13 = 0,
+ 
+     pub const ContentTag = enum(u2) {
+         /// A single codepoint, could be zero to be empty cell.
+@@ -2529,9 +2555,9 @@
+         /// codepoints in the grapheme data.
+         codepoint_grapheme = 1,
+ 
+-        /// The cell has no text but only a background color. This is an
+-        /// optimization so that cells with only backgrounds don't take up
+-        /// style map space and also don't require a style map lookup.
++        /// The cell has no text and an inline background color. Normally
++        /// its style ID is zero, avoiding a style map lookup. The opt-in
++        /// erase-colors policy attaches a style to retain its foreground.
+         bg_color_palette = 2,
+         bg_color_rgb = 3,
+     };
+@@ -2612,6 +2638,7 @@
+         .style_id = .{ .type_name = "GhosttyStyleId" },
+         .wide = .{ .type_name = "GhosttyCellWide" },
+         .semantic_content = .{ .type_name = "GhosttyCellSemanticContent" },
++        .nero_feff = .{ .omit = true },
+         ._padding = .{ .omit = true },
+     } });
+ 
+@@ -2673,6 +2700,29 @@
+         };
+     }
+ 
++    /// Width of a valid, contiguous private FEFF span. Incomplete or orphaned
++    /// markers never cause an unrelated cell to be skipped by an embedder.
++    pub fn neroFeffWidth(cells: []const Cell, x: usize) usize {
++        if (cells[x].nero_feff != 1 or cells[x].codepoint() != 0xFEFF) return 1;
++        var count: usize = 1;
++        while (count < 6 and x + count < cells.len) : (count += 1) {
++            const cell = cells[x + count];
++            if (cell.nero_feff != count + 1 or cell.hasText()) break;
++        }
++        return count;
++    }
++
++    pub const NeroFeffRange = struct { start: usize, end: usize };
++
++    pub fn neroFeffRange(cells: []const Cell, x: usize) NeroFeffRange {
++        const fallback: NeroFeffRange = .{ .start = x, .end = x + 1 };
++        const marker = cells[x].nero_feff;
++        if (marker == 0 or marker == 7 or x < marker - 1) return fallback;
++        const start = x - (marker - 1);
++        const end = start + neroFeffWidth(cells, start);
++        return if (end > x) .{ .start = start, .end = end } else fallback;
++    }
++
+     /// The width in grid cells that this cell takes up.
+     pub inline fn gridWidth(self: Cell) u2 {
+         return switch (self.wide) {
+@@ -2701,7 +2751,7 @@
+     /// Like isEmpty, but a cell with only a background color is blank.
+     /// Wide spacers are meaningful, so they are never blank.
+     pub fn isBlank(self: Cell) bool {
+-        return !self.hasText() and self.wide == .narrow;
++        return !self.hasText() and self.wide == .narrow and (self.nero_feff == 0 or self.nero_feff == 7);
+     }
+ 
+     pub inline fn hasGrapheme(self: Cell) bool {
+diff --git a/src/terminal/render.zig b/src/terminal/render.zig
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -837,10 +837,10 @@
+         grapheme: []const u21,
+ 
+         /// The style data for the cell. This is undefined unless
+-        /// the style_id is non-default on raw. In particular it is
+-        /// undefined for background color cells (content tags
+-        /// `bg_color_palette` and `bg_color_rgb`): their color is
+-        /// stored in raw, so use `Style.bg` to get it.
++        /// the style_id is non-default on raw. Background color cells
++        /// normally have no style; the erase-colors compatibility policy
++        /// may attach one to retain foreground information. Use `Style.bg`
++        /// to resolve their inline background.
+         style: Style,
+     };
+ 
+diff --git a/src/terminal/snapshot/grid.zig b/src/terminal/snapshot/grid.zig
+--- a/src/terminal/snapshot/grid.zig
++++ b/src/terminal/snapshot/grid.zig
+@@ -385,7 +385,8 @@
+                 .style_id = 0xBEEF,
+                 .wide = .spacer_tail,
+                 .protected = true,
+-                ._padding = 0x1D2C,
++                .nero_feff = 4,
++                ._padding = 0x3A5,
+             },
+             .wire = .{
+                 .kind = 1,

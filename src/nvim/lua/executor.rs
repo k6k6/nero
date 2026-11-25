@@ -908,6 +908,9 @@ fn nlua_state_init(lstate: *mut lua_State) -> bool {
     nlua_add_api_functions(lstate);
     nlua_init_types(lstate);
 
+    lua_pushcfunction_safe(lstate, crate::lua::nero::info);
+    lua_setfield(lstate, -2, c"_nero_info");
+
     lua_pushcfunction_safe(lstate, nlua_schedule);
     lua_setfield(lstate, -2, c"schedule");
 

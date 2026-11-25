@@ -135,12 +135,28 @@ You can run all linters locally via `cargo xtask`:
 
 ```bash
 cargo xtask lint        # runs lintrust, lintlua, linterrcodes, and lintdoc
-cargo xtask lintrust    # runs cargo clippy --workspace --all-targets -- -D warnings
+cargo xtask lintrust    # runs clippy with vendor-bit; no optional native VT dependency
+cargo xtask lintrust --ghostty-vt  # also check the experimental external Ghostty backend
 cargo xtask lintlua     # runs stylua --check
 cargo xtask linterrcodes
 cargo xtask lintdoc
 cargo xtask lintcommit
 ```
+
+To build the experimental external terminal engine, use
+`cargo xtask build --release --ghostty-vt`. To build and install it, use
+`cargo xtask install --ghostty-vt` (release by default; `--prefix` selects the
+installation directory). To test it, use
+`cargo xtask functionaltest --release --ghostty-vt test/functional/terminal/`.
+This builds the feature-enabled editor and stages its runtime and test fixtures.
+To benchmark terminal output and scrollback, use
+`cargo xtask benchmark --release --ghostty-vt test/benchmark/terminal_spec.lua`;
+omit `--ghostty-vt` to measure the default backend. The benchmark's `--compare`,
+`--update-readme`, and `--from-logs` modes do not support `--ghostty-vt`.
+See [terminal benchmark measurements](test/benchmark/terminal.md) for the workload
+and before/after comparison commands.
+These commands and `lintrust --ghostty-vt` require an installed libghostty-vt,
+found through `pkg-config` or `GHOSTTY_VT_LIB_DIR`.
 
 And format Rust and Lua code via:
 
@@ -201,13 +217,13 @@ cargo xtask deps --force
 
 Set `DEPS_IGNORE_SHA=1` in the environment when testing a modified dependency archive URL in `deps.txt`.
 
-[GitHub Actions]: https://github.com/freddiehaddad/nero/actions
+[GitHub Actions]: https://github.com/k6k6/nero/actions
 [conventional_commits]: https://www.conventionalcommits.org
 [dev-doc-guide]: https://neovim.io/doc/user/dev.html#dev-doc
 [EmmyLua]: https://github.com/EmmyLuaLs/emmylua-analyzer-rust
 [git-bisect]: https://git-scm.com/book/en/v2/Git-Tools-Debugging-with-Git
 [git-feature-branch]: https://www.atlassian.com/git/tutorials/comparing-workflows
-[github-issues]: https://github.com/freddiehaddad/nero/issues
+[github-issues]: https://github.com/k6k6/nero/issues
 [lua-language-server]: https://github.com/LuaLS/lua-language-server
 [pr-draft]: https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request
 [pr-ready]: https://docs.github.com/en/github/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/changing-the-stage-of-a-pull-request

@@ -4216,7 +4216,7 @@ pub fn intro_message(colon: bool) {
             c"%s is open source and freely distributable",
             Some(crate::branding::DISPLAY_NAME),
         ),
-        (c"https://github.com/freddiehaddad/nero", None),
+        (c"https://github.com/k6k6/nero", None),
         (c"────────────────────────────────────────────", None),
         (
             c"type  :help %s<Enter>     if you are new! ",

@@ -277,6 +277,98 @@ fn parse_nvim_metadata(cargo_toml: &str, key: &str) -> Option<String> {
     None
 }
 
+fn link_ghostty_vt(target_os: &str) {
+    for name in [
+        "GHOSTTY_VT_LIB_DIR",
+        "PKG_CONFIG",
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "PKG_CONFIG_SYSROOT_DIR",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    if env::var_os("CARGO_FEATURE_GHOSTTY_VT").is_none() {
+        return;
+    }
+
+    let lib_dir = if let Some(path) = env::var_os("GHOSTTY_VT_LIB_DIR") {
+        PathBuf::from(path)
+    } else {
+        assert_eq!(
+            env::var_os("HOST"),
+            env::var_os("TARGET"),
+            "cross-compiling the ghostty-vt feature requires GHOSTTY_VT_LIB_DIR \
+             pointing to the target's libghostty-vt library directory"
+        );
+        let pkg_config = env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
+        let output = Command::new(pkg_config)
+            .args(["--variable=libdir", "libghostty-vt"])
+            .output()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "the ghostty-vt feature requires external libghostty-vt: \
+                     pkg-config could not run ({err}); set GHOSTTY_VT_LIB_DIR \
+                     to the directory containing the shared library"
+                )
+            });
+        assert!(
+            output.status.success() && !output.stdout.is_empty(),
+            "the ghostty-vt feature requires external libghostty-vt; \
+             install it and configure PKG_CONFIG_PATH, or set GHOSTTY_VT_LIB_DIR. {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        PathBuf::from(
+            String::from_utf8(output.stdout)
+                .expect("pkg-config libdir is UTF-8")
+                .trim(),
+        )
+    };
+    let lib_dir = lib_dir.canonicalize().unwrap_or_else(|err| {
+        panic!(
+            "invalid libghostty-vt directory {}: {err}",
+            lib_dir.display()
+        )
+    });
+    let library = match target_os {
+        "windows" => "ghostty-vt.lib",
+        "macos" => "libghostty-vt.dylib",
+        _ => "libghostty-vt.so",
+    };
+    assert!(
+        lib_dir.join(library).is_file(),
+        "the ghostty-vt feature needs {} in {}; install the libghostty-vt \
+         development package or set GHOSTTY_VT_LIB_DIR to its library directory",
+        library,
+        lib_dir.display()
+    );
+    let lib_dir = lib_dir
+        .to_str()
+        .expect("libghostty-vt directory must be UTF-8");
+    assert!(
+        !lib_dir.contains(['\r', '\n']),
+        "invalid libghostty-vt directory"
+    );
+    println!("cargo:rustc-link-search=native={lib_dir}");
+    println!("cargo:rustc-link-lib=dylib=ghostty-vt");
+    println!("cargo:rustc-env=NERO_GHOSTTY_LINK_DIR={lib_dir}");
+    println!("cargo:rerun-if-changed={lib_dir}/{library}");
+    if target_os != "windows" {
+        // An installed private copy takes precedence over the build-time fallback.
+        let relative = if target_os == "macos" {
+            "@loader_path/../lib/nero"
+        } else {
+            "$ORIGIN/../lib/nero"
+        };
+        for arg in ["-Xlinker", "-rpath", "-Xlinker", relative] {
+            println!("cargo:rustc-link-arg={arg}");
+        }
+        // Separate linker arguments preserve spaces and commas in a user-supplied path.
+        for arg in ["-Xlinker", "-rpath", "-Xlinker", lib_dir] {
+            println!("cargo:rustc-link-arg={arg}");
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=deps.txt");
@@ -308,6 +400,49 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-changed=MAINTAIN.md");
+    let maintain = std::fs::read_to_string(manifest_dir.join("MAINTAIN.md")).unwrap();
+    let upstream = maintain
+        .lines()
+        .find(|line| line.contains("**Last synced upstream commit**:"))
+        .and_then(|line| line.split('`').nth(1))
+        .expect("MAINTAIN.md must record the Neovim baseline");
+    println!("cargo:rustc-env=NERO_NEOVIM_BASELINE={upstream}");
+    for key in ["PROFILE", "TARGET", "OPT_LEVEL"] {
+        println!("cargo:rustc-env=NERO_{key}={}", env::var(key).unwrap());
+    }
+    let git_output = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&manifest_dir)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    println!(
+        "cargo:rustc-env=NERO_COMMIT={}",
+        git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into())
+    );
+    println!(
+        "cargo:rustc-env=NERO_SOURCE_DIRTY={}",
+        git_output(&["status", "--porcelain", "--untracked-files=normal"])
+            .map(|s| (!s.is_empty()).to_string())
+            .unwrap_or_else(|| "unknown".into())
+    );
+    for file in ["HEAD", "index", "packed-refs"] {
+        if let Some(path) = git_output(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("--version")
+        .output()
+        .expect("rustc version");
+    println!(
+        "cargo:rustc-env=NERO_RUSTC={}",
+        String::from_utf8_lossy(&rustc.stdout).trim()
+    );
     let git_dir = manifest_dir.join(".git");
     if git_dir.is_dir() {
         let head_path = git_dir.join("HEAD");
@@ -445,6 +580,7 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    link_ghostty_vt(&target_os);
     generate_builtin_lua_modules(&manifest_dir, &deps_prefix, &target_os, prefer_lua);
 
     if target_os == "windows" && target_env == "msvc" {

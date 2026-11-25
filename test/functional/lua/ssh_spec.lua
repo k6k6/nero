@@ -379,8 +379,7 @@ describe('remote-ssh', function()
       local v = vim.version()
       return { ('v%d.%d.%d'):format(v.major, v.minor, v.patch), v.prerelease or false }
     end))
-    local url =
-      'https://github.com/freddiehaddad/nero/releases/download/%s/nero-linux-x86_64.tar.gz'
+    local url = 'https://github.com/k6k6/nero/releases/download/%s/nero-linux-x86_64.tar.gz'
     local dir = '.local/share/nvim-remote/releases/nero/%s-linux-x86_64'
     -- A prerelease installs the nightly, or uses a system `nero` of that prerelease or newer.
     local sha256 = ('a'):rep(64)

@@ -199,7 +199,7 @@ jobs:
 
           ## Release notes
 
-          - [Changelog](https://github.com/freddiehaddad/nero/commit/${NVIM_COMMIT}) (fixes + features)
+          - [Changelog](https://github.com/k6k6/nero/commit/${NVIM_COMMIT}) (fixes + features)
           - [News](./runtime/doc/news.txt) (\`:help news\` in Nero)
 
           ## Install
@@ -272,7 +272,7 @@ jobs:
 
           ### Other
 
-          - Install by [package manager](https://github.com/freddiehaddad/nero/blob/master/INSTALL.md)
+          - Install by [package manager](https://github.com/k6k6/nero/blob/master/INSTALL.md)
           EOF
           if [ "$TAG_NAME" != "nightly" ]; then
             gh release create stable $PRERELEASE --notes-file "$RUNNER_TEMP/notes.md" --title "$SUBJECT" --target $GITHUB_SHA nero-macos-x86_64/* nero-macos-arm64/* nero-linux-x86_64/* nero-linux-arm64/* nero-appimage-x86_64/* nero-appimage-arm64/* nero-win-x86_64/* nero-win-arm64/*

@@ -7,11 +7,11 @@ body:
     attributes:
       value: |
         *Before reporting:*
-        - Confirm the problem is reproducible in the [latest **nightly** release](https://github.com/freddiehaddad/nero/releases/nightly).
-        - Run `cargo xtask distclean` when encountering build issues.
-        - Search [existing issues](https://github.com/freddiehaddad/nero/issues?q=is%3Aissue%20is%3Aopen%20type%3ABug) (including [closed](https://github.com/freddiehaddad/nero/issues?q=is%3Aissue%20is%3Aclosed%20type%3ABug))
-        - Read the [FAQ](https://neovim.io/doc/user/faq/) and ["Reporting Problems" in CONTRIBUTING.md](https://github.com/freddiehaddad/nero/blob/master/CONTRIBUTING.md#reporting-problems).
-        - Usage or "How to" questions will be closed, use [Discussions](https://github.com/freddiehaddad/nero/discussions) or [stackoverflow](https://vi.stackexchange.com/) instead.
+        - Confirm the problem is reproducible in the [latest **nightly** release](https://github.com/k6k6/nero/releases/nightly).
+        - Include `:checkhealth nero` output and the exact build command; cleaning is usually unnecessary.
+        - Search [existing issues](https://github.com/k6k6/nero/issues?q=is%3Aissue%20is%3Aopen%20type%3ABug) (including [closed](https://github.com/k6k6/nero/issues?q=is%3Aissue%20is%3Aclosed%20type%3ABug))
+        - Read the [FAQ](https://neovim.io/doc/user/faq/) and ["Reporting Problems" in CONTRIBUTING.md](https://github.com/k6k6/nero/blob/master/CONTRIBUTING.md#reporting-problems).
+        - Usage or "How to" questions will be closed, use [Discussions](https://github.com/k6k6/nero/discussions) or [stackoverflow](https://vi.stackexchange.com/) instead.
   - type: textarea
     attributes:
       label: "Problem"
@@ -25,7 +25,7 @@ body:
         - For build failures: list the exact steps including Cargo flags or environment variables (if any).
         - If the bug is a crash/segfault, please include a [stacktrace](https://neovim.io/doc/user/dev_tools/#dev-tools-backtrace).
         - For startup or shell-related problems: try `env -i TERM=ansi-256color "$(which nero)"`.
-        - Use the provided [minimal reproduction template](https://github.com/freddiehaddad/nero/blob/master/contrib/minimal.lua) to create a minimal configuration. After you fill it out with necessary information, run with `nero --clean -u minimal.lua`.
+        - Use the provided [minimal reproduction template](https://github.com/k6k6/nero/blob/master/contrib/minimal.lua) to create a minimal configuration. After you fill it out with necessary information, run with `nero --clean -u minimal.lua`.
           - Do **not** include a package manager in the reproduction steps.
       placeholder: |
         nero --clean
@@ -48,9 +48,9 @@ body:
       required: true
   - type: input
     attributes:
-      label: "Vim (not Nero) behaves the same?"
-      description: "Does `vim -u DEFAULTS` have the same issue? Note the exact Vim version (`8.x.yyyy`)."
-      placeholder: "no, vim 7.3.432"
+      label: "Does upstream Neovim behave the same?"
+      description: "Try `nvim --clean` and include the exact Neovim version."
+      placeholder: "no, NVIM v0.13.0-dev"
     validations:
       required: true
   - type: input
@@ -77,5 +77,13 @@ body:
       label: "Installation"
       description: "How did you install Nero: build from repo / release archive / appimage / msi / other (describe)?"
       placeholder: "cargo xtask install"
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: "Nero diagnostics"
+      description: "Paste :checkhealth nero output; review local paths before sharing."
+      render: text
     validations:
       required: true

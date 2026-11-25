@@ -18,7 +18,7 @@ You can start hacking on Nvim in less than 5 minutes:
 
 1. Ensure you have the build prerequisites from `BUILD.md`.
 2. Clone the source repo and "cd" into it: >
-        git clone https://github.com/freddiehaddad/nero
+        git clone https://github.com/k6k6/nero
         cd nero
         # (Optional) Build and run Nvim:
         cargo xtask build

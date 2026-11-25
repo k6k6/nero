@@ -3,7 +3,7 @@
 local M = {}
 
 --- GitHub API URL of a Nero release, by tag (see `fetch_sha256s()`). Tests replace it with a file.
-M.release_api = 'https://api.github.com/repos/freddiehaddad/nero/releases/tags/%s'
+M.release_api = 'https://api.github.com/repos/k6k6/nero/releases/tags/%s'
 
 --- |$NVIM_APPNAME| of the remote Nvim. Remote-ssh owns its dirs, e.g. `push_config()`
 --- (`vim.net._ssh`) replaces the config dir.
@@ -83,7 +83,7 @@ function M.get_release(os, arch)
   end
 
   local release_name = ('nero-%s-%s'):format(target_os, target_arch)
-  local release_url = ('https://github.com/freddiehaddad/nero/releases/download/%s/%s.tar.gz'):format(
+  local release_url = ('https://github.com/k6k6/nero/releases/download/%s/%s.tar.gz'):format(
     tag,
     release_name
   )

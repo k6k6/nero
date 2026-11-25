@@ -1,2 +1,2 @@
 To report a security vulnerability, use
-https://github.com/freddiehaddad/nero/security/advisories/new
+https://github.com/k6k6/nero/security/advisories/new

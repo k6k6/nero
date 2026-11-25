@@ -9,6 +9,7 @@ pub mod ffi;
 pub mod ffi_compat;
 #[allow(unsafe_code)]
 pub mod ffi_globals;
+pub mod nero;
 pub mod secure;
 pub mod spell;
 pub mod stdlib;

@@ -3503,6 +3503,12 @@ pub fn f_has(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData) {
     } else if name_bytes.eq_ignore_ascii_case(b"wsl") {
         x = true;
         n = has_wsl();
+    } else if name_bytes.eq_ignore_ascii_case(b"ghostty-vt-compat") {
+        x = true;
+        #[cfg(feature = "ghostty-vt")]
+        {
+            n = crate::os::ghostty_vt::has_compatibility();
+        }
     }
 
     if !x && eval_has_static_feature(name_bytes) {
@@ -3528,6 +3534,8 @@ pub fn f_has(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData) {
 }
 
 static EVAL_HAS_LIST: &[&CStr] = &[
+    #[cfg(feature = "ghostty-vt")]
+    c"ghostty-vt",
     #[cfg(target_os = "android")]
     c"android",
     #[cfg(any(

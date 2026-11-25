@@ -76,8 +76,8 @@
 
   <content_rating type="oars-1.1"/>
   <launchable type="desktop-id">nero.desktop</launchable>
-  <url type="homepage">https://github.com/freddiehaddad/nero</url>
-  <url type="bugtracker">https://github.com/freddiehaddad/nero/issues</url>
+  <url type="homepage">https://github.com/k6k6/nero</url>
+  <url type="bugtracker">https://github.com/k6k6/nero/issues</url>
   <url type="faq">https://neovim.io/doc/user/faq.html</url>
   <url type="help">https://neovim.io/doc/</url>
   <provides>

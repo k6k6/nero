@@ -1,6 +1,8 @@
 //! VT220/xterm-like terminal emulator (`src/nvim/terminal.c`).
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+
 use crate::option::{K_OPT_BUFTYPE, OPT_LOCAL, OptInt, SB_MAX, set_option_value};
 use crate::vterm::keyboard::VTERM_KEY_KP_0;
 use crate::vterm::state::VTERM_SELECTION_CLIPBOARD;
@@ -92,39 +94,81 @@ use crate::state::{
     state_handle_k_event,
 };
 use crate::strings::format_to_buf;
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::vterm_input_write;
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::{VTerm, vterm_mouse_button, vterm_mouse_move};
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::{
+    VTermStateFull, vterm_keyboard_end_paste, vterm_keyboard_key, vterm_keyboard_start_paste,
+    vterm_keyboard_unichar,
+};
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::{
+    vterm_get_size, vterm_new, vterm_output_set_callback, vterm_set_size, vterm_set_utf8,
+};
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::{
+    vterm_obtain_screen, vterm_screen_enable_altscreen, vterm_screen_enable_reflow,
+    vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_reset,
+    vterm_screen_set_callbacks, vterm_screen_set_damage_merge,
+    vterm_screen_set_unrecognised_fallbacks,
+};
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::{
+    vterm_obtain_state, vterm_state_focus_in, vterm_state_focus_out,
+    vterm_state_set_selection_callbacks, vterm_state_set_termprop,
+};
+#[cfg(feature = "ghostty-vt")]
+use crate::terminal_ghostty::{vterm_state_convert_color_to_rgb, vterm_state_set_palette_color};
 use crate::ui::{
     ui_busy_start, ui_busy_stop, ui_cursor_shape, ui_flush, ui_mode_info_set, vim_beep,
 };
 use crate::vterm::keyboard::{
     VTERM_KEY_BACKSPACE, VTERM_KEY_ENTER, VTERM_KEY_FUNCTION_0, VTERM_KEY_NONE, VTERM_KEY_TAB,
     VTERM_MOD_ALT, VTERM_MOD_CTRL, VTERM_MOD_NONE, VTERM_MOD_SHIFT, VTermColor, VTermKey,
-    VTermModifier, VTermStateFull, vterm_keyboard_end_paste, vterm_keyboard_key,
-    vterm_keyboard_start_paste, vterm_keyboard_unichar,
+    VTermModifier,
 };
-use crate::vterm::mouse::{VTerm, VTermPos, vterm_mouse_button, vterm_mouse_move};
-use crate::vterm::parser::{
-    VTERM_TERMINATOR_BEL, VTermStringFragment, VTermTerminator, vterm_input_write,
+#[cfg(not(feature = "ghostty-vt"))]
+use crate::vterm::keyboard::{
+    VTermStateFull, vterm_keyboard_end_paste, vterm_keyboard_key, vterm_keyboard_start_paste,
+    vterm_keyboard_unichar,
 };
+use crate::vterm::mouse::VTermPos;
+#[cfg(not(feature = "ghostty-vt"))]
+use crate::vterm::mouse::{VTerm, vterm_mouse_button, vterm_mouse_move};
+#[cfg(not(feature = "ghostty-vt"))]
+use crate::vterm::parser::vterm_input_write;
+use crate::vterm::parser::{VTERM_TERMINATOR_BEL, VTermStringFragment, VTermTerminator};
 use crate::vterm::pen::{
     VTERM_COLOR_DEFAULT_BG, VTERM_COLOR_DEFAULT_FG, VTERM_COLOR_INDEXED, VTERM_UNDERLINE_CURLY,
     VTERM_UNDERLINE_DOUBLE, VTERM_UNDERLINE_SINGLE, VTermProp, VTermRect, VTermValue,
-    vterm_state_convert_color_to_rgb, vterm_state_set_palette_color,
 };
+#[cfg(not(feature = "ghostty-vt"))]
+use crate::vterm::pen::{vterm_state_convert_color_to_rgb, vterm_state_set_palette_color};
 use crate::vterm::screen::{
     VTERM_DAMAGE_SCROLL, VTERM_PROP_ALTSCREEN, VTermScreenCallbacks, VTermScreenCell,
-    VTermScreenCellAttrs, vterm_obtain_screen, vterm_screen_enable_altscreen,
-    vterm_screen_enable_reflow, vterm_screen_flush_damage, vterm_screen_get_cell,
-    vterm_screen_reset, vterm_screen_set_callbacks, vterm_screen_set_damage_merge,
+    VTermScreenCellAttrs,
+};
+#[cfg(not(feature = "ghostty-vt"))]
+use crate::vterm::screen::{
+    vterm_obtain_screen, vterm_screen_enable_altscreen, vterm_screen_enable_reflow,
+    vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_reset,
+    vterm_screen_set_callbacks, vterm_screen_set_damage_merge,
     vterm_screen_set_unrecognised_fallbacks,
 };
 use crate::vterm::state::{
     VTERM_PROP_CURSORBLINK, VTERM_PROP_CURSORSHAPE, VTERM_PROP_CURSORSHAPE_BAR_LEFT,
     VTERM_PROP_CURSORSHAPE_BLOCK, VTERM_PROP_CURSORSHAPE_UNDERLINE, VTERM_PROP_CURSORVISIBLE,
     VTERM_PROP_MOUSE, VTERM_PROP_SYNCOUTPUT, VTERM_PROP_THEMEUPDATES, VTERM_PROP_TITLE,
-    VTermSelectionCallbacks, VTermSelectionMask, VTermStateFallbacks, vterm_obtain_state,
-    vterm_state_focus_in, vterm_state_focus_out, vterm_state_set_selection_callbacks,
-    vterm_state_set_termprop,
+    VTermSelectionCallbacks, VTermSelectionMask, VTermStateFallbacks,
 };
+#[cfg(not(feature = "ghostty-vt"))]
+use crate::vterm::state::{
+    vterm_obtain_state, vterm_state_focus_in, vterm_state_focus_out,
+    vterm_state_set_selection_callbacks, vterm_state_set_termprop,
+};
+#[cfg(not(feature = "ghostty-vt"))]
 use crate::vterm::vterm::{
     vterm_get_size, vterm_new, vterm_output_set_callback, vterm_set_size, vterm_set_utf8,
 };
@@ -312,7 +356,8 @@ impl Default for TermPending {
 pub struct Terminal {
     opts: TerminalOptions,
     textbuf: [u8; TEXTBUF_SIZE],
-    sb_buffer: Vec<Vec<VTermScreenCell>>,
+    // Newest rows are at the front; evict and reuse the oldest row at the back.
+    sb_buffer: VecDeque<Vec<VTermScreenCell>>,
     sb_allocated: bool,
     sb_size: usize,
     sb_pending: i32,
@@ -789,7 +834,7 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
     let mut term = Terminal {
         opts,
         textbuf: [0; TEXTBUF_SIZE],
-        sb_buffer: Vec::new(),
+        sb_buffer: VecDeque::new(),
         sb_allocated: false,
         sb_size: 0,
         sb_pending: 0,
@@ -1123,6 +1168,11 @@ pub fn terminal_check_size(term_id: TermId) {
         term.pending.resize = true;
         invalidate_terminal(term_id, term, -1, -1);
     });
+}
+
+#[cfg(feature = "ghostty-vt")]
+pub(crate) fn terminal_scrollback_len(term_id: TermId) -> usize {
+    with_term(term_id, |term| term.sb_buffer.len())
 }
 
 fn set_terminal_winopts(s: &mut TerminalState) {
@@ -2020,14 +2070,14 @@ fn term_sb_push(cells: &[VTermScreenCell], term_id: Option<&mut TermId>) -> i32 
         let c = cells.len();
         let mut sbrow = if term.sb_buffer.len() == term.sb_size {
             term.sb_deleted += 1;
-            term.sb_buffer.pop().unwrap_or_default()
+            term.sb_buffer.pop_back().unwrap_or_default()
         } else {
             Vec::with_capacity(c)
         };
 
         sbrow.clear();
         sbrow.extend_from_slice(cells);
-        term.sb_buffer.insert(0, sbrow);
+        term.sb_buffer.push_front(sbrow);
 
         if term.sb_pending < term.sb_size as i32 {
             term.sb_pending += 1;
@@ -2054,7 +2104,7 @@ fn term_sb_pop(cells: &mut [VTermScreenCell], term_id: Option<&mut TermId>) -> i
             term.old_height += 1;
         }
 
-        let sbrow = term.sb_buffer.remove(0);
+        let sbrow = term.sb_buffer.pop_front().unwrap();
 
         let cols_usize = cells.len();
         let cols_to_copy = cols_usize.min(sbrow.len());
@@ -2076,19 +2126,30 @@ fn term_sb_pop(cells: &mut [VTermScreenCell], term_id: Option<&mut TermId>) -> i
 fn term_sb_clear(term_id: Option<&mut TermId>) -> i32 {
     let term_id = *term_id.unwrap();
     with_term_mut(term_id, |term| {
-        if term.in_altscreen || term.sb_size == 0 || term.sb_buffer.is_empty() {
+        if term.in_altscreen {
             return 1;
         }
-
-        let deleted_len = term.sb_buffer.len();
-        term.sb_buffer.clear();
-
-        term.sb_deleted += deleted_len;
-        term.sb_pending = 0;
-        invalidate_terminal(term_id, term, -1, -1);
-
+        clear_primary_scrollback(term_id, term);
         1
     })
+}
+
+fn clear_primary_scrollback(term_id: TermId, term: &mut Terminal) {
+    if term.sb_size == 0 || term.sb_buffer.is_empty() {
+        return;
+    }
+    let deleted_len = term.sb_buffer.len();
+    term.sb_buffer.clear();
+    term.sb_deleted += deleted_len;
+    term.sb_pending = 0;
+    invalidate_terminal(term_id, term, -1, -1);
+}
+
+/// Replace a native primary-history mirror after its tracked row is lost.
+/// Unlike an ED 3 request on alternate, this explicitly targets primary.
+#[cfg(feature = "ghostty-vt")]
+pub(crate) fn terminal_clear_primary_scrollback(term_id: TermId) {
+    with_term_mut(term_id, |term| clear_primary_scrollback(term_id, term));
 }
 
 pub fn term_clipboard_set(mask: VTermSelectionMask, data: std::ffi::CString) {
@@ -2389,7 +2450,7 @@ fn fetch_cell(
     cell: &mut VTermScreenCell,
 ) -> bool {
     if row < 0 {
-        let sbrow = &term.sb_buffer.as_slice()[(-row - 1) as usize];
+        let sbrow = &term.sb_buffer[(-row - 1) as usize];
         if (col as usize) < sbrow.len() {
             *cell = sbrow[col as usize];
         } else {
@@ -2569,7 +2630,7 @@ fn adjust_scrollback(term: &mut Terminal, buf: &FileBuf) {
         let diff = term.sb_buffer.len() - scbk;
         for _ in 0..diff {
             ml_delete_buf(buf, 1, false);
-            term.sb_buffer.pop();
+            term.sb_buffer.pop_back();
         }
         mark_adjust_buf(
             buf,

@@ -103,6 +103,7 @@ pub fn float_sort_order(a: f64, b: f64) -> std::cmp::Ordering {
 }
 
 /// Count trailing zeroes at the end of 64-bit bitfield (`xctz`).
+#[cfg_attr(feature = "ghostty-vt", allow(dead_code))]
 pub fn xctz(x: u64) -> i32 {
     x.trailing_zeros() as i32
 }

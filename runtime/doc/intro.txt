@@ -35,7 +35,7 @@ Resources                                               *resources*
                                                 *internet* *www* *distribution*
 Nero home page:
 
-        https://github.com/freddiehaddad/nero
+        https://github.com/k6k6/nero
 
                                                 *book*
 There are many resources to learn Vi, Vim, and Nvim.  We recommend:
@@ -52,7 +52,7 @@ There are many resources to learn Vi, Vim, and Nvim.  We recommend:
 
                                                 *bugs* *bug-report* *feature-request*
 Report bugs and request features here:
-        https://github.com/freddiehaddad/nero/issues
+        https://github.com/k6k6/nero/issues
 Be brief, yet complete.  Always give a reproducible example and try to find
 out which settings or other things trigger the bug. If Nero crashed, try to
 get a backtrace (see |dev-tools-backtrace|).
@@ -63,9 +63,9 @@ Installing Nero                                         *install*
                                                 *download* *upgrade* *ubuntu*
 To install or upgrade Nero, you can...
 - Download a pre-built archive:
-  https://github.com/freddiehaddad/nero/releases
+  https://github.com/k6k6/nero/releases
 - Build from source:
-  https://github.com/freddiehaddad/nero/blob/master/INSTALL.md#install-from-source
+  https://github.com/k6k6/nero/blob/master/INSTALL.md#install-from-source
 
 System package managers currently distribute upstream Nvim, not Nero.
 
@@ -75,7 +75,7 @@ Un-installing Nero                                      *uninstall*
 To uninstall Nero:
 - If you installed a release archive or ran `cargo xtask install`, remove
   Nero's installed files from the chosen installation prefix. See:
-  https://github.com/freddiehaddad/nero/blob/master/INSTALL.md#uninstall
+  https://github.com/k6k6/nero/blob/master/INSTALL.md#uninstall
 
   To locate the executable and bundled runtime, run these commands: >
     :echo v:progpath

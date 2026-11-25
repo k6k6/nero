@@ -739,8 +739,7 @@ end
 ---@async
 ---@param nvim_version string
 local function check_stable_version(nvim_version)
-  local ok, output =
-    system({ 'git', 'ls-remote', '--tags', 'https://github.com/freddiehaddad/nero' }, 5000)
+  local ok, output = system({ 'git', 'ls-remote', '--tags', 'https://github.com/k6k6/nero' }, 5000)
   if not ok or output == '' then
     return
   end
@@ -762,7 +761,7 @@ end
 ---@param commit string
 local function check_head_hash(commit)
   local ok, output = system(
-    { 'git', 'ls-remote', 'https://github.com/freddiehaddad/nero', 'HEAD', 'refs/tags/nightly' },
+    { 'git', 'ls-remote', 'https://github.com/k6k6/nero', 'HEAD', 'refs/tags/nightly' },
     5000
   )
   if not ok or output == '' then
@@ -845,7 +844,7 @@ local function check_sysinfo()
 
     ## System info
 
-    - Nero version (nero -v): `%s` freddiehaddad/nero@%s
+    - Nero version (nero -v): `%s` k6k6/nero@%s
     - Vim (not Nero) behaves the same?: ?
     - Operating system/version: %s
     - Terminal name/version: %s
@@ -867,7 +866,7 @@ local function check_sysinfo()
     if win == -1 then
       return
     end
-    local issue_url = ('https://github.com/freddiehaddad/nero/issues/new?%s'):format(
+    local issue_url = ('https://github.com/k6k6/nero/issues/new?%s'):format(
       vim.uri.encode_query({ type = 'Bug', body = body })
     )
 

@@ -5,7 +5,7 @@ Building **Nero** requires a current Rust toolchain and a C compiler for the fou
 ## Quick Start
 
 ```bash
-git clone https://github.com/freddiehaddad/nero
+git clone https://github.com/k6k6/nero
 cd nero
 cargo xtask install
 ```
@@ -140,7 +140,7 @@ The directory workload performs 2,000 `readdir()` calls on the source directory 
 
 ## Build Options
 
-- **Debug vs. Release**: `cargo build` and `cargo xtask build` default to the `dev` profile for fast incremental builds. Pass `--release` for full optimization (`opt-level = 3`, with `lto = "thin"` configured in `Cargo.toml`). `cargo xtask install` and `cargo xtask dist` build `--release` by default.
+- **Debug vs. Release**: `cargo build` and `cargo xtask build` default to the `dev` profile for fast incremental builds. Pass `--release` for full optimization (`opt-level = 3`, with `lto = "fat"` configured in `Cargo.toml`). `cargo xtask install` and `cargo xtask dist` build `--release` by default.
 - **PUC Lua 5.1 instead of LuaJIT**:
   ```bash
   cargo xtask build --prefer-lua
@@ -273,3 +273,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 - **FreeBSD**: `sudo pkg install rust gmake curl gettext git`
 - **OpenBSD**: `doas pkg_add rust gmake curl gettext-tools git`
 
+
+## Build provenance and compatibility
+
+`cargo xtask build` writes `target/nvim-build/nero-metadata/build.json` and
+`source-files.json`: build identity, Neovim baseline, actual terminal backend,
+loaded Ghostty library and capability flags, compiler/target/profile, input
+hashes and executable SHA256. Installations include these records under
+`share/nero/`. See [INSTALL.md](INSTALL.md#checked-installation-and-rollback)
+for checked installation and rollback, and [COMPATIBILITY.md](COMPATIBILITY.md)
+for the backend and pinned plugin workflow matrix.

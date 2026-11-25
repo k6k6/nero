@@ -3,6 +3,11 @@ Maintaining Nero
 
 Notes on maintaining this repository.
 
+The project remote (`origin`) is `git@github.com:k6k6/nero.git`, a fork of
+[`freddiehaddad/nero`](https://github.com/freddiehaddad/nero). Project issues,
+releases and update checks use the fork. The behavioral upstream remains
+`neovim/neovim`; its sync baseline is recorded below.
+
 General guidelines
 ------------------
 

@@ -47,7 +47,7 @@ Measured head-to-head against release builds of [`neovim/neovim@d9a842e291`](htt
 
 ### Install a pre-built release
 
-Pre-built archives and installers for Windows (`.zip`, `.msi`), macOS (`.tar.gz`), and Linux (`.tar.gz`, `.appimage`) are published on the [Releases](https://github.com/freddiehaddad/nero/releases) page. See [INSTALL.md](./INSTALL.md) for platform instructions.
+The [Releases](https://github.com/k6k6/nero/releases) page lists this fork's published archives and installers for Windows (`.zip`, `.msi`), macOS (`.tar.gz`), and Linux (`.tar.gz`, `.appimage`). See [INSTALL.md](./INSTALL.md) for platform instructions.
 
 ### Build and install from source
 

@@ -52,6 +52,8 @@ path = "test/functional/fixtures/tty-test.rs"
 
 [features]
 vendor-bit = []
+# Opt-in terminal backend linked against an externally installed libghostty-vt.
+ghostty-vt = []
 
 [profile.dev]
 codegen-units = 256
@@ -62,7 +64,7 @@ opt-level = 1
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 strip = true
 
 [lints.clippy]

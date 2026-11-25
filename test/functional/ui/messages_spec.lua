@@ -2269,7 +2269,7 @@ describe('ui/builtin messages', function()
       {MATCH:.*}|
                         {1:────────────────────────────────────────────}                  |
                         Nero is open source and freely distributable                  |
-                           https://github.com/freddiehaddad/nero                      |
+                                https://github.com/k6k6/nero                          |
                         {1:────────────────────────────────────────────}                  |
                         type  {18::}{25:help nero}{18:<Enter>}     if you are new!                   |
                         type  {18::}{25:checkhealth}{18:<Enter>}   to optimize Nero                  |
@@ -2339,7 +2339,7 @@ describe('ui/ext_messages', function()
       {1:~{MATCH: +}}{26:Nero {MATCH:%S+}}{1:{MATCH: +}}|
       {1:~                 ────────────────────────────────────────────                  }|
       {1:~                 }Nero is open source and freely distributable{1:                  }|
-      {1:~                    }https://github.com/freddiehaddad/nero{1:                      }|
+      {1:~                         }https://github.com/k6k6/nero{1:                          }|
       {1:~                 ────────────────────────────────────────────                  }|
       {1:~                 }type  {18::}{25:help nero}{18:<Enter>}     if you are new! {1:                  }|
       {1:~                 }type  {18::}{25:checkhealth}{18:<Enter>}   to optimize Nero{1:                  }|
@@ -2379,7 +2379,7 @@ describe('ui/ext_messages', function()
         {1:~{MATCH: +}}{26:Nero {MATCH:%S+}}{1:{MATCH: +}}|
         {1:~                 ────────────────────────────────────────────                  }|
         {1:~                 }Nero is open source and freely distributable{1:                  }|
-        {1:~                    }https://github.com/freddiehaddad/nero{1:                      }|
+        {1:~                         }https://github.com/k6k6/nero{1:                          }|
         {1:~                 ────────────────────────────────────────────                  }|
         {1:~                 }type  {18::}{25:help nero}{18:<Enter>}     if you are new! {1:                  }|
         {1:~                 }type  {18::}{25:checkhealth}{18:<Enter>}   to optimize Nero{1:                  }|
@@ -2420,7 +2420,7 @@ describe('ui/ext_messages', function()
         {MATCH: +}{26:Nero {MATCH:%S+}}{MATCH: +}|
                           {1:────────────────────────────────────────────}                  |
                           Nero is open source and freely distributable                  |
-                             https://github.com/freddiehaddad/nero                      |
+                                  https://github.com/k6k6/nero                          |
                           {1:────────────────────────────────────────────}                  |
                           type  {18::}{25:help nero}{18:<Enter>}     if you are new!                   |
                           type  {18::}{25:checkhealth}{18:<Enter>}   to optimize Nero                  |
@@ -2554,7 +2554,7 @@ it('ui/ext_multigrid supports intro screen', function()
       {1:~{MATCH: +}}{26:Nero {MATCH:%S+}}{1:{MATCH: +}}|
       {1:~                 ────────────────────────────────────────────                  }|
       {1:~                 }Nero is open source and freely distributable{1:                  }|
-      {1:~                    }https://github.com/freddiehaddad/nero{1:                      }|
+      {1:~                         }https://github.com/k6k6/nero{1:                          }|
       {1:~                 ────────────────────────────────────────────                  }|
       {1:~                 }type  {18::}{25:help nero}{18:<Enter>}     if you are new! {1:                  }|
       {1:~                 }type  {18::}{25:checkhealth}{18:<Enter>}   to optimize Nero{1:                  }|
