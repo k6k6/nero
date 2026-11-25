@@ -896,6 +896,25 @@ fn line_popcount(buffer: &[ScreenCell], row: i32, _rows: i32, cols: i32) -> i32 
     col + 1
 }
 
+fn restore_scrollback_cell(dst: &mut ScreenCell, src: &VTermScreenCell, global_reverse: u32) {
+    dst.schar = src.schar;
+    dst.pen.set_bold(src.attrs.bold());
+    dst.pen.set_underline(src.attrs.underline());
+    dst.pen.set_italic(src.attrs.italic());
+    dst.pen.set_blink(src.attrs.blink());
+    dst.pen.set_reverse(src.attrs.reverse() ^ global_reverse);
+    dst.pen.set_conceal(src.attrs.conceal());
+    dst.pen.set_strike(src.attrs.strike());
+    dst.pen.set_font(src.attrs.font());
+    dst.pen.set_small(src.attrs.small());
+    dst.pen.set_baseline(src.attrs.baseline());
+    dst.pen.set_dim(src.attrs.dim());
+    dst.pen.set_overline(src.attrs.overline());
+    dst.pen.fg = src.fg;
+    dst.pen.bg = src.bg;
+    dst.pen.uri = src.uri;
+}
+
 fn resize_buffer(
     screen: &mut VTermScreen,
     bufidx: usize,
@@ -1113,30 +1132,21 @@ fn resize_buffer(
                 let src = &screen.sb_buffer[pos.col as usize];
                 let dst_idx = (pos.row * new_cols + pos.col) as usize;
                 let dst = &mut new_buffer_vec[dst_idx];
-
-                dst.schar = src.schar;
-
-                dst.pen.set_bold(src.attrs.bold());
-                dst.pen.set_underline(src.attrs.underline());
-                dst.pen.set_italic(src.attrs.italic());
-                dst.pen.set_blink(src.attrs.blink());
-                dst.pen
-                    .set_reverse(src.attrs.reverse() ^ screen.global_reverse());
-                dst.pen.set_conceal(src.attrs.conceal());
-                dst.pen.set_strike(src.attrs.strike());
-                dst.pen.set_font(src.attrs.font());
-                dst.pen.set_small(src.attrs.small());
-                dst.pen.set_baseline(src.attrs.baseline());
-                dst.pen.set_dim(src.attrs.dim());
-                dst.pen.set_overline(src.attrs.overline());
-
-                dst.pen.fg = src.fg;
-                dst.pen.bg = src.bg;
-                dst.pen.uri = src.uri;
+                restore_scrollback_cell(dst, src, screen.global_reverse());
 
                 let width = i32::from(src.width);
-                if width == 2 && pos.col < (new_cols - 1) {
-                    new_buffer_vec[dst_idx + 1].schar = u32::MAX;
+                for offset in 1..width.min(new_cols - pos.col) {
+                    let tail = &mut new_buffer_vec[dst_idx + offset as usize];
+                    if width > 2 && pos.col + offset < old_cols {
+                        // Expanded unprintable characters retain each stored
+                        // column's attributes, which need not match the head.
+                        restore_scrollback_cell(
+                            tail,
+                            &screen.sb_buffer[(pos.col + offset) as usize],
+                            screen.global_reverse(),
+                        );
+                    }
+                    tail.schar = u32::MAX;
                 }
                 pos.col += width;
             }
@@ -1407,7 +1417,9 @@ fn screen_get_cell_from_buffer(
     cell.bg = intcell.pen.bg;
     cell.uri = intcell.pen.uri;
 
-    if pos.col < (screen.cols - 1)
+    if intcell.schar != u32::MAX
+        && intcell.schar.to_ne_bytes()[0] >= 0x80
+        && pos.col < (screen.cols - 1)
         && screen
             .cell_ref_from_buffer(bufidx, pos.row, pos.col + 1)
             .is_some_and(|c| c.schar == u32::MAX)
@@ -1415,6 +1427,29 @@ fn screen_get_cell_from_buffer(
         cell.width = 2;
     } else {
         cell.width = 1;
+    }
+
+    // Neovim displays unprintable Unicode as <xxxx>, which can occupy more
+    // than two cells. Its historical 1/2-cell query leaked continuation
+    // cells into terminal buffer text as spaces (for example U+FEFF + A).
+    // Bound the span by both the glyph's display width and actual markers;
+    // An ASCII replacement or an orphan continuation stays one cell above.
+    if cell.width == 2
+        && intcell.schar != u32::MAX
+        && pos.col + 2 < screen.cols
+        && screen
+            .cell_ref_from_buffer(bufidx, pos.row, pos.col + 2)
+            .is_some_and(|c| c.schar == u32::MAX)
+    {
+        let width = crate::grid::schar_cells(intcell.schar).clamp(1, i32::from(i8::MAX));
+        cell.width = cell.width.min(width as i8);
+        while i32::from(cell.width) < width
+            && screen
+                .cell_ref_from_buffer(bufidx, pos.row, pos.col + i32::from(cell.width))
+                .is_some_and(|c| c.schar == u32::MAX)
+        {
+            cell.width += 1;
+        }
     }
 
     true

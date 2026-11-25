@@ -1140,6 +1140,20 @@ describe(':terminal buffer', function()
     eq('\239\187\191', api.nvim_get_current_line())
   end)
 
+  it('does not insert spaces after an unprintable character', function()
+    local screen = Screen.new(50, 7)
+    feed 'i'
+    local chan = api.nvim_open_term(0, {})
+    local text = '\239\187\191A'
+    api.nvim_chan_send(chan, text)
+    screen:expect([[
+      {18:<feff>}A^                                           |
+                                                        |*5
+      {5:-- TERMINAL --}                                    |
+    ]])
+    eq(text, api.nvim_get_current_line())
+  end)
+
   it("handles bell respecting 'belloff' and 'visualbell'", function()
     local screen = Screen.new(50, 7)
     local chan = api.nvim_open_term(0, {})
