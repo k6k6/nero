@@ -393,13 +393,18 @@ impl VTermScreen {
         self.out.set(o);
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn cell_ref(&self, row: i32, col: i32) -> Option<&ScreenCell> {
+        self.cell_ref_from_buffer(self.bufidx, row, col)
+    }
+
+    #[inline]
+    fn cell_ref_from_buffer(&self, bufidx: usize, row: i32, col: i32) -> Option<&ScreenCell> {
         if row < 0 || row >= self.rows || col < 0 || col >= self.cols {
             return None;
         }
         let idx = (self.cols * row + col) as usize;
-        self.buffers[self.bufidx].get(idx)
+        self.buffers[bufidx].get(idx)
     }
 
     #[inline]
@@ -545,7 +550,9 @@ fn sb_pushline_from_row(screen: &mut VTermScreen, row: i32) {
     while pos.col < screen.cols {
         let col_idx = pos.col as usize;
         let mut cell = screen.sb_buffer[col_idx];
-        vterm_screen_get_cell(screen, pos, &mut cell);
+        // Resizing the inactive primary screen still pushes its own rows,
+        // even while the alternate screen is selected for rendering.
+        screen_get_cell_from_buffer(screen, BUFIDX_PRIMARY, pos, &mut cell);
         screen.sb_buffer[col_idx] = cell;
         pos.col += 1;
     }
@@ -1360,7 +1367,16 @@ pub fn vterm_screen_get_cell(
     pos: VTermPos,
     cell: &mut VTermScreenCell,
 ) -> bool {
-    let Some(intcell) = screen.cell_ref(pos.row, pos.col) else {
+    screen_get_cell_from_buffer(screen, screen.bufidx, pos, cell)
+}
+
+fn screen_get_cell_from_buffer(
+    screen: &VTermScreen,
+    bufidx: usize,
+    pos: VTermPos,
+    cell: &mut VTermScreenCell,
+) -> bool {
+    let Some(intcell) = screen.cell_ref_from_buffer(bufidx, pos.row, pos.col) else {
         return false;
     };
 
@@ -1393,7 +1409,7 @@ pub fn vterm_screen_get_cell(
 
     if pos.col < (screen.cols - 1)
         && screen
-            .cell_ref(pos.row, pos.col + 1)
+            .cell_ref_from_buffer(bufidx, pos.row, pos.col + 1)
             .is_some_and(|c| c.schar == u32::MAX)
     {
         cell.width = 2;

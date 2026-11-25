@@ -83,10 +83,11 @@ After porting upstream commits:
 
 ### 4. Intentional differences from upstream
 
-Nero fixes an upstream bug only with the maintainer's approval (see [AGENTS.md](./AGENTS.md#upstream-bugs)). Each row names its regression test; the current ones are in `test/functional/editor/regexp_spec.lua`, `test/functional/editor/sort_order_spec.lua` and `test/functional/editor/virtualedit_spec.lua`. Link the upstream report once one is filed.
+Nero fixes an upstream bug only with the maintainer's approval (see [AGENTS.md](./AGENTS.md#upstream-bugs)). Each row names its regression test; the current ones are in `test/functional/editor/regexp_spec.lua`, `test/functional/editor/sort_order_spec.lua`, `test/functional/editor/virtualedit_spec.lua` and `test/functional/terminal/altscreen_spec.lua`. Link the upstream report once one is filed.
 
 | Nero | Upstream | Code | Regression test | Upstream report |
 |---|---|---|---|---|
+| Shrinking a terminal while its alternate screen is active moves the primary screen's own rows and attributes into history. | Reads rows from the active alternate screen instead, permanently replacing primary text with unrelated alternate text. Introduced by libvterm `16b857457575c3fd6ffdb0866d7a190b69c28312`; Neovim `b76e33b5989dcdbc48cdb6f099c9c0c917efa610` adopted the polluted history expectation. | `vterm/screen.rs`: `sb_pushline_from_row()`, `screen_get_cell_from_buffer()` | `preserves primary history and its attributes when shrinking the alternate screen` | Not reported |
 | The NFA engine always tries a `\@>` atom. | Skips it when an equal state is already queued, so it misses matches. | `regexp_nfa.rs`: `NFA_START_PATTERN` | `finds matches after \@> in both engines` | Not reported |
 | The NFA engine continues after a `\@>` atom whose match spans lines. | Continues at the atom's end column on the wrong line, so a buffer search misses the match. | `regexp_nfa.rs`: `NFA_START_PATTERN`, `NFA_SKIP`, `skip_len()` | `finds matches after a \@> that spans lines in both engines` | vim/vim#3651 |
 | NFA alternatives keep their priority order. | A state queued by a later alternative blocks the same state from an earlier one. | `regexp_nfa.rs`: `addstate_here()` | `prefers the first matching alternative in both engines` | Not reported |

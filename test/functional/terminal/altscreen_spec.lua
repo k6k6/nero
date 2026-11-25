@@ -1,5 +1,6 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
+local Screen = require('test.functional.ui.screen')
 
 local tt = require('test.functional.testterm')
 local describe, it, before_each = t.describe, t.it, t.before_each
@@ -172,7 +173,7 @@ describe(':terminal altscreen', function()
       wait_removal()
       feed('<c-\\><c-n>4k')
       screen:expect([[
-        ^                                                  |
+        ^line4                                             |
                                                           |*2
         rows: 4, cols: 50                                 |
                                                           |
@@ -202,5 +203,77 @@ describe(':terminal altscreen', function()
         ]])
       end)
     end)
+  end)
+end)
+
+describe(':terminal alternate screen resize', function()
+  before_each(clear)
+
+  it('preserves primary history and its attributes when shrinking the alternate screen', function()
+    command('set laststatus=0 cmdheight=0 noshowmode scrollback=100')
+    local screen = Screen.new(20, 6)
+    screen:set_default_attr_ids({
+      [1] = {
+        foreground = 0x123456,
+        background = 0x654321,
+        bold = true,
+        url = 'https://example.com/primary',
+      },
+    })
+    local chan = api.nvim_open_term(0, { force_crlf = false })
+    local function send(data)
+      api.nvim_chan_send(chan, data)
+    end
+    local function expect_lines(lines)
+      t.retry(nil, nil, function()
+        eq(lines, api.nvim_buf_get_lines(0, 0, -1, true))
+      end)
+    end
+
+    feed('i')
+    send(
+      'line1\r\nline2\r\n'
+        .. '\027[1;38;2;18;52;86;48;2;101;67;33m'
+        .. '\027]8;;https://example.com/primary\027\\界third\027]8;;\027\\\027[0m'
+        .. '\r\nline4\r\nline5\r\nline6\r\nline7\r\nline8'
+    )
+    expect_lines({ 'line1', 'line2', '界third', 'line4', 'line5', 'line6', 'line7', 'line8' })
+    send('\027[?1049h\027[Halt-first\r\nalt-second')
+    screen:expect([[
+      alt-first           |
+      alt-second^          |
+                          |*4
+    ]])
+
+    screen:try_resize(20, 4)
+    screen:expect([[
+      alt-first           |
+      alt-second^          |
+                          |*2
+    ]])
+    send('!')
+    screen:expect([[
+      alt-first           |
+      alt-second!^         |
+                          |*2
+    ]])
+    send('\027[?1049lX')
+    expect_lines({ 'line1', 'line2', '界third', 'line4', 'line5', 'line6', 'line7', 'line8X' })
+    screen:expect([[
+      line5               |
+      line6               |
+      line7               |
+      line8X^              |
+    ]])
+
+    -- Both rows that left the inactive primary screen must come from that
+    -- screen, including the wide-cell width, colors and OSC 8 hyperlink.
+    feed('<C-\\><C-N>gg')
+    screen:expect([[
+      ^line1               |
+      line2               |
+      {1:界third}             |
+      line4               |
+    ]])
   end)
 end)
