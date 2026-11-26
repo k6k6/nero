@@ -21,7 +21,7 @@ use crate::change::{HLF_W, save_file_ff};
 use crate::charset::vim_isfilec;
 use crate::charset::{
     EOL_MAC, ascii_isalnum, ascii_iswhite, buf_init_isk_chartab, init_isf_chartab,
-    init_isi_chartab, is_special, trans_characters, transchar, vim_str2nr, vim_strsize,
+    init_isi_chartab, is_special, trans_characters, transchar, vim_str2nr,
 };
 use crate::cmdexpand::{
     Cmdidx, EXPAND_BOOL_SETTINGS, EXPAND_DIRECTORIES, EXPAND_FILES, EXPAND_FILETYPE, EXPAND_KEYMAP,
@@ -34,9 +34,9 @@ use crate::cursor_shape::{SHAPE_CURSOR, parse_shape_opt};
 use crate::decoration_provider::with_decor_provider_mut;
 use crate::diff::{K_OPT_DIFF, K_OPT_FOLDMETHOD, diff_buf_adjust};
 use crate::drawscreen::{
-    UPD_CLEAR, UPD_NOT_VALID, UPD_SOME_VALID, check_screensize, comp_col, redraw_all_later,
-    redraw_buf_later, redraw_buf_status_later, redraw_later, screen_resize, showmode,
-    status_redraw_all, status_redraw_curbuf,
+    UPD_CLEAR, UPD_NOT_VALID, UPD_SOME_VALID, comp_col, redraw_all_later, redraw_buf_later,
+    redraw_buf_status_later, redraw_later, screen_resize, showmode, status_redraw_all,
+    status_redraw_curbuf,
 };
 use crate::errors::*;
 use crate::eval::encode::encode_tv2string;
@@ -87,7 +87,7 @@ use crate::log::logmsg;
 use crate::highlight::HlAttrs;
 use crate::lua::executor::{api_free_luaref, api_new_luaref, nlua_funcref_str, nlua_set_sctx};
 use crate::mapping::{langmap_init, put_escstr};
-use crate::mbyte::enc_locale;
+use crate::mbyte::{enc_locale, mb_string2cells};
 use crate::mcursor::{K_OPT_FOLLOW, mc_ins_replay_can_join};
 use crate::memfile::mf_close_file;
 use crate::memline::{ml_open_file, ml_open_files};
@@ -2676,11 +2676,10 @@ pub fn did_set_cmdheight<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
         ));
     }
 
-    if (opt_vars().p_ch.get() != old_value
+    if opt_vars().p_ch.get() != old_value
         || OptInt::from(
             tabline_height() + global_stl_height() + crate::globals::topframe().fr_height.get(),
-        ) != OptInt::from(screen_state().rows_global.get()) - opt_vars().p_ch.get())
-        && screen_state().full_screen.get()
+        ) != OptInt::from(screen_state().rows_global.get()) - opt_vars().p_ch.get()
     {
         command_height();
     }
@@ -2834,26 +2833,11 @@ pub fn did_set_lines_or_columns<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
         if screen_state().updating_screen.get() {
             let oldval = integer_obj(args.os_oldval.as_integer().expect("integer Object"));
             set_option_varp(args.os_idx, args.os_varp.clone(), oldval);
-        } else if screen_state().full_screen.get() {
+        } else {
             screen_resize(
                 opt_vars().p_columns.get() as i32,
                 opt_vars().p_lines.get() as i32,
             );
-        } else {
-            screen_state()
-                .rows_global
-                .set(opt_vars().p_lines.get() as i32);
-            screen_state()
-                .columns_global
-                .set(opt_vars().p_columns.get() as i32);
-            check_screensize();
-            let new_row = (OptInt::from(screen_state().rows_global.get())
-                - opt_vars().p_ch.get().max(1)) as i32;
-            if cmdline_state().cmdline_row.get() > new_row
-                && OptInt::from(screen_state().rows_global.get()) > opt_vars().p_ch.get()
-            {
-                cmdline_state().cmdline_row.set(new_row);
-            }
         }
         if opt_vars().p_window.get() >= OptInt::from(screen_state().rows_global.get())
             || !option_was_set(K_OPT_WINDOW)
@@ -2864,9 +2848,7 @@ pub fn did_set_lines_or_columns<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
         }
     }
 
-    if opt_vars().p_sj.get() >= OptInt::from(screen_state().rows_global.get())
-        && screen_state().full_screen.get()
-    {
+    if opt_vars().p_sj.get() >= OptInt::from(screen_state().rows_global.get()) {
         opt_vars()
             .p_sj
             .set(OptInt::from(screen_state().rows_global.get() / 2));
@@ -3196,7 +3178,11 @@ pub fn did_set_undofile<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
 /// Process the new global 'undolevels' option value.
 pub fn did_set_global_undolevels(value: OptInt, old_value: OptInt) -> Option<&'static CStr> {
     opt_vars().p_ul.set(old_value);
-    u_sync(true);
+    for buf in for_all_buffers_ptr() {
+        if buf == curbuf() || buf.b_p_ul.get() == NO_LOCAL_UNDOLEVEL {
+            u_sync(&buf, true);
+        }
+    }
     opt_vars().p_ul.set(value);
     None
 }
@@ -3208,7 +3194,7 @@ pub fn did_set_buflocal_undolevels(
     old_value: OptInt,
 ) -> Option<&'static CStr> {
     buf.b_p_ul.set(old_value);
-    u_sync(true);
+    u_sync(buf, true);
     buf.b_p_ul.set(value);
     None
 }
@@ -3376,14 +3362,14 @@ fn check_num_option_bounds<'a>(
     match opt_idx {
         K_OPT_LINES => {
             let min_r = min_rows_for_all_tabpages();
-            if *newval < OptInt::from(min_r) && screen_state().full_screen.get() {
+            if *newval < OptInt::from(min_r) {
                 errmsg = opt_error_int(errbuf, c"E593: Need at least %d lines", min_r);
                 *newval = OptInt::from(min_r);
             }
             *newval = (*newval).min(OptInt::from(i32::MAX));
         }
         K_OPT_COLUMNS => {
-            if *newval < OptInt::from(MIN_COLUMNS) && screen_state().full_screen.get() {
+            if *newval < OptInt::from(MIN_COLUMNS) {
                 errmsg = opt_error_int(errbuf, c"E594: Need at least %d columns", MIN_COLUMNS);
                 *newval = OptInt::from(MIN_COLUMNS);
             }
@@ -3393,18 +3379,15 @@ fn check_num_option_bounds<'a>(
             *newval = (*newval).clamp(0, 100);
         }
         K_OPT_SCROLLJUMP => {
-            if (*newval < -100 || *newval >= OptInt::from(screen_state().rows_global.get()))
-                && screen_state().full_screen.get()
-            {
+            if *newval < -100 || *newval >= OptInt::from(screen_state().rows_global.get()) {
                 errmsg = Some(E_SCROLL);
                 *newval = 1;
             }
         }
         K_OPT_SCROLL
-            if (*newval <= 0
+            if *newval <= 0
                 || (*newval > OptInt::from(win.w_view_height.get())
-                    && win.w_view_height.get() > 0))
-                && screen_state().full_screen.get() =>
+                    && win.w_view_height.get() > 0) =>
         {
             if *newval != 0 {
                 errmsg = Some(E_SCROLL);
@@ -3496,7 +3479,7 @@ fn validate_num_option<'a>(
             }
         }
         K_OPT_SCROLLOFF => {
-            if value < 0 && screen_state().full_screen.get() {
+            if value < 0 {
                 return Some(E_POSITIVE);
             }
         }
@@ -3506,7 +3489,7 @@ fn validate_num_option<'a>(
             }
         }
         K_OPT_SIDESCROLLOFF => {
-            if value < 0 && screen_state().full_screen.get() {
+            if value < 0 {
                 return Some(E_POSITIVE);
             }
         }
@@ -6135,7 +6118,9 @@ fn showoptions(all: bool, opt_flags: i32) {
                     1
                 } else {
                     let formatted = optval_fmt(opt_idx, opt_flags);
-                    (opt.fullname.to_bytes().len() as i32) + vim_strsize(formatted.as_bytes()) + 1
+                    (opt.fullname.to_bytes().len() as i32)
+                        + mb_string2cells(formatted.as_bytes())
+                        + 1
                 };
                 if (len <= INC - GAP && run == 1) || (len > INC - GAP && run == 2) {
                     items.push(opt);

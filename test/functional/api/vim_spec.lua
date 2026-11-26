@@ -268,6 +268,42 @@ describe('API', function()
           { output = true }
         )
       )
+
+      -- nvim_exec2 script items have no name; :scriptnames/expand('<script>') shouldn't crash.
+      local anon_sid = api
+        .nvim_exec2(
+          [[
+          let s:x = 1
+          echo expand('<SID>')
+        ]],
+          { output = true }
+        ).output
+        :match('<SNR>(%d+)_')
+      eq('Vim(scriptnames):E474: Invalid argument', pcall_err(command, anon_sid .. 'scriptnames'))
+
+      matches(
+        'E1274:',
+        pcall_err(
+          api.nvim_exec2,
+          [[
+          func s:Foo()
+            verbose call expand('<script>')
+          endfunc
+          call s:Foo()
+        ]]
+        )
+      )
+      matches(
+        'E1274:',
+        pcall_err(
+          api.nvim_exec2,
+          [[
+          let s:a = 1
+          autocmd User foo verbose call expand('<script>')
+          doautocmd User foo
+        ]]
+        )
+      )
     end)
 
     it('non-ASCII input', function()
@@ -1754,6 +1790,35 @@ describe('API', function()
 
     it('cannot handle NULs', function()
       eq(0, api.nvim_strwidth('\0abc'))
+    end)
+
+    it('handles unprintable ASCII chars', function()
+      eq(2, api.nvim_strwidth('\1'))
+      eq(2, api.nvim_strwidth('\t'))
+      eq(2, api.nvim_strwidth('\n')) -- escaped, not causing a reset
+      eq(2, api.nvim_strwidth('\r'))
+      eq(2, api.nvim_strwidth('\127'))
+    end)
+
+    it('handles invalid bytes', function()
+      eq(4, api.nvim_strwidth('\255'))
+      eq(4, api.nvim_strwidth('\194'))
+      eq(4, api.nvim_strwidth('\128'))
+    end)
+
+    it('preserves the distinct strwidth() control and invalid-byte widths', function()
+      eq(5, fn.strwidth('\1\t\n\r\127'))
+      eq(3, fn.strwidth('\255\128\194'))
+      eq(10, api.nvim_strwidth('\1\t\n\r\127'))
+      eq(12, api.nvim_strwidth('\255\128\194'))
+    end)
+
+    it('uses display escapes across ASCII and Unicode clusters', function()
+      eq(3, api.nvim_strwidth('ae\204\129z'))
+      eq(5, api.nvim_strwidth('a\t\204\129z'))
+      command('set display+=uhex')
+      eq(7, api.nvim_strwidth('a\t\204\129z'))
+      eq(6, api.nvim_strwidth('a\tz'))
     end)
 
     it('can handle emoji with variant selectors and ZWJ', function()

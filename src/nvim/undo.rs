@@ -1157,7 +1157,7 @@ pub fn u_write_undo(
             break 'theend;
         };
 
-        u_sync(true);
+        u_sync(&curbuf(), true);
 
         let mut write_ok = false;
         let mut bi = Bufinfo {
@@ -1250,6 +1250,9 @@ fn uhp_table_find(uhp_table: &[(UHeader, [i32; 4])], seq: i32) -> i32 {
     -1
 }
 
+/// Checks that the headers in `uhp_table` form the tree that u_blockfree() frees and undo/redo
+/// relinks (see u_check_tree()): from `oldhead` every header is reached exactly once through
+/// uh_prev or uh_alt_next, and its uh_next and uh_alt_prev link back.
 fn undo_tree_valid(
     uhp_table: &mut [(UHeader, [i32; 4])],
     oldhead: Option<usize>,
@@ -1266,41 +1269,42 @@ fn undo_tree_valid(
     }
 
     let mut stack = Vec::with_capacity(uhp_table.len());
+    let mark = undo_st(|st| {
+        let m = st.lastmark.get() + 1;
+        st.lastmark.set(m);
+        m
+    });
     let mut count = 0usize;
     let mut ok = true;
 
-    uhp_table[old_idx].0.uh_walk = 1;
+    uhp_table[old_idx].0.uh_walk = mark;
     stack.push(old_idx);
     while ok && let Some(uhp_idx) = stack.pop() {
         count += 1;
         let uhp = &uhp_table[uhp_idx].0;
-        let alt_next = uhp.uh_alt_next;
-        let alt_prev = uhp.uh_alt_prev;
-        let prev = uhp.uh_prev;
-        if alt_next.is_some_and(|an| uhp_table[an].0.uh_alt_prev != Some(uhp_idx))
-            || alt_prev.is_some_and(|ap| uhp_table[ap].0.uh_alt_next != Some(uhp_idx))
-        {
-            ok = false;
-        }
-
-        for next_opt in [prev, alt_next] {
+        // Child and alternate, with their expected uh_next and uh_alt_prev back-links.
+        let next = [
+            (uhp.uh_prev, Some(uhp_idx), None),
+            (uhp.uh_alt_next, uhp.uh_next, Some(uhp_idx)),
+        ];
+        for (next_opt, exp_uh_next, exp_uh_alt_prev) in next {
             if !ok {
                 break;
             }
             let Some(next_idx) = next_opt else {
                 continue;
             };
-            if uhp_table[next_idx].0.uh_walk != 0 {
+            let next_uhp = &mut uhp_table[next_idx].0;
+            if next_uhp.uh_walk == mark // Reached twice.
+                || next_uhp.uh_next != exp_uh_next
+                || next_uhp.uh_alt_prev != exp_uh_alt_prev
+            {
                 ok = false;
             } else {
-                uhp_table[next_idx].0.uh_walk = 1;
+                next_uhp.uh_walk = mark;
                 stack.push(next_idx);
             }
         }
-    }
-
-    for (uhp, _) in &mut *uhp_table {
-        uhp.uh_walk = 0;
     }
 
     ok && count == uhp_table.len()
@@ -1658,7 +1662,7 @@ fn undo_read_string(bi: &mut Bufinfo, len: usize) -> Option<std::ffi::CString> {
 /// Undo `count` times.
 pub fn u_undo(mut count: i32) {
     if !curbuf().b_u_synced.get() {
-        u_sync(true);
+        u_sync(&curbuf(), true);
         count = 1;
     }
 
@@ -1682,7 +1686,7 @@ pub fn u_redo(count: i32) {
 /// Undo and remove the branch from the undo tree.
 pub fn u_undo_and_forget(mut count: i32, do_buf_event: bool) -> bool {
     if !curbuf().b_u_synced.get() {
-        u_sync(true);
+        u_sync(&curbuf(), true);
         count = 1;
     }
     undo_st(|st| st.undo_undoes.set(true));
@@ -1773,7 +1777,7 @@ pub fn undo_time(step: i32, sec: bool, file: bool, absolute: bool) {
     mc_undo_time();
 
     if !curbuf().b_u_synced.get() {
-        u_sync(true);
+        u_sync(&curbuf(), true);
     }
 
     let empty = (curbuf().b_ml.ml_flags.get() & ML_EMPTY) != 0;
@@ -2458,17 +2462,17 @@ pub fn undo_fmt_time(buf: &mut [u8], tt: time_t) {
     }
 }
 
-/// `u_sync`: stop adding to the current entry list.
-pub fn u_sync(force: bool) {
-    if curbuf().b_u_synced.get() || (!force && edit_state().no_u_sync.get() > 0) {
+/// Stop adding to the current entry list of `buf`.
+pub fn u_sync(buf: &FileBuf, force: bool) {
+    if buf.b_u_synced.get() || (!force && edit_state().no_u_sync.get() > 0) {
         return;
     }
 
-    if get_undolevel(&curbuf()) < 0 {
-        curbuf().b_u_synced.set(true);
+    if get_undolevel(buf) < 0 {
+        buf.b_u_synced.set(true);
     } else {
-        u_getbot(&curbuf());
-        curbuf().b_u_curhead.set(None);
+        u_getbot(buf);
+        buf.b_u_curhead.set(None);
     }
 }
 
@@ -3104,7 +3108,7 @@ pub fn u_rollback(uc: &mut UndoCheckpoint, buf: &FileBuf) {
         let mut cs: CtxSwitch = CtxSwitch::new();
         ctx_switch(&mut cs, None, None, Some(buf), 0);
         if !curbuf().b_u_synced.get() {
-            u_sync(true);
+            u_sync(&curbuf(), true);
         }
         let save_ma = buf.b_p_ma.replace(true); // |:command-preview| may set 'nomodifiable'. #42893
         let ok = u_undo_and_forget(count, false);

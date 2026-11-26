@@ -7,7 +7,7 @@ use crate::buffer::{
     maketitle,
 };
 use crate::change::{changed_lines_invalidate_win, changed_topline_skipcol};
-use crate::charset::{vim_isprintc, vim_strsize};
+use crate::charset::vim_isprintc;
 use crate::cmdexpand::{K_UICMDLINE, cmdline_pum_display};
 use crate::context::ctx_saved_curwin;
 use crate::cursor::{Colnr, CursorPos, Linenr};
@@ -44,6 +44,7 @@ use crate::input::char_avail;
 use crate::insexpand::ins_compl_show_pum;
 use crate::marktree::{DECOR_PRIORITY_BASE, K_MTMETA_SIGN_TEXT};
 use crate::r#match::{init_search_hl, prepare_search_hl};
+use crate::mbyte::mb_string2cells;
 use crate::memline::ml_get_buf_len;
 use crate::message::{
     msg_check_for_delay, msg_clr_cmdline, msg_clr_eos, msg_ext_flush_showmode, msg_ext_ui_flush,
@@ -82,7 +83,6 @@ pub struct ScreenGlobalState {
     pub include_none: std::cell::Cell<i32>,
     pub include_default: std::cell::Cell<i32>,
     pub include_link: std::cell::Cell<i32>,
-    pub full_screen: std::cell::Cell<bool>,
     pub need_maketitle: std::cell::Cell<bool>,
     pub ru_col: std::cell::Cell<i32>,
     pub ru_wid: std::cell::Cell<i32>,
@@ -138,7 +138,6 @@ impl ScreenGlobalState {
             include_none: std::cell::Cell::new(0),
             include_default: std::cell::Cell::new(0),
             include_link: std::cell::Cell::new(0),
-            full_screen: std::cell::Cell::new(false),
             need_maketitle: std::cell::Cell::new(true),
             ru_col: std::cell::Cell::new(0),
             ru_wid: std::cell::Cell::new(0),
@@ -408,7 +407,6 @@ pub struct Spellvars {
 }
 
 struct DrawscreenState {
-    redraw_popupmenu: std::cell::Cell<bool>,
     msg_grid_invalid: std::cell::Cell<bool>,
     resizing_autocmd: std::cell::Cell<bool>,
     conceal_cursor_used: std::cell::Cell<bool>,
@@ -422,7 +420,6 @@ struct DrawscreenState {
 impl DrawscreenState {
     const fn new() -> Self {
         Self {
-            redraw_popupmenu: std::cell::Cell::new(false),
             msg_grid_invalid: std::cell::Cell::new(false),
             resizing_autocmd: std::cell::Cell::new(false),
             conceal_cursor_used: std::cell::Cell::new(false),
@@ -595,7 +592,6 @@ pub fn screenclear() {
     cmdline_state().cmdline_was_last_drawn.set(false);
     cmdline_state().redraw_cmdline.set(true);
     workspace_state().redraw_tabline.set(true);
-    ds_st(|st| st.redraw_popupmenu.set(true));
     pum_invalidate();
 
     for wp in for_all_windows_ptr() {
@@ -651,9 +647,16 @@ pub fn screen_resize(mut width: i32, mut height: i32) {
 
     screen_state().resizing_screen.set(true);
 
+    // Limit Rows and Columns to avoid an overflow in Rows * Columns.
+    // need room for one window and command line
+    height = height.max(min_rows_for_all_tabpages()).min(1000);
+    width = width
+        .max(MIN_COLUMNS)
+        .max(min_cols_for_all_tabpages())
+        .min(10000);
     screen_state().rows_global.set(height);
     screen_state().columns_global.set(width);
-    check_screensize();
+
     if !ui_has(K_UIMESSAGES) {
         let max_p_ch = OptInt::from(screen_state().rows_global.get() - min_rows(&curtab()) + 1);
         if opt_vars().p_ch.get() > 0 && opt_vars().p_ch.get() > max_p_ch {
@@ -669,8 +672,7 @@ pub fn screen_resize(mut width: i32, mut height: i32) {
             }
         }
     }
-    height = screen_state().rows_global.get();
-    width = screen_state().columns_global.get();
+
     opt_vars()
         .p_lines
         .set(OptInt::from(screen_state().rows_global.get()));
@@ -736,7 +738,6 @@ pub fn screen_resize(mut width: i32, mut height: i32) {
                 do_check_scrollbind(true);
             }
             if (edit_state().state_global.get() & MODE_CMDLINE) != 0 {
-                ds_st(|st| st.redraw_popupmenu.set(false));
                 update_screen();
                 redrawcmdline();
                 if pum_drawn() {
@@ -745,7 +746,6 @@ pub fn screen_resize(mut width: i32, mut height: i32) {
             } else {
                 update_topline(&curwin());
                 if pum_drawn() {
-                    ds_st(|st| st.redraw_popupmenu.set(false));
                     ins_compl_show_pum();
                 }
                 update_screen();
@@ -759,24 +759,6 @@ pub fn screen_resize(mut width: i32, mut height: i32) {
         }
     }
     screen_state().resizing_screen.set(false);
-}
-
-pub fn check_screensize() {
-    screen_state().rows_global.set(
-        screen_state()
-            .rows_global
-            .get()
-            .max(min_rows_for_all_tabpages())
-            .min(1000),
-    );
-    screen_state().columns_global.set(
-        screen_state()
-            .columns_global
-            .get()
-            .max(MIN_COLUMNS)
-            .max(min_cols_for_all_tabpages())
-            .min(10000),
-    );
 }
 
 pub fn redrawing() -> bool {
@@ -1271,13 +1253,13 @@ pub fn showmode() -> i32 {
                         - 3
                 };
                 if let Some(ref extra) = edit_state().edit_submode_extra.get() {
-                    length -= vim_strsize(extra.as_bytes());
+                    length -= mb_string2cells(extra.as_bytes());
                 }
                 if length > 0 {
                     if let Some(pre) = edit_state().edit_submode_pre.get() {
-                        length -= vim_strsize(pre.to_bytes());
+                        length -= mb_string2cells(pre.to_bytes());
                     }
-                    if length - vim_strsize(submode.to_bytes()) > 0 {
+                    if length - mb_string2cells(submode.to_bytes()) > 0 {
                         if let Some(pre) = edit_state().edit_submode_pre.get() {
                             msg_puts_hl(pre, hl_id, false);
                         }
@@ -1733,6 +1715,13 @@ fn draw_sep_connectors_win(wp: &WinInfoInfo) {
     }
 }
 
+/// Reset per-redraw decoration and search-highlight state.
+fn win_redr_init(wp: &WinInfoInfo) {
+    screen_state().with_decor_state_mut(|ds| decor_redraw_reset(wp, ds));
+    decor_providers_invoke_win(wp);
+    search_state().with_screen_search_hl_mut(|shl| init_search_hl(wp, shl));
+}
+
 fn win_update(wp: &WinInfoInfo) {
     if wp.w_grid.target.get() == crate::grid::GridTarget::Default
         && wp.w_wincol.get() >= screen_state().columns_global.get()
@@ -1783,8 +1772,7 @@ fn win_update(wp: &WinInfoInfo) {
 
     screen_state().clear_win_extmarks();
 
-    screen_state().with_decor_state_mut(|ds| decor_redraw_reset(wp, ds));
-    decor_providers_invoke_win(wp);
+    win_redr_init(wp);
 
     if let Some(term) = buf.terminal.get().opt()
         && terminal_suspended(term)
@@ -1826,8 +1814,6 @@ fn win_update(wp: &WinInfoInfo) {
 
     validate_virtcol(wp);
     type_ = wp.w_redr_type.get();
-
-    search_state().with_screen_search_hl_mut(|shl| init_search_hl(wp, shl));
 
     if wp.w_skipcol.get() > 0 && wp.w_view_width.get() > win_col_off(wp) {
         let mut w: i32 = 0;
@@ -2626,8 +2612,7 @@ fn win_update(wp: &WinInfoInfo) {
                 lnum = wp.w_topline.get();
                 wp.w_lines_valid.set(0);
                 wp.w_valid.set(wp.w_valid.get() & (!VALID_WCOL));
-                screen_state().with_decor_state_mut(|ds| decor_redraw_reset(wp, ds));
-                decor_providers_invoke_win(wp);
+                win_redr_init(wp);
                 continue;
             }
 
@@ -2728,8 +2713,7 @@ fn win_update(wp: &WinInfoInfo) {
                         lnum = wp.w_topline.get();
                         wp.w_lines_valid.set(0);
                         wp.w_valid.set(wp.w_valid.get() & (!VALID_WCOL));
-                        screen_state().with_decor_state_mut(|ds| decor_redraw_reset(wp, ds));
-                        decor_providers_invoke_win(wp);
+                        win_redr_init(wp);
                         continue 'statuscol_retry;
                     }
                 }

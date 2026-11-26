@@ -9,7 +9,7 @@ use crate::eval::typval::{
     tv_list_append_owned_tv,
 };
 use crate::eval::userfunc::{FC_LUAREF, find_func, register_luafunc};
-use crate::eval::{get_copy_id, partial_name};
+use crate::eval::{get_copy_id_for, partial_name};
 use crate::lua::converter::LUA_NOREF;
 use crate::lua::executor::api_new_luaref;
 
@@ -25,14 +25,14 @@ enum ConvStackEntry {
     List {
         list: crate::eval::typval::ListId,
         li: crate::eval::typval::ListitemId,
-        saved_copy_id: i32,
+        saved_copy_id: i64,
         first: bool,
     },
     Dict {
         dict: crate::eval::typval::DictId,
         hi_idx: usize,
         todo: usize,
-        saved_copy_id: i32,
+        saved_copy_id: i64,
         first: bool,
     },
 }
@@ -41,7 +41,7 @@ fn convert_one_value(
     stack: &mut Vec<Object>,
     mpstack: &mut Vec<ConvStackEntry>,
     tv: &TypVal,
-    copy_id: i32,
+    copy_id: i64,
 ) {
     match &tv.value {
         TvValue::String(_) | TvValue::InlineString(_) => {
@@ -174,7 +174,7 @@ fn pop_into_parent_dict(stack: &mut Vec<Object>) {
 
 /// Recursively convert a Vimscript `TypVal` into an API `Object` (`vim_to_object`).
 pub fn vim_to_object(obj: &TypVal) -> Object {
-    let copy_id = get_copy_id();
+    let copy_id = get_copy_id_for(obj);
     let mut stack: Vec<Object> = Vec::with_capacity(4);
     let mut mpstack: Vec<ConvStackEntry> = Vec::new();
 

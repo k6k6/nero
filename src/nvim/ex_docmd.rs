@@ -10123,7 +10123,7 @@ pub fn free_findfunc_option() {
     callback_free(&opt_vars().p_ffu);
 }
 
-pub fn set_ref_in_findfunc(copy_id: i32) -> bool {
+pub fn set_ref_in_findfunc(copy_id: i64) -> bool {
     set_ref_in_callback(&opt_vars().p_ffu, copy_id, None, None)
 }
 
@@ -10432,8 +10432,11 @@ fn ex_connect(eap: &mut Exarg) {
         let _ = emsg(gettext(E_NOUI));
         return;
     }
-    // Abort if this is the last UI and a buffer has unsaved changes.
-    if ui_active() == 1 && check_changed_any(false, false) {
+    // Abort if the last UI is not detachable and a buffer has unsaved changes.
+    if ui_active() == 1
+        && find_channel(screen_state().current_ui.get()).is_some_and(|c| !c.detach.get())
+        && check_changed_any(false, false)
+    {
         return;
     }
 
@@ -10522,7 +10525,9 @@ fn ex_connect(eap: &mut Exarg) {
         }
     }
 
-    let stop_server = !is_ssh && ui_active() == 1;
+    let stop_server = !is_ssh
+        && ui_active() == 1
+        && find_channel(screen_state().current_ui.get()).is_some_and(|c| !c.detach.get());
 
     let connect_res = remote_ui_connect(screen_state().current_ui.get(), addr.as_bytes());
     tv_clear(&mut ssh_rettv);
@@ -10533,7 +10538,9 @@ fn ex_connect(eap: &mut Exarg) {
     }
 
     ex_detach(&mut crate::ex_docmd::Exarg::new());
-    if stop_server {
+    // `stop_server` was decided before connecting; socket_alive() and relink() ran the event loop
+    // meanwhile, so re-check unsaved changes before getout().
+    if stop_server && !check_changed_any(false, false) {
         exc_state().exiting.set(true);
         getout(0);
     }

@@ -16,7 +16,7 @@ use crate::change::{
 };
 use crate::charset::{
     ascii_iswhite, ascii_iswhite_or_nul, getwhitecols, str_foldcase, vim_is_idc, vim_isfilec,
-    vim_isprintc, vim_iswordc, vim_iswordp, vim_strsize,
+    vim_isprintc, vim_iswordc, vim_iswordp,
 };
 use crate::cmdexpand::{
     CTRL_N, CTRL_P, EXPAND_FILES, EXPAND_LUA, EXPAND_NOTHING, EXPAND_OK, EXPAND_UNSUCCESSFUL,
@@ -72,8 +72,9 @@ use crate::keycodes::{
 };
 use crate::lua::executor::nlua_expand_pat;
 use crate::mbyte::{
-    mb_get_class, mb_islower, mb_isupper, mb_ptr2char_adv, mb_tolower, mb_toupper, ptr2cells,
-    utf_char2bytes, utf_char2len, utf_ptr2char, utf_ptr2len, utf_slice2char, utfc_ptr2len,
+    mb_get_class, mb_islower, mb_isupper, mb_ptr2char_adv, mb_string2cells, mb_tolower, mb_toupper,
+    ptr2cells, utf_char2bytes, utf_char2len, utf_ptr2char, utf_ptr2len, utf_slice2char,
+    utfc_ptr2len,
 };
 use crate::memline::{dec, ml_delete, ml_get, ml_get_len};
 use crate::message::{
@@ -3418,7 +3419,7 @@ pub fn set_cpt_callbacks(args: &mut Optset) -> bool {
     true
 }
 
-pub fn set_ref_in_cpt_callbacks(callbacks: &mut [Callback], copy_id: i32) -> bool {
+pub fn set_ref_in_cpt_callbacks(callbacks: &mut [Callback], copy_id: i64) -> bool {
     let mut abort = false;
     for cb in callbacks {
         abort = abort || set_ref_in_callback(cb, copy_id, None, None);
@@ -3426,7 +3427,7 @@ pub fn set_ref_in_cpt_callbacks(callbacks: &mut [Callback], copy_id: i32) -> boo
     abort
 }
 
-pub fn set_ref_in_insexpand_funcs(copy_id: i32) -> bool {
+pub fn set_ref_in_insexpand_funcs(copy_id: i64) -> bool {
     let mut abort = set_ref_in_callback(&opt_vars().p_cfu, copy_id, None, None);
     abort = abort || set_ref_in_callback(&opt_vars().p_ofu, copy_id, None, None);
     abort = abort || set_ref_in_callback(&opt_vars().p_tsrfu, copy_id, None, None);
@@ -5714,7 +5715,7 @@ fn ins_compl_show_filename() {
         screen_state().columns_global.get()
     } else {
         screen_state().sc_col.get()
-    }) - vim_strsize(lead.to_bytes())
+    }) - mb_string2cells(lead.to_bytes())
         - 2;
     if space <= 0 {
         return;

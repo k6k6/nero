@@ -11,7 +11,7 @@ use crate::autocmd::{
 use crate::buffer::{K_UIMESSAGES, expand_bufnames};
 use crate::charset::{
     CTRL_V_CONST, ascii_isdigit, ascii_isspace, ascii_iswhite, backslash_halve_save, rem_backslash,
-    transchar, transchar_byte, vim_isfilec_or_wc, vim_strsize,
+    transchar, transchar_byte, vim_isfilec_or_wc,
 };
 use crate::cmdhist::get_history_arg;
 use crate::cursor::{CursorPos, ltoreq};
@@ -54,7 +54,7 @@ use crate::lua::executor::{
     K_RET_OBJECT, nlua_call_user_expand_func, nlua_exec, nlua_expand_get_matches, nlua_expand_pat,
 };
 use crate::mapping::{expand_mappings, set_context_in_map_cmd};
-use crate::mbyte::{mb_tolower, utf_ptr2char, utfc_ptr2len};
+use crate::mbyte::{mb_string2cells, mb_tolower, utf_ptr2char, utfc_ptr2len};
 use crate::memline::ml_get_len;
 use crate::memory::bytes_to_cstring;
 use crate::menu::{get_menu_name, get_menu_names, menu_is_separator, set_context_in_menu_cmd};
@@ -1768,6 +1768,7 @@ pub const EXPAND_LOG: i32 = 65;
 pub const EXPAND_PACKDEL: i32 = 66;
 pub const EXPAND_PACKUPDATE: i32 = 67;
 pub const EXPAND_MARKS: i32 = 68;
+pub const EXPAND_CONNECT: i32 = 69;
 
 pub(crate) const EX_NOTRLCOM: u32 = 0x800;
 
@@ -3000,9 +3001,9 @@ pub fn showmatches(
             {
                 let mut name_buff = [0u8; MAXPATHL];
                 home_replace(None, Some(match_i.as_c_str()), &mut name_buff, true);
-                vim_strsize(crate::memory::bytes_until_nul(&name_buff))
+                mb_string2cells(crate::memory::bytes_until_nul(&name_buff))
             } else {
-                vim_strsize(show_match(matches, i, showtail).to_bytes())
+                mb_string2cells(show_match(matches, i, showtail).to_bytes())
             };
             maxlen = maxlen.max(len);
         }
@@ -3133,6 +3134,7 @@ pub fn addstar(fname_slice: &[u8], context: i32) -> CString {
                 || context == EXPAND_PACKDEL
                 || context == EXPAND_PACKUPDATE
                 || context == EXPAND_MARKS
+                || context == EXPAND_CONNECT
                 || context == EXPAND_LUA
             {
                 bytes_to_cstring(fname_slice)
@@ -4099,6 +4101,9 @@ fn set_context_by_cmdname<'a>(
         Cmdidx::CmdPackupdate => {
             xp.xp_context = EXPAND_PACKUPDATE;
         }
+        Cmdidx::CmdConnect => {
+            xp.xp_context = EXPAND_CONNECT;
+        }
         Cmdidx::CmdRetab => {
             xp.xp_context = EXPAND_RETAB;
             xp.xp_pattern = arg;
@@ -4631,12 +4636,24 @@ fn get_arg1_from_lua<'a>(
 }
 
 fn get_marks_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
-    get_arg1_from_lua(c"return require'vim._core.marks'.complete(...)", xp, idx)
+    get_arg1_from_lua(
+        c"return require'vim._core.marks'.complete_marks(...)",
+        xp,
+        idx,
+    )
+}
+
+fn get_connect_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
+    get_arg1_from_lua(
+        c"return require'vim._core.server'.complete_connect(...)",
+        xp,
+        idx,
+    )
 }
 
 fn get_log_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
     get_arg1_from_lua(
-        c"return require'vim._core.ex_cmd'.log_complete(...)",
+        c"return require'vim._core.ex_cmd'.complete_log(...)",
         xp,
         idx,
     )
@@ -4644,7 +4661,7 @@ fn get_log_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
 
 fn get_lsp_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
     get_arg1_from_lua(
-        c"return require'vim._core.ex_cmd'.lsp_complete(...)",
+        c"return require'vim._core.ex_cmd'.complete_lsp(...)",
         xp,
         idx,
     )
@@ -4652,7 +4669,7 @@ fn get_lsp_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
 
 fn get_packdel_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
     get_arg1_from_lua(
-        c"return require'vim._core.ex_cmd'.packdel_complete(...)",
+        c"return require'vim._core.ex_cmd'.complete_packdel(...)",
         xp,
         idx,
     )
@@ -4660,7 +4677,7 @@ fn get_packdel_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
 
 fn get_packupdate_arg(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
     get_arg1_from_lua(
-        c"return require'vim._core.ex_cmd'.packupdate_complete(...)",
+        c"return require'vim._core.ex_cmd'.complete_packupdate(...)",
         xp,
         idx,
     )
@@ -4680,7 +4697,7 @@ fn expand_other(
         escaped: bool,
     }
 
-    let tab: [ExpGen; 37] = [
+    let tab = [
         ExpGen {
             context: EXPAND_COMMANDS,
             func: get_command_name,
@@ -4876,6 +4893,12 @@ fn expand_other(
         ExpGen {
             context: EXPAND_MARKS,
             func: get_marks_arg,
+            ic: true,
+            escaped: false,
+        },
+        ExpGen {
+            context: EXPAND_CONNECT,
+            func: get_connect_arg,
             ic: true,
             escaped: false,
         },

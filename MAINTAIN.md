@@ -22,7 +22,7 @@ Syncing with Upstream (`neovim/neovim`)
 
 This repository tracks upstream [`neovim/neovim`](https://github.com/neovim/neovim) to stay 100% feature-, runtime-, and bugfix-compatible. Compatibility means upstream's intended behavior: the upstream bugs Nero fixes are listed in [Intentional differences from upstream](#4-intentional-differences-from-upstream).
 
-* **Last synced upstream commit**: `5a7eac9e37` (`master`)
+* **Last synced upstream commit**: `ffbd283ed5` (`master`)
 
 ### 1. Inspecting new upstream commits
 
@@ -90,12 +90,13 @@ After porting upstream commits:
 
 ### 4. Intentional differences from upstream
 
-Nero fixes an upstream bug only with the maintainer's approval (see [AGENTS.md](./AGENTS.md#upstream-bugs)). Each row names its regression test; the current ones are in `test/functional/editor/regexp_spec.lua`, `test/functional/editor/sort_order_spec.lua`, `test/functional/editor/virtualedit_spec.lua` and `test/functional/terminal/altscreen_spec.lua`. Link the upstream report once one is filed.
+Nero fixes an upstream bug only with the maintainer's approval (see [AGENTS.md](./AGENTS.md#upstream-bugs)). Each row names its regression test. Link the upstream report once one is filed.
 
 | Nero | Upstream | Code | Regression test | Upstream report |
 |---|---|---|---|---|
 | Shrinking a terminal while its alternate screen is active moves the primary screen's own rows and attributes into history. | Reads rows from the active alternate screen instead, permanently replacing primary text with unrelated alternate text. Introduced by libvterm `16b857457575c3fd6ffdb0866d7a190b69c28312`; Neovim `b76e33b5989dcdbc48cdb6f099c9c0c917efa610` adopted the polluted history expectation. | `vterm/screen.rs`: `sb_pushline_from_row()`, `screen_get_cell_from_buffer()` | `preserves primary history and its attributes when shrinking the alternate screen` | Not reported |
 | Terminal buffer text retains an unprintable Unicode character followed by text without inserting extra spaces; history restoration preserves its complete display span. | Sending U+FEFF followed by `A` produces U+FEFF, two unrequested spaces, then `A`, although DSR places `A` in column 7. Grapheme support `e3bfcf2fd4a4ebf00b104b082cfe83c8144a842d` introduced six-column glyphs while cell queries still reported only one or two columns; `f8c8a245aa5bdfc2092f7e910a2d4ce798cd188e` fixed the related crash but left extra continuation cells exposed as spaces. | `vterm/screen.rs`: `screen_get_cell_from_buffer()`, `resize_buffer()` | `does not insert spaces after an unprintable character`; `terminal unprintable Unicode spans` | Related crash: [#31897](https://github.com/neovim/neovim/issues/31897), fixed by #31898; residual spaces not reported |
+| Windows child queries and tree termination distinguish process generations and retain termination handles. | Matches parent PIDs without checking whether the parent still exists or its PID was reused; can report or target unrelated processes. | `os/proc.rs`, `os/proc_tree.rs`, `os/proc_windows.rs` | `api/proc_spec.lua`: `does not report children of an exited parent`, `stops an owned tree without stopping a sibling`; `event-lifetimes/tests/processes.rs` | Not reported |
 | The NFA engine always tries a `\@>` atom. | Skips it when an equal state is already queued, so it misses matches. | `regexp_nfa.rs`: `NFA_START_PATTERN` | `finds matches after \@> in both engines` | Not reported |
 | The NFA engine continues after a `\@>` atom whose match spans lines. | Continues at the atom's end column on the wrong line, so a buffer search misses the match. | `regexp_nfa.rs`: `NFA_START_PATTERN`, `NFA_SKIP`, `skip_len()` | `finds matches after a \@> that spans lines in both engines` | vim/vim#3651 |
 | NFA alternatives keep their priority order. | A state queued by a later alternative blocks the same state from an earlier one. | `regexp_nfa.rs`: `addstate_here()` | `prefers the first matching alternative in both engines` | Not reported |
