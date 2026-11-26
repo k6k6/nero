@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+mod view;
+
 use crate::option::{K_OPT_BUFTYPE, OPT_LOCAL, OptInt, SB_MAX, set_option_value};
 use crate::vterm::keyboard::VTERM_KEY_KP_0;
 use crate::vterm::state::VTERM_SELECTION_CLIPBOARD;
@@ -379,6 +381,7 @@ pub struct Terminal {
     theme_updates: bool,
     synchronized_output: bool,
     sync_flush_pending: bool,
+    sync_scrollback_cleared: bool,
     color_set: [bool; 16],
     selection: Vec<u8>,
     termrequest_buffer: Vec<u8>,
@@ -856,6 +859,7 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         theme_updates: false,
         synchronized_output: false,
         sync_flush_pending: false,
+        sync_scrollback_cleared: false,
         color_set: [false; 16],
         selection: Vec::new(),
         termrequest_buffer: Vec::new(),
@@ -1711,7 +1715,9 @@ pub fn on_sync_flush(buf_handle: ObjHandle) {
         return;
     };
     let term_id = buf.terminal.get();
-    if term_id.is_null() {
+    // An earlier frame may have queued this event before the next frame began.
+    // Do not expose a partial replay or consume its saved reading position.
+    if term_id.is_null() || with_term(term_id, |term| term.synchronized_output) {
         return;
     }
     block_autocmds();
@@ -2139,6 +2145,7 @@ fn clear_primary_scrollback(term_id: TermId, term: &mut Terminal) {
         return;
     }
     let deleted_len = term.sb_buffer.len();
+    term.sync_scrollback_cleared = term.synchronized_output;
     term.sb_buffer.clear();
     term.sb_deleted += deleted_len;
     term.sb_pending = 0;
@@ -2500,11 +2507,22 @@ fn refresh_terminal(term_id: TermId) {
     let ml_before = buf.b_ml.ml_line_count.get();
 
     let resized = refresh_size(term_id);
+    // Snapshot at refresh time, so a user can keep browsing while a synchronized
+    // redraw is arriving in separate writes. Ordinary output does no text search.
+    let reading = with_term_mut(term_id, |term| {
+        std::mem::take(&mut term.sync_scrollback_cleared)
+            .then_some((term.sb_deleted - term.old_sb_deleted).min(ml_before as usize) as Linenr)
+    })
+    .map(|deleted| view::ReadingViews::capture(term_id, &buf, deleted));
     refresh_scrollback(term_id, &buf);
     refresh_screen(term_id, &buf);
 
+    let reading = reading.map(|views| views.resolve(term_id, &buf));
     let ml_added = buf.b_ml.ml_line_count.get() - ml_before;
     adjust_topline_cursor(term_id, &buf, ml_added);
+    if let Some(reading) = reading {
+        reading.restore(&buf);
+    }
 
     if resized {
         for tp in for_all_tabpages_ptr() {

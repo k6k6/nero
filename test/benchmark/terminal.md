@@ -345,3 +345,56 @@ library SHA256 hashes. The libraries are in `target/ghostty-vt/patched-verified`
 and `target/ghostty-vt/patched-optimized`, each with `ghostty-build.json`.
 These are workspace artifacts, not repository fixtures. Build and installation
 commands are documented in [INSTALL.md](../../INSTALL.md#reproducible-ghostty-build).
+
+## Reading position across synchronized history redraws
+
+Measured on 2026-11-26 on Linux x86_64 / AMD Ryzen 7 7840H, with rustc 1.99.0
+and release fat LTO. Three alternating pairs per backend compare commit
+`ffd1a4363bd1843810469fb33c987a2453dd939b` with the reading-position fix. The
+rust-vterm baseline was built from an archive of that commit with the same
+native dependencies. Both Ghostty binaries loaded the same patched, optimized
+library described above. No other builds or tests ran during measurement.
+
+[terminal_view_spec.lua](terminal_view_spec.lua) clears and replays 1,000 or
+10,000 history rows inside synchronized output (mode 2026), using pi regular
+mode's ED 2, cursor home, ED 3 sequence. An 80×24 UI is attached. Each frame
+waits for the buffer update and requests a redraw; the cursor is reset to the
+middle of history before the next frame so both versions measure browsing.
+Three warmup frames precede 20 measured frames. Payload construction is
+excluded. Times include parsing, buffer updates, polling and redraw, but not
+PTY transport or external UI rendering.
+
+Elapsed milliseconds per 20 frames, shown as **median [min–max]**:
+
+| Backend | History rows | Before | After | Change |
+| --- | ---: | ---: | ---: | ---: |
+| rust-vterm | 1,000 | 38.618 [38.584–38.681] | 40.219 [38.814–45.062] | +4.1% |
+| rust-vterm | 10,000 | 407.669 [403.028–432.475] | 412.358 [408.858–448.415] | +1.2% |
+| Ghostty | 1,000 | 108.736 [106.746–108.911] | 107.452 [105.928–111.272] | -1.2% |
+| Ghostty | 10,000 | 1187.062 [1160.675–1191.556] | 1200.052 [1179.948–1200.978] | +1.1% |
+
+At 10,000 rows the medians increased by 0.23 ms per frame for rust-vterm and
+0.65 ms for Ghostty. This is a correctness change; these samples do not
+establish a performance improvement. Ordinary output does not search for
+reading anchors. The existing six history parsing cases changed by -3.3% to
++3.4% for rust-vterm and -1.4% to +1.9% for Ghostty, with overlapping ranges.
+The three ordinary refresh CPU medians changed by +0.6%, +21.3%, and +5.0%
+for rust-vterm (single row, progress bar, full scroll); Ghostty changed by
+-2.9%, -0.1%, and -0.5%. All those ranges overlap. The largest median increase
+was rust-vterm progress updates, 23.507 to 28.518 ms per 120 frames; three
+pairs are insufficient to establish its cause. Memory use, Windows and
+interactive input latency were not measured.
+
+All **132 workload runs passed**. Reproduce with preserved before/after
+binaries, alternating order across three rounds for each backend:
+
+```sh
+cargo xtask benchmark --release --nvim-bin /path/to/preserved/nero \
+  test/benchmark/terminal_view_spec.lua test/benchmark/terminal_refresh_spec.lua \
+  test/benchmark/terminal_spec.lua
+```
+
+Temporary workspace artifacts are in `/tmp/nero-pi-scrollback/`:
+`benchmark-samples.json`, `benchmark-summary.json`, `benchmark-binaries.json`
+(executable and library hashes), and `bench-{default,ghostty}-{1,2,3}-{baseline,changed}.log`.
+They are not repository fixtures.

@@ -573,7 +573,8 @@ STARTUP
 
 TERMINAL
 
-• todo
+• In Normal mode, |terminal| preserves the reading position across synchronized
+  history redraws when the cursor line and its neighbors can be uniquely matched.
 
 TREESITTER
 
