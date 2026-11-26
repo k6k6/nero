@@ -3415,7 +3415,24 @@ pub fn win_move_after(win1: &WinInfoInfo, win2: &WinInfoInfo) {
     win_enter(win1, false);
 }
 
+fn frame_vertical_wincount(fr: &Frame) -> i32 {
+    if fr.fr_layout.get() == FR_LEAF {
+        return 1;
+    }
+    let counts = frame_iter_ptr(fr.fr_child.get()).map(|child| frame_vertical_wincount(&child));
+    if fr.fr_layout.get() == FR_ROW {
+        counts.max().unwrap_or(0)
+    } else {
+        counts.sum()
+    }
+}
+
 fn get_maximum_wincount(fr: &Frame, mut height: i32) -> i32 {
+    // With no separator rows, the minimum height no longer encodes the window
+    // count (and may be zero). Count the longest vertical stack directly.
+    if opt_vars().p_ls.get() == 4 {
+        return frame_vertical_wincount(fr);
+    }
     if fr.fr_layout.get() != FR_COL {
         return height
             / (opt_vars().p_wmh.get() as i32
