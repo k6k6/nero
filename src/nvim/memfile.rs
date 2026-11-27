@@ -826,9 +826,6 @@ mod tests {
 
     #[test]
     fn clean_swap_block_payloads_are_evicted_and_reloaded_on_demand() {
-        let _guard = crate::globals::TEST_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let _editor = crate::main_init::test_editor();
         static NEXT_TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
