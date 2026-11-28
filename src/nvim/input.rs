@@ -2503,7 +2503,9 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
                                 continue;
                             }
 
-                            if keylen > input_state().typebuf.tb_len.get() {
+                            // Langmap can change byte lengths: compare within the mapping,
+                            // not against the number of bytes in the original input.
+                            if mlen < keylen {
                                 if !*timedout && !mp_match.as_ref().is_some_and(|m| m.m_nowait != 0)
                                 {
                                     keylen = KEYLEN_PART_MAP;

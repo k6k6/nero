@@ -267,14 +267,60 @@ describe("'langmap'", function()
     feed('lï')
     expect('i…μpäikene www')
     -- Waiting for completion of a partial ASCII mapping #43003
-    -- Upstream a6bfc2d950 also executes `al` after only `ф` (two input bytes).
-    -- Keep upstream behavior in this sync pending maintainer approval: the final
-    -- buffer assertion below does not establish that the partial mapping waited.
     feed('ф')
-    vim.uv.sleep(10)
+    eq({ mode = 'n', blocking = true }, n.api.nvim_get_mode())
     feed('д')
     expect('')
   end)
+
+  for _, case in ipairs({
+    { name = 'two-byte input to ASCII', langmap = 'фa,дl', lhs = 'al', keys = { 'ф', 'д' } },
+    {
+      name = 'three-byte input to ASCII',
+      langmap = '漢a,字l',
+      lhs = 'al',
+      keys = { '漢', '字' },
+    },
+    {
+      name = 'ASCII input to two-byte keys',
+      langmap = 'xï,yë',
+      lhs = 'ïë',
+      keys = { 'x', 'y' },
+    },
+    { name = 'equal byte lengths', langmap = 'фï,дë', lhs = 'ïë', keys = { 'ф', 'д' } },
+  }) do
+    it('waits for a complete mapping with ' .. case.name, function()
+      command('set notimeout langmap=' .. case.langmap)
+      command('nnoremap ' .. case.lhs .. ' dd')
+      feed(case.keys[1])
+      -- A fast API call observes the wait without completing the mapping.
+      eq({ mode = 'n', blocking = true }, n.api.nvim_get_mode())
+      feed(case.keys[2])
+      eq({ mode = 'n', blocking = false }, n.api.nvim_get_mode())
+      expect('')
+    end)
+  end
+
+  it('uses the shorter langmap mapping after a mismatched continuation', function()
+    command('set notimeout langmap=фa,дl')
+    command('nnoremap a x')
+    command('nnoremap al dd')
+    feed('ф')
+    eq({ mode = 'n', blocking = true }, n.api.nvim_get_mode())
+    feed('h')
+    eq({ mode = 'n', blocking = false }, n.api.nvim_get_mode())
+    expect('ii www')
+  end)
+
+  it('honors nowait on a complete langmap mapping', function()
+    command('set notimeout langmap=фa,дl')
+    command('nnoremap al dd')
+    command('nnoremap <buffer> <nowait> a x')
+    feed('ф')
+    eq({ mode = 'n', blocking = false }, n.api.nvim_get_mode())
+    expect('ii www')
+  end)
+
   pending('handles multibyte characters in a macro', function()
     command('set langmap=ïx')
     testrecording('ï', 'ello', local_setup)
