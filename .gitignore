@@ -57,3 +57,4 @@ tags
 /result-*
 /contrib/result
 /contrib/result-*
+nvim.log
