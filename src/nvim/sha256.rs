@@ -1,6 +1,7 @@
 //! FIPS-180-2 compliant SHA-256 implementation.
 //!
-//! Ported from `src/nvim/sha256.c` and `src/nvim/sha256.h`.
+//! Neovim's streaming/padding semantics with RustCrypto block compression and
+//! runtime-selected hardware acceleration (portable software fallback).
 #![forbid(unsafe_code)]
 
 pub const SHA256_BUFFER_SIZE: usize = 64;
@@ -15,73 +16,6 @@ const INITIAL_STATE: [u32; 8] = [
     0x9B05_688C,
     0x1F83_D9AB,
     0x5BE0_CD19,
-];
-
-const K: [u32; 64] = [
-    0x428A_2F98,
-    0x7137_4491,
-    0xB5C0_FBCF,
-    0xE9B5_DBA5,
-    0x3956_C25B,
-    0x59F1_11F1,
-    0x923F_82A4,
-    0xAB1C_5ED5,
-    0xD807_AA98,
-    0x1283_5B01,
-    0x2431_85BE,
-    0x550C_7DC3,
-    0x72BE_5D74,
-    0x80DE_B1FE,
-    0x9BDC_06A7,
-    0xC19B_F174,
-    0xE49B_69C1,
-    0xEFBE_4786,
-    0x0FC1_9DC6,
-    0x240C_A1CC,
-    0x2DE9_2C6F,
-    0x4A74_84AA,
-    0x5CB0_A9DC,
-    0x76F9_88DA,
-    0x983E_5152,
-    0xA831_C66D,
-    0xB003_27C8,
-    0xBF59_7FC7,
-    0xC6E0_0BF3,
-    0xD5A7_9147,
-    0x06CA_6351,
-    0x1429_2967,
-    0x27B7_0A85,
-    0x2E1B_2138,
-    0x4D2C_6DFC,
-    0x5338_0D13,
-    0x650A_7354,
-    0x766A_0ABB,
-    0x81C2_C92E,
-    0x9272_2C85,
-    0xA2BF_E8A1,
-    0xA81A_664B,
-    0xC24B_8B70,
-    0xC76C_51A3,
-    0xD192_E819,
-    0xD699_0624,
-    0xF40E_3585,
-    0x106A_A070,
-    0x19A4_C116,
-    0x1E37_6C08,
-    0x2748_774C,
-    0x34B0_BCB5,
-    0x391C_0CB3,
-    0x4ED8_AA4A,
-    0x5B9C_CA4F,
-    0x682E_6FF3,
-    0x748F_82EE,
-    0x78A5_636F,
-    0x84C8_7814,
-    0x8CC7_0208,
-    0x90BE_FFFA,
-    0xA450_6CEB,
-    0xBEF9_A3F7,
-    0xC671_78F2,
 ];
 
 static SHA256_PADDING: [u8; SHA256_BUFFER_SIZE] = {
@@ -105,36 +39,6 @@ impl Default for ContextSha256 {
     }
 }
 
-#[inline]
-const fn s0(x: u32) -> u32 {
-    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
-}
-
-#[inline]
-const fn s1(x: u32) -> u32 {
-    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
-}
-
-#[inline]
-const fn s2(x: u32) -> u32 {
-    x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
-}
-
-#[inline]
-const fn s3(x: u32) -> u32 {
-    x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
-}
-
-#[inline]
-const fn f0(x: u32, y: u32, z: u32) -> u32 {
-    (x & y) | (z & (x | y))
-}
-
-#[inline]
-const fn f1(x: u32, y: u32, z: u32) -> u32 {
-    z ^ (x & (y ^ z))
-}
-
 impl ContextSha256 {
     #[inline]
     pub const fn new() -> Self {
@@ -143,47 +47,6 @@ impl ContextSha256 {
             state: INITIAL_STATE,
             buffer: [0; SHA256_BUFFER_SIZE],
         }
-    }
-
-    fn process_block(&mut self, data: &[u8; SHA256_BUFFER_SIZE]) {
-        let mut w = [0u32; SHA256_BUFFER_SIZE];
-        for (i, &chunk) in data.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(chunk);
-        }
-        for t in 16..SHA256_BUFFER_SIZE {
-            w[t] = s1(w[t - 2])
-                .wrapping_add(w[t - 7])
-                .wrapping_add(s0(w[t - 15]))
-                .wrapping_add(w[t - 16]);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-
-        for t in 0..SHA256_BUFFER_SIZE {
-            let temp1 = h
-                .wrapping_add(s3(e))
-                .wrapping_add(f1(e, f, g))
-                .wrapping_add(K[t])
-                .wrapping_add(w[t]);
-            let temp2 = s2(a).wrapping_add(f0(a, b, c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
     }
 
     pub fn update(&mut self, mut input: &[u8]) {
@@ -204,15 +67,18 @@ impl ContextSha256 {
         if left != 0 && input.len() >= fill {
             self.buffer[left..left + fill].copy_from_slice(&input[..fill]);
             let block = self.buffer;
-            self.process_block(&block);
+            sha2::block_api::compress256(&mut self.state, std::slice::from_ref(&block));
             input = &input[fill..];
             left = 0;
         }
 
-        while let Some((block, rest)) = input.split_first_chunk::<SHA256_BUFFER_SIZE>() {
-            self.process_block(block);
-            input = rest;
+        let (blocks, rest) = input.as_chunks::<SHA256_BUFFER_SIZE>();
+        if !blocks.is_empty() {
+            // RustCrypto detects SHA instructions at runtime and falls back to
+            // portable Rust. Preserve our buffering, padding and digest format.
+            sha2::block_api::compress256(&mut self.state, blocks);
         }
+        input = rest;
 
         if !input.is_empty() {
             self.buffer[left..left + input.len()].copy_from_slice(input);
@@ -377,6 +243,46 @@ mod tests {
             ctx.update(&[]);
             ctx.update(&input[mid..]);
             assert_eq!(digest_to_hex(&ctx.finish()), one_shot);
+        }
+    }
+
+    #[test]
+    fn multi_block_and_unaligned_updates_match_independent_vectors() {
+        // Generated with Python hashlib.sha256 over (i * 17 + 11) % 256.
+        let cases: &[(usize, &[u8; SHA256_BUFFER_SIZE])] = &[
+            (
+                65535,
+                b"56f2d076fb4785bb1e26cde08a4308e7eab35bac1a29c32f74e70111fae804d3",
+            ),
+            (
+                65536,
+                b"331626a3b21914fed96995c710a7145fb9a14d51b09a16bc3cf8bfe10d431e3a",
+            ),
+            (
+                65537,
+                b"d8043b8500772b80bac45e4c81f54b4ff9d0a041a258bd7dda5fe79890345245",
+            ),
+            (
+                131071,
+                b"8b2ef59f43061cb1da7f4586cba82a2d519908f26eb58836df385fa922fb971d",
+            ),
+            (
+                1048576,
+                b"e3843efe2b9e0e92d3f1271ea8c650faa354045710d7a480449644304de40769",
+            ),
+        ];
+        for &(len, expected) in cases {
+            let mut storage = vec![0];
+            storage.extend((0..len).map(|i| (i * 17 + 11) as u8));
+            let input = &storage[1..];
+            assert_eq!(&sha256_hex(input, None), expected);
+            for chunk_size in [63, 64, 65, 4093, 65536] {
+                let mut ctx = ContextSha256::new();
+                for chunk in input.chunks(chunk_size) {
+                    ctx.update(chunk);
+                }
+                assert_eq!(&digest_to_hex(&ctx.finish()), expected);
+            }
         }
     }
 }

@@ -382,6 +382,13 @@ pub fn vterm_get_size(vt: &VTerm, rows: &mut i32, cols: &mut i32) {
 pub fn vterm_set_size(vt: &mut VTerm, rows: i32, cols: i32) {
     let cols: u16 = cols.try_into().expect("terminal width");
     let rows: u16 = rows.try_into().expect("terminal height");
+    let retained = vt
+        .user
+        .map_or(vt.history_rows, crate::terminal::terminal_scrollback_len);
+    let reflow = vt
+        .native
+        .history_reflow(cols, retained)
+        .expect("track Ghostty history reflow");
     if cols == vt.state.cols
         && rows > vt.state.rows
         && ((!vt.state.alternate && vt.state.cursor_y + 1 == vt.state.rows)
@@ -401,6 +408,43 @@ pub fn vterm_set_size(vt: &mut VTerm, rows: i32, cols: i32) {
         vt.native
             .resize(cols, rows)
             .expect("resize Ghostty terminal");
+    }
+    if let Some(reflow) = reflow {
+        // A tracked tail alone cannot describe reflow: already mirrored rows
+        // may split or join, including a line crossing into the active screen.
+        // Return the changed suffix before copying its new physical rows.
+        let history = vt
+            .native
+            .snapshot()
+            .expect("Ghostty resized state")
+            .scrollback_rows;
+        let start = if let Some(start) = reflow.start_row().expect("Ghostty reflow position") {
+            let start = start as usize;
+            if let Some(cb) = vt.callbacks.and_then(|c| c.sb_popline) {
+                let mut cells = vec![VTermScreenCell::default(); vt.state.cols as usize];
+                // A simultaneous height increase can also restore unchanged
+                // rows before the suffix into the active area.
+                for _ in 0..(reflow.rows + start.saturating_sub(history)).min(retained) {
+                    cb(&mut cells, vt.user.as_mut());
+                }
+            }
+            start
+        } else {
+            // Reflow can evict the beginning of the suffix while its old tail
+            // remains tracked. Neither that tail nor the old mirror is usable.
+            if vt.state.alternate
+                && let Some(user) = vt.user
+            {
+                crate::terminal::terminal_clear_primary_scrollback(user);
+            } else if let Some(cb) = vt.callbacks.and_then(|c| c.sb_clear) {
+                cb(vt.user.as_mut());
+            }
+            0
+        };
+        vt.history_rows = start.min(history);
+        vt.native
+            .track_last_history(vt.history_rows)
+            .expect("track unchanged Ghostty history");
     }
     vt.sync();
     vt.dispatch(false);

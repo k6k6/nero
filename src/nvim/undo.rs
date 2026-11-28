@@ -65,6 +65,8 @@ use crate::spell::spell_check_window;
 use crate::state::virtual_active;
 use crate::strings::{format_to_buf, format_to_buf_add, gettext, ngettext};
 use std::ffi::CStr;
+use std::ops::Range;
+use std::sync::Arc;
 
 #[cfg(unix)]
 use crate::event::r#loop::{uv_gid_t, uv_uid_t};
@@ -576,6 +578,85 @@ fn u_entry_info(buf: &FileBuf, uh: usize, entry_idx: usize) -> (Linenr, Linenr, 
         };
         (ue_size, ue_top, resized)
     })
+}
+
+/// Stream the undo hash when a file exists, otherwise retain the normalized input
+/// until automatic undo loading actually needs its hash.
+///
+/// These bytes share storage with the lines inserted by readfile(). Keeping the
+/// input, rather than re-reading the buffer, also preserves the digest if a
+/// callback changes the buffer before undo loading. Adjacent lines share a
+/// range; DOS line endings leave a gap for the discarded LF byte.
+#[derive(Default)]
+pub(crate) struct ReadUndoHash {
+    context: Option<ContextSha256>,
+    blocks: Vec<UndoHashBlock>,
+    last_line: Option<RcCStr>,
+}
+
+struct UndoHashBlock {
+    bytes: Arc<[u8]>,
+    ranges: Vec<Range<usize>>,
+}
+
+impl ReadUndoHash {
+    pub(crate) fn new(buf: &FileBuf) -> Self {
+        Self {
+            // Keep hashing at the existing read/poll boundaries for normal
+            // undo loads. The lookup in u_read_undo_with_hash is authoritative.
+            context: u_get_undo_file_name(buf.ffname_opt().as_deref(), true)
+                .map(|_| ContextSha256::new()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn push_block(&mut self, bytes: Arc<[u8]>, lines: &[(usize, usize)]) {
+        if let Some(ctx) = &mut self.context {
+            for &(start, len) in lines {
+                ctx.update(&bytes[start..start + len + 1]);
+            }
+            return;
+        }
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for &(start, len) in lines {
+            let end = start + len + 1;
+            debug_assert_eq!(bytes[end - 1], 0);
+            if let Some(last) = ranges.last_mut()
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                ranges.push(start..end);
+            }
+        }
+        if !ranges.is_empty() {
+            self.blocks.push(UndoHashBlock { bytes, ranges });
+        }
+    }
+
+    pub(crate) fn set_last_line(&mut self, line: RcCStr) {
+        if let Some(ctx) = &mut self.context {
+            ctx.update(line.to_bytes_with_nul());
+        } else {
+            self.last_line = Some(line);
+        }
+    }
+
+    pub(crate) fn finish(self) -> [u8; UNDO_HASH_SIZE] {
+        if let Some(mut ctx) = self.context {
+            return ctx.finish();
+        }
+        let mut ctx = ContextSha256::new();
+        for UndoHashBlock { bytes, ranges } in self.blocks {
+            for range in ranges {
+                ctx.update(&bytes[range]);
+            }
+        }
+        if let Some(line) = self.last_line {
+            ctx.update(line.to_bytes_with_nul());
+        }
+        ctx.finish()
+    }
 }
 
 /// Compute the hash for a buffer text into `hash[UNDO_HASH_SIZE]`.
@@ -1312,6 +1393,17 @@ fn undo_tree_valid(
 
 /// Loads the undo tree from an undo file.
 pub fn u_read_undo(name: Option<&CStr>, hash: &[u8; UNDO_HASH_SIZE], orig_name: Option<&CStr>) {
+    u_read_undo_with_hash(name, || *hash, orig_name);
+}
+
+/// Resolve and validate the undo file before computing an automatic read's hash.
+/// File lookup stays at the original load point, including files created while
+/// readfile() was polling for input. Explicit :rundo keeps its existing path.
+pub(crate) fn u_read_undo_with_hash(
+    name: Option<&CStr>,
+    hash: impl FnOnce() -> [u8; UNDO_HASH_SIZE],
+    orig_name: Option<&CStr>,
+) {
     #[cfg(not(unix))]
     let _ = orig_name;
     let mut uhp_table: Vec<(UHeader, [i32; 4])> = Vec::new();
@@ -1401,7 +1493,7 @@ pub fn u_read_undo(name: Option<&CStr>, hash: &[u8; UNDO_HASH_SIZE], orig_name: 
                 break 'error;
             }
             let line_count = undo_read_4c(&mut bi) as Linenr;
-            if *hash != read_hash || line_count != curbuf().b_ml.ml_line_count.get() {
+            if hash() != read_hash || line_count != curbuf().b_ml.ml_line_count.get() {
                 if opt_vars().p_verbose.get() > 0 || name.is_some() {
                     if name.is_none() {
                         verbose_enter();
@@ -3145,6 +3237,39 @@ pub fn u_rollback(uc: &mut UndoCheckpoint, buf: &FileBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_invalid_undo_file_does_not_request_the_deferred_hash() {
+        let _editor = crate::main_init::test_editor();
+        let _skip_emsg = msg_state().skip_emsg();
+        let path = std::env::temp_dir().join(format!("nero-undo-nohash-{}", std::process::id(),));
+        let name = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(&path, b"invalid undo file").unwrap();
+        u_read_undo_with_hash(Some(&name), || panic!("invalid header needs no hash"), None);
+        std::fs::remove_file(&path).unwrap();
+        u_read_undo_with_hash(Some(&name), || panic!("missing file needs no hash"), None);
+    }
+
+    #[test]
+    fn deferred_read_hash_preserves_normalized_ranges_and_input_snapshot() {
+        let bytes: Arc<[u8]> = Arc::from(&b"a\0\nb\nc\0\n\0\n"[..]);
+        let mut deferred = ReadUndoHash::default();
+        let mut streaming = ReadUndoHash {
+            context: Some(ContextSha256::new()),
+            ..ReadUndoHash::default()
+        };
+        for hash in [&mut deferred, &mut streaming] {
+            hash.push_block(bytes.clone(), &[(0, 1), (3, 3), (8, 0)]);
+            hash.set_last_line(RcCStr::from_static(c"tail"));
+        }
+        let mut expected = ContextSha256::new();
+        expected.update(b"a\0b\nc\0\0tail\0");
+        let digest = expected.finish();
+        assert_eq!(deferred.finish(), digest);
+        assert_eq!(streaming.finish(), digest);
+        let mut empty = ContextSha256::new();
+        assert_eq!(ReadUndoHash::default().finish(), empty.finish());
+    }
 
     #[test]
     fn equalpos_and_clearpos_helpers_work() {

@@ -678,6 +678,19 @@ pub struct GhosttyTerminal {
     events: Rc<CallbackState>,
 }
 
+/// A history suffix whose physical rows may change during a width resize.
+/// The owned reference follows its first cell through native reflow/pruning.
+pub struct HistoryReflow {
+    pub rows: usize,
+    start: Handle,
+}
+
+impl HistoryReflow {
+    pub fn start_row(&self) -> Result<Option<u32>, Error> {
+        GhosttyTerminal::tracked_history_position(&self.start)
+    }
+}
+
 impl GhosttyTerminal {
     pub fn version() -> String {
         // SAFETY: the library returns a static NUL-terminated version string.
@@ -829,6 +842,98 @@ impl GhosttyTerminal {
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
         check(unsafe { ghostty_terminal_resize(self.terminal.raw(), cols, rows, 1, 1) })
+    }
+
+    /// Find the first retained history row that can change on a width resize.
+    /// Short, unwrapped rows before it need no editor-buffer replacement.
+    pub fn history_reflow(
+        &self,
+        cols: u16,
+        retained: usize,
+    ) -> Result<Option<HistoryReflow>, Error> {
+        // SAFETY: these data keys return the documented dimension/screen types.
+        let old_cols = unsafe { self.get::<u16>(1)? };
+        if cols == old_cols
+            || retained == 0
+            || (self.compat.is_none() && unsafe { self.get::<u32>(6)? } == 1)
+        {
+            return Ok(None);
+        }
+        let rows = self.history_rows()?;
+        let grid_ref = self.compat.map_or(
+            ghostty_terminal_grid_ref as unsafe extern "C" fn(Raw, Point, *mut GridRef) -> i32,
+            |api| api.grid_ref,
+        );
+        for row in rows.saturating_sub(retained)..rows {
+            let point = |x| Point {
+                tag: 3,
+                value: PointValue {
+                    coordinate: Coordinate { x, y: row as u32 },
+                },
+            };
+            let mut grid = GridRef::default();
+            let mut raw_row = 0;
+            let mut changes = false;
+            // SAFETY: all references are local read-only snapshots. No terminal
+            // mutation occurs while querying the row and its in-bounds cells.
+            unsafe {
+                check(grid_ref(self.terminal.raw(), point(0), &mut grid))?;
+                check(ghostty_grid_ref_row(&grid, &mut raw_row))?;
+                check(ghostty_row_get(
+                    raw_row,
+                    1,
+                    (&mut changes as *mut bool).cast(),
+                ))?;
+                if !changes {
+                    check(ghostty_row_get(
+                        raw_row,
+                        2,
+                        (&mut changes as *mut bool).cast(),
+                    ))?;
+                }
+                if !changes {
+                    for col in cols..old_cols {
+                        let mut cell = 0;
+                        check(grid_ref(self.terminal.raw(), point(col), &mut grid))?;
+                        check(ghostty_grid_ref_cell(&grid, &mut cell))?;
+                        check(ghostty_cell_get(
+                            cell,
+                            4,
+                            (&mut changes as *mut bool).cast(),
+                        ))?;
+                        if !changes && col == cols {
+                            // A wide glyph straddling the new right edge has
+                            // no text in its spacer tail, but still reflows.
+                            let mut wide = 0u32;
+                            check(ghostty_cell_get(cell, 3, (&mut wide as *mut u32).cast()))?;
+                            changes = wide == 2;
+                        }
+                        if changes {
+                            break;
+                        }
+                    }
+                }
+            }
+            if changes {
+                let mut raw = ptr::null_mut();
+                let track = self.compat.map_or(
+                    ghostty_terminal_grid_ref_track
+                        as unsafe extern "C" fn(Raw, Point, *mut Raw) -> i32,
+                    |api| api.track,
+                );
+                // SAFETY: this validated point belongs to the live primary
+                // screen. The returned allocation has one RAII owner.
+                check(unsafe { track(self.terminal.raw(), point(0), &mut raw) })?;
+                return Ok(Some(HistoryReflow {
+                    rows: rows - row,
+                    start: Handle {
+                        ptr: NonNull::new(raw).ok_or(Error(-1))?,
+                        free: ghostty_tracked_grid_ref_free,
+                    },
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Grow a primary screen at the same width, restoring at most `pull_rows`
@@ -1706,6 +1811,36 @@ mod tests {
         }));
         drop(terminal);
         assert_eq!(cell.text, vec!['x' as u32]);
+    }
+
+    #[test]
+    fn history_reflow_tracks_changed_suffix_and_releases_invalidated_references() {
+        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
+        terminal.write(b"one\r\nabcdefghijklmnopqrstuvwx\r\nx\r\ny\r\n> ");
+        let reflow = terminal.history_reflow(6, 100).unwrap().unwrap();
+        assert_eq!(reflow.rows, 1);
+        assert_eq!(reflow.start_row().unwrap(), Some(1));
+        terminal.resize(6, 4).unwrap();
+        assert_eq!(reflow.start_row().unwrap(), Some(1));
+        assert_eq!(terminal.snapshot().unwrap().scrollback_rows, 4);
+        terminal.reset();
+        assert_eq!(reflow.start_row().unwrap(), None);
+        drop(terminal);
+        assert_eq!(reflow.start_row().unwrap(), None);
+    }
+
+    #[test]
+    fn history_reflow_detects_a_wide_tail_but_keeps_short_rows() {
+        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
+        terminal.write("one\r\nabcd界\r\nx\r\ny\r\nz\r\n> ".as_bytes());
+        assert!(terminal.history_reflow(12, 100).unwrap().is_none());
+        assert!(terminal.history_reflow(6, 100).unwrap().is_none());
+        assert!(terminal.history_reflow(5, 0).unwrap().is_none());
+        let reflow = terminal.history_reflow(5, 100).unwrap().unwrap();
+        assert_eq!(reflow.rows, 1);
+        assert_eq!(reflow.start_row().unwrap(), Some(1));
+        terminal.resize(5, 4).unwrap();
+        assert_eq!(terminal.cell(2, 0, true).unwrap().text, vec!['界' as u32]);
     }
 
     #[test]

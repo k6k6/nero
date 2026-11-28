@@ -333,16 +333,43 @@ output also clears Nero's history before new rows are copied. This fixes the
 previous loss of editor history when output crosses the native 100,000-row
 limit; the editor continues to enforce its own exact `'scrollback'` value.
 
-Width changes no longer unconditionally clear and rebuild editor history,
-preserving short lines and their extmarks when no wrapping changes. For
-same-width growth with the cursor on the bottom row, the adapter restores only
-rows still retained by Nero, then adds blank space. Native rows already evicted
-by the editor cannot reappear through that path. Any intermediate resize hides
-its mode 2048 size report; only the requested final size is reported.
+Before a width change, the adapter finds the first retained history row that
+can split or join and tracks its first cell through native reflow. It replaces
+that history suffix with the new physical rows, including lines that cross
+into the active screen, rather than appending them to the old wrapping. Short,
+unwrapped rows before the suffix retain their buffer positions and extmarks.
+The scan includes wide-character tails at the new right edge. If native page
+pruning discards the tracked start, the mirror is rebuilt using the existing
+primary-history clear path. With the compatibility extension, this also works
+while the alternate screen is displayed.
 
-These changes do not establish general resize or reflow compatibility. Wrapped
-lines after width changes, growth with other cursor positions, and alternate
-screens still require separate work.
+For same-width growth with the cursor on the bottom row, the adapter restores
+only rows still retained by Nero, then adds blank space. Native rows already
+evicted by the editor cannot reappear through that path. Any intermediate
+resize hides its mode 2048 size report; only the requested final size is reported.
+
+`ghostty_reflow_spec.lua` covers repeated narrowing/widening, hard line breaks,
+history crossing the active boundary, wide and combining characters, colors,
+retained history limits, pending output, simultaneous width/height changes,
+and primary history during alternate-screen use. The last case requires the
+compatibility extension's primary-history APIs. These checks validate the
+Ghostty mirror, not complete libvterm resize equivalence.
+
+Linux validation on 2026-11-28 passed all 145 release cases across the dedicated
+Ghostty, history, compatibility-patch, reflow, window, scrollback and alternate
+screen suites. Seven of the eight new functional cases fail against the
+preserved pre-change release. With the system's unpatched libghostty-vt 1.0.2,
+25 release cases passed and the alternate-screen reflow case was skipped for
+missing primary-history APIs. All 19 Ghostty Rust tests passed with both
+libraries; Ghostty Clippy and Rust/Lua formatting passed. Windows was not tested.
+
+Re-exporting reflowed history adds work to width changes. In a local release
+probe with 10,000 retained rows, height 24, and widths 80 -> 79 -> 40 -> 120 -> 80,
+three-run median resize calls took 2.7–12.3 ms for short lines and 28.3–56.8 ms
+for wrapped 100-column lines. The preserved binary took 2.5–3.0 ms and 1.2–2.5 ms
+respectively, while leaving its wrapped history incorrect. These timings cover
+the synchronous resize and history callbacks, excluding the later buffer/UI
+refresh, and establish a correctness cost rather than a speed improvement.
 
 ## Compatibility work still required
 
@@ -350,10 +377,10 @@ screens still require separate work.
   adjusts buffer marks and `TermRequest` coordinates when lines disappear.
   Ghostty owns its history and prunes at page granularity; its line limit is
   approximate. Native pruning and the tested ED 3/resize paths are now
-  synchronized with editor history. Width reflow, cursor-dependent growth,
-  and alternate-screen resizing still need comparison with Nero's behavior;
+  synchronized with editor history. General libvterm reflow equivalence,
+  cursor-dependent growth, and alternate-screen resizing still need comparison;
   the optional external patch fixes the tested alternate-screen height shrink;
-  general width reflow remains unverified.
+  primary-history width reflow during alternate-screen use requires that patch.
 - **Control sequences:** Ghostty recognizes protocols that the existing
   backend forwards to `TermRequest`. Its unknown-sequence callback does not
   report recognized OSC or arbitrary DCS. Sequence boundaries, cancellation,

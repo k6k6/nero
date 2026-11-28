@@ -98,14 +98,13 @@ use crate::path::{
     path_is_absolute, path_shorten_fname, path_tail, path_with_url, vim_full_name, vim_ispathsep,
 };
 use crate::regexp::{RE_MAGIC, Regmatch, Regprog, vim_regcomp, vim_regexec};
-use crate::sha256::ContextSha256;
 use crate::shada::check_marks_read;
 use crate::state::{MODE_CMDLINE, MODE_NORMAL_BUSY};
 use crate::strings::{format_to_buf, ngettext, tr};
 use crate::ui::{ui_flush, ui_has};
 use crate::undo::{
-    buf_is_changed_fn, u_clearallandblockfree, u_clearline, u_compute_hash, u_find_first_changed,
-    u_read_undo, u_savecommon, u_sync, u_unchanged, u_write_undo,
+    ReadUndoHash, buf_is_changed_fn, u_clearallandblockfree, u_clearline, u_compute_hash,
+    u_find_first_changed, u_read_undo_with_hash, u_savecommon, u_sync, u_unchanged, u_write_undo,
 };
 use std::ffi::{CStr, c_void};
 use std::ptr;
@@ -407,13 +406,13 @@ pub fn readfile(
         let mut lnum = from;
         let mut ptr_idx: usize = 0;
         let mut buffer_vec: Vec<u8> = Vec::new();
+        let mut pending_lines: Vec<(usize, usize)> = Vec::new();
         let mut line_start_idx: usize = 0;
         let mut size: isize = 0;
         let mut p_idx: usize;
         let mut filesize: Off = 0;
         let mut skip_read = false;
-        let mut sha_ctx = ContextSha256::new();
-        let mut read_undo_file = false;
+        let mut read_undo_hash: Option<ReadUndoHash> = None;
         let mut split: i32 = 0;
         let mut error = false;
         let mut ff_error: i32 = EOL_UNKNOWN;
@@ -1131,7 +1130,7 @@ pub fn readfile(
                     skip_count = lines_to_skip;
                     read_count = lines_to_read;
                     conv_restlen = 0;
-                    read_undo_file = newfile
+                    let read_undo_file = newfile
                         && (flags & READ_KEEP_UNDO) == 0
                         && curbuf().b_ffname.get().is_some()
                         && curbuf().b_p_udf.get()
@@ -1139,13 +1138,12 @@ pub fn readfile(
                         && !read_fifo
                         && !read_stdin
                         && !read_buffer;
-                    if read_undo_file {
-                        sha_ctx = ContextSha256::new();
-                    }
+                    read_undo_hash = read_undo_file.then(|| ReadUndoHash::new(&curbuf()));
                 }
 
                 while !error && !input_state().got_int.get() {
-                    let mut pending_lines: Vec<(Linenr, usize, usize)> = Vec::new();
+                    pending_lines.clear();
+                    let batch_lnum = lnum;
                     {
                         if !skip_read {
                             size = (0x10000 + linerest).min(0x100000);
@@ -1633,10 +1631,16 @@ pub fn readfile(
                             buffer_vec.copy_within(0..lr, line_start_idx);
                             size = ((ptr_idx + (real_size as usize)) - dest_idx) as isize;
                             ptr_idx = dest_idx;
-                        } else if !curbuf().b_p_bin.get() {
+                        } else if !curbuf().b_p_bin.get()
+                            && let Err(utf8_error) =
+                                std::str::from_utf8(&buffer_vec[ptr_idx..ptr_idx + size as usize])
+                        {
+                            // Complete, valid UTF-8 needs no per-character handling.
+                            // Keep Vim's decoding, retry and bad-byte policies for
+                            // everything else, including characters split across reads.
                             let mut incomplete_tail = false;
 
-                            p_idx = ptr_idx;
+                            p_idx = ptr_idx + utf8_error.valid_up_to();
                             loop {
                                 {
                                     let ascii_end = ptr_idx + (size as usize);
@@ -1814,13 +1818,7 @@ pub fn readfile(
                                 if skip_count == 0 {
                                     buffer_vec[ptr_idx] = 0;
                                     let len = ((ptr_idx - line_start_idx) + 1) as Colnr;
-                                    pending_lines.push((lnum, line_start_idx, (len as usize) - 1));
-                                    if read_undo_file && len > 0 {
-                                        sha_ctx.update(
-                                            &buffer_vec
-                                                [line_start_idx..line_start_idx + (len as usize)],
-                                        );
-                                    }
+                                    pending_lines.push((line_start_idx, (len as usize) - 1));
                                     lnum += 1;
                                     read_count -= 1;
                                     if read_count == 0 {
@@ -1869,13 +1867,7 @@ pub fn readfile(
                                         ff_error = EOL_DOS;
                                     }
                                 }
-                                pending_lines.push((lnum, line_start_idx, (len as usize) - 1));
-                                if read_undo_file && len > 0 {
-                                    sha_ctx.update(
-                                        &buffer_vec
-                                            [line_start_idx..line_start_idx + (len as usize)],
-                                    );
-                                }
+                                pending_lines.push((line_start_idx, (len as usize) - 1));
                                 lnum += 1;
                                 read_count -= 1;
                                 if read_count == 0 {
@@ -1893,29 +1885,20 @@ pub fn readfile(
                     }
                     linerest = (ptr_idx as isize) - (line_start_idx as isize);
 
-                    if !pending_lines.is_empty() {
-                        let shared_buf_len = pending_lines
-                            .iter()
-                            .map(|(_, start, len)| *start + *len + 1)
-                            .max()
-                            .expect("pending lines have a maximum end offset");
+                    if let Some(&(start, len)) = pending_lines.last() {
+                        let shared_buf_len = start + len + 1;
                         let shared_buf =
                             std::sync::Arc::<[u8]>::from(&buffer_vec[..shared_buf_len]);
-                        for (line_lnum, start, len) in pending_lines {
-                            let text = crate::option_vars::RcCStr::from_shared_buf(
-                                shared_buf.clone(),
-                                start,
-                                len,
-                            );
-                            if !crate::memline::ml_append_buf_cstr(
-                                &curbuf(),
-                                line_lnum,
-                                text,
-                                newfile,
-                            ) {
-                                error = true;
-                                break;
-                            }
+                        if let Some(hash) = &mut read_undo_hash {
+                            hash.push_block(shared_buf.clone(), &pending_lines);
+                        }
+                        if !crate::memline::ml_append_buf_shared(
+                            &curbuf(),
+                            batch_lnum,
+                            shared_buf,
+                            &pending_lines,
+                        ) {
+                            error = true;
                         }
                     }
 
@@ -1979,9 +1962,8 @@ pub fn readfile(
                 if !ml_append(lnum, &buffer_vec[line_start_idx..=ptr_idx], len, newfile) {
                     error = true;
                 } else {
-                    if read_undo_file && len > 0 {
-                        sha_ctx
-                            .update(&buffer_vec[line_start_idx..line_start_idx + (len as usize)]);
+                    if let Some(hash) = &mut read_undo_hash {
+                        hash.set_last_line(crate::memline::ml_get_buf_shared(&curbuf(), lnum + 1));
                     }
                     lnum += 1;
                     read_no_eol_lnum = lnum;
@@ -2257,10 +2239,8 @@ pub fn readfile(
                 u_find_first_changed();
             }
 
-            if read_undo_file {
-                let mut hash: [u8; UNDO_HASH_SIZE] = [0; UNDO_HASH_SIZE];
-                sha_ctx.finish_into(&mut hash);
-                u_read_undo(None, &hash, fname);
+            if let Some(hash) = read_undo_hash {
+                u_read_undo_with_hash(None, || hash.finish(), fname);
             }
 
             if !read_stdin && !read_fifo && (!read_buffer || sfname.is_some()) {

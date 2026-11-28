@@ -543,6 +543,77 @@ mod chunks {
             Ok(())
         }
 
+        /// Insert consecutive lines, packing whole chunks when reading at the end
+        /// or immediately before the final line retained by the file reader.
+        pub(super) fn insert_many_after(
+            &mut self,
+            lnum: Linenr,
+            entries: impl ExactSizeIterator<Item = LineEntry>,
+        ) -> bool {
+            if !(0..=self.line_count).contains(&lnum) {
+                return false;
+            }
+            if entries.len() == 0 {
+                return true;
+            }
+            if lnum < self.line_count - 1 {
+                for (i, entry) in entries.enumerate() {
+                    assert!(self.insert_after(lnum + i as Linenr, entry).is_ok());
+                }
+                return true;
+            }
+
+            // Keep the complete trailing entry, including its mark. No lookups or
+            // callbacks can observe its temporary removal while the batch is packed.
+            let tail = if lnum < self.line_count {
+                self.list.last_mut().and_then(|ch| ch.lines.pop())
+            } else {
+                None
+            };
+            let removed = Count::new(
+                i32::from(tail.is_some()),
+                tail.as_ref().map_or(0, LineEntry::size),
+            );
+            let mut entries = entries.chain(tail);
+            if let Some(last) = self.list.len().checked_sub(1) {
+                let ch = &mut self.list[last];
+                let old_len = ch.lines.len();
+                // A full final chunk replaces its old trailing entry before
+                // placing the remaining lines and that trailing entry in new chunks.
+                let room = (MLCS_MINL as usize)
+                    .saturating_sub(old_len)
+                    .max(removed.lines as usize);
+                ch.lines.extend(entries.by_ref().take(room));
+                let added_size = ch.lines[old_len..].iter().map(LineEntry::size).sum::<i32>();
+                let delta = Count::new(
+                    ch.lines.len() as Linenr - old_len as Linenr - removed.lines,
+                    added_size - removed.bytes as i32,
+                );
+                if ch.lines.len() != old_len || removed.lines != 0 {
+                    ch.totalsize += delta.bytes as i32;
+                    ch.swap_blocks.clear();
+                    self.count(last, delta);
+                }
+            }
+            while let Some(entry) = entries.next() {
+                self.push_chunk(entry);
+                let last = self.list.len() - 1;
+                let ch = &mut self.list[last];
+                ch.lines
+                    .extend(entries.by_ref().take(MLCS_MINL as usize - 1));
+                let added_size = ch.lines[1..].iter().map(LineEntry::size).sum::<i32>();
+                ch.totalsize += added_size;
+                let added = ch.line_count() - 1;
+                self.count(last, Count::new(added, added_size));
+            }
+            let last = self.list.len() - 1;
+            self.cur.set(ChunkStart {
+                chunk: last,
+                first: self.line_count + 1 - self.list[last].line_count(),
+            });
+            true
+        }
+
         /// Adds a chunk holding `entry` after the last chunk.
         fn push_chunk(&mut self, entry: LineEntry) {
             let first = self.line_count() + 1;
@@ -945,6 +1016,51 @@ mod chunks {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn batches_preserve_line_and_byte_lookups() {
+            let mut chunks = Chunks::with_line(LineEntry::new(RcCStr::from_static(c"tail"), true));
+            let mut model = vec![("tail".to_owned(), true)];
+            let mut rng = Rng(0x6a09_e667);
+            for batch in 0..80 {
+                let after = match batch % 4 {
+                    0 => model.len() - 1,
+                    1 => model.len(),
+                    2 => 0,
+                    _ => rng.below(model.len() + 1),
+                };
+                let count = [0, 1, 399, 400, 401, 17][batch % 6];
+                let added: Vec<_> = (0..count)
+                    .map(|i| (format!("batch {batch} line {i}"), i % 7 == 0))
+                    .collect();
+                let entries = added.iter().map(|(text, marked)| {
+                    LineEntry::new(RcCStr::from_bytes(text.as_bytes()), *marked)
+                });
+                assert!(chunks.insert_many_after(after as Linenr, entries));
+                model.splice(after..after, added);
+                assert_matches(&chunks, &model, &mut rng);
+            }
+            assert!(!chunks.insert_many_after(-1, std::iter::empty()));
+            assert!(!chunks.insert_many_after(chunks.line_count() + 1, std::iter::empty()));
+            assert_matches(&chunks, &model, &mut rng);
+        }
+
+        #[test]
+        fn file_read_batches_keep_capacity_bounded() {
+            let mut chunks = Chunks::with_line(LineEntry::new(RcCStr::from_static(c"tail"), true));
+            for count in [399, 1, 400, 401, 17, 1001] {
+                let after = chunks.line_count() - 1;
+                assert!(chunks.insert_many_after(after, (0..count).map(|_| entry("line"))));
+                chunks.assert_invariants();
+                let tail = chunks.line(chunks.line_count()).unwrap();
+                assert_eq!(tail.text().to_bytes(), b"tail");
+                assert!(tail.marked);
+            }
+            chunks.remove(chunks.line_count()).unwrap();
+            chunks.assert_invariants();
+            let capacity: usize = chunks.list.iter().map(|ch| ch.lines.capacity()).sum();
+            assert!(capacity <= chunks.line_count() as usize + MLCS_MINL as usize);
         }
 
         #[test]
@@ -3791,6 +3907,54 @@ pub fn ml_append_buf_cstr(
     ml_append_cstr_int(buf, lnum, text, if newfile { ML_APPEND_NEW } else { 0 })
 }
 
+/// Append the file reader's NUL-terminated lines from one shared input block.
+/// Each pair is a byte offset and text length, excluding the terminating NUL.
+/// No callbacks run between these insertions, so editor metadata is updated once.
+pub(crate) fn ml_append_buf_shared(
+    buf: &FileBuf,
+    lnum: Linenr,
+    block: std::sync::Arc<[u8]>,
+    lines: &[(usize, usize)],
+) -> bool {
+    let old_line_count = buf.b_ml.ml_line_count.get();
+    if lnum < 0 || lnum > old_line_count || buf.b_ml.ml_mfp.borrow().is_none() {
+        return false;
+    }
+    if lines.is_empty() {
+        return true;
+    }
+    if buf.b_ml.ml_line_lnum.get() != 0 {
+        ml_flush_line(buf, false);
+    }
+
+    {
+        let mut chunks = buf.b_ml.ml_chunks.borrow_mut();
+        let entries = lines.iter().map(|&(start, len)| {
+            let text = crate::option_vars::RcCStr::from_shared_buf(block.clone(), start, len);
+            LineEntry::new(text, false)
+        });
+        assert!(
+            chunks.insert_many_after(lnum, entries),
+            "validated insertion point"
+        );
+        buf.b_ml.ml_usedchunks.set(chunks.len() as i32);
+    }
+    ml_st(|st| {
+        if st.lowest_marked.get() != 0 && st.lowest_marked.get() > lnum {
+            st.lowest_marked.set(lnum + 1);
+        }
+    });
+    buf.b_ml.ml_flags.set(buf.b_ml.ml_flags.get() & !ML_EMPTY);
+    if buf.b_prev_line_count.get() == 0 {
+        buf.b_prev_line_count.set(old_line_count);
+    }
+    buf.b_ml
+        .ml_line_count
+        .set(old_line_count + lines.len() as Linenr);
+    buf.b_ml.mark_swap_dirty();
+    true
+}
+
 pub fn ml_add_deleted_len_buf(buf: &FileBuf, bytes: &[u8]) {
     if edit_state().inhibit_delete_count.get() != 0 {
         return;
@@ -5375,6 +5539,75 @@ mod tests {
         let chunks = buf.b_ml.ml_chunks.borrow();
         chunks.assert_invariants();
         assert_eq!(chunks.line_count(), buf.b_ml.ml_line_count.get());
+    }
+
+    #[test]
+    fn shared_read_batches_preserve_counts_marks_and_swap_state() {
+        let _editor = crate::main_init::test_editor();
+        let buf = FileBuf::new_rc();
+        buf.b_p_swf.set(false);
+        assert!(ml_open(&buf));
+        assert!(ml_replace_buf_cstr(
+            &buf,
+            1,
+            crate::option_vars::RcCStr::from_static(c"marked tail"),
+        ));
+        buf.b_ml.ml_chunks.borrow_mut().line_mut(1).unwrap().marked = true;
+        buf.b_prev_line_count.set(0);
+
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for count in [399, 1, 400, 823] {
+            let before = expected.len() as Linenr;
+            // Build the lookup index and swap snapshots before changing them.
+            let expected_bytes: i64 = expected.iter().map(|s| s.len() as i64 + 1).sum();
+            assert_eq!(
+                i64::from(ml_find_line_or_offset(&buf, before + 1, None, true)),
+                expected_bytes,
+            );
+            ml_sync_swap_blocks(&buf);
+            assert!(!buf.b_ml.ml_swap_dirty.get());
+            ml_st(|st| st.lowest_marked.set(before + 1));
+
+            let mut bytes = Vec::new();
+            let mut lines = Vec::new();
+            for i in 0..count {
+                let text = if i % 7 == 0 {
+                    Vec::new()
+                } else {
+                    format!("batch {before} line {i}").into_bytes()
+                };
+                lines.push((bytes.len(), text.len()));
+                bytes.extend_from_slice(&text);
+                bytes.push(0);
+                expected.push(text);
+            }
+            assert!(ml_append_buf_shared(&buf, before, bytes.into(), &lines));
+            assert_chunk_invariants(&buf);
+            assert_eq!(buf.b_ml.ml_line_count.get(), expected.len() as Linenr + 1);
+            assert_eq!(buf.b_prev_line_count.get(), 1);
+            assert!(buf.b_ml.ml_swap_dirty.get());
+            assert_eq!(ml_st(|st| st.lowest_marked.get()), before + 1);
+            let chunks = buf.b_ml.ml_chunks.borrow();
+            for (i, text) in expected.iter().enumerate() {
+                let line = chunks.line(i as Linenr + 1).unwrap();
+                assert_eq!(line.text().to_bytes(), text);
+                assert!(!line.marked);
+            }
+            let tail = chunks.line(expected.len() as Linenr + 1).unwrap();
+            assert_eq!(tail.text().to_bytes(), b"marked tail");
+            assert!(tail.marked);
+        }
+
+        let count = buf.b_ml.ml_line_count.get();
+        let block = std::sync::Arc::<[u8]>::from(&b"rejected\0"[..]);
+        assert!(!ml_append_buf_shared(&buf, -1, block.clone(), &[(0, 8)]));
+        assert!(!ml_append_buf_shared(&buf, count + 1, block, &[(0, 8)]));
+        ml_sync_swap_blocks(&buf);
+        assert!(ml_append_buf_shared(&buf, count, [].into(), &[]));
+        assert_eq!(buf.b_ml.ml_line_count.get(), count);
+        assert!(!buf.b_ml.ml_swap_dirty.get());
+        assert_chunk_invariants(&buf);
+        ml_close(&buf, 1);
     }
 
     #[test]

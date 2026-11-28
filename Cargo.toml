@@ -55,6 +55,9 @@ vendor-bit = []
 # Opt-in terminal backend linked against an externally installed libghostty-vt.
 ghostty-vt = []
 
+[dependencies]
+sha2 = { version = "0.11.1", default-features = false }
+
 [profile.dev]
 codegen-units = 256
 # Without optimization every temporary gets its own stack slot: a nested Vimscript
