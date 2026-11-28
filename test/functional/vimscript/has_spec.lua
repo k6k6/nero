@@ -158,6 +158,6 @@ describe('has()', function()
 
     eq(1, fn.has('patch-9.2.1337'))
     eq(1, fn.has('patch-9.2.1368'))
-    eq(0, fn.has('patch-9.2.1367'))
+    eq(0, fn.has('patch-9.2.1366'))
   end)
 end)

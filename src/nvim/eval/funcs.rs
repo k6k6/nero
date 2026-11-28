@@ -759,6 +759,7 @@ const INTERNAL_FUNC_NAME_MAP: &[(&[u8], i32)] = &[
     (b"nvim__set_restart_on_crash", 637),
     (b"nvim__stats", 326),
     (b"nvim__unpack", 379),
+    (b"nvim__win_is_bottom", 642),
     (b"nvim_buf_add_highlight", 616),
     (b"nvim_buf_attach", 482),
     (b"nvim_buf_clear_highlight", 630),
@@ -8466,7 +8467,7 @@ macro_rules! viml_fn {
     ($f:ident) => {{ Some($f) }};
 }
 
-static FUNCTIONS: [EvalFuncDef; 643] = [
+static FUNCTIONS: [EvalFuncDef; 644] = [
     EvalFuncDef {
         name: Some(c"id"),
         min_argc: 1,
@@ -14244,6 +14245,15 @@ static FUNCTIONS: [EvalFuncDef; 643] = [
         fast: false,
         func: viml_fn!(api_wrapper),
         data: EvalFuncData::ApiHandler(&crate::api::private::dispatch::METHOD_HANDLERS[282]),
+    },
+    EvalFuncDef {
+        name: Some(c"nvim__win_is_bottom"),
+        min_argc: 1,
+        max_argc: 1,
+        base_arg: BASE_NONE,
+        fast: false,
+        func: viml_fn!(api_wrapper),
+        data: EvalFuncData::ApiHandler(&crate::api::private::dispatch::METHOD_HANDLERS[283]),
     },
     EvalFuncDef {
         name: None,

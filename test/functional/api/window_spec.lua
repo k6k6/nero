@@ -699,6 +699,26 @@ describe('API/win', function()
     end)
   end)
 
+  it('nvim__win_is_bottom', function()
+    command('split | vsplit')
+    api.nvim_open_win(0, false, { relative = 'editor', row = 0, col = 0, width = 1, height = 1 })
+    command('tabnew')
+    -- Top-left, top-right, bottom, float; window in tabpage 2.
+    local wins = api.nvim_list_wins()
+    local expected = { false, false, true, false, true }
+    for laststatus = 0, 4 do
+      command('set laststatus=' .. laststatus)
+      eq(expected, vim.tbl_map(api.nvim__win_is_bottom, wins))
+      eq(
+        expected,
+        exec_lua(function(windows)
+          return vim.tbl_map(vim.api.nvim__win_is_bottom, windows)
+        end, wins)
+      )
+      eq(expected, vim.tbl_map(fn.nvim__win_is_bottom, wins))
+    end
+  end)
+
   describe('close', function()
     it('can close current window', function()
       local oldwin = api.nvim_get_current_win()

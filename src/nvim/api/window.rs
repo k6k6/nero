@@ -270,6 +270,15 @@ pub fn nvim_win_is_valid(win: Window) -> Boolean {
     find_window_by_handle(win).is_ok()
 }
 
+/// Gets `win_is_bottom()`.
+///
+/// @nodoc
+// DLLEXPORT Boolean nvim__win_is_bottom(Window win, Error *err);
+pub fn nvim_win_is_bottom(win: Window) -> Result<Boolean, Error> {
+    let w = find_window_by_handle(win)?;
+    Ok(crate::window::win_is_bottom(&w))
+}
+
 /// Closes the window and hides the buffer it contains (like |:hide| with a |window-ID|; unrelated
 /// to the `hide` flag of |nvim_open_win()|, |nvim_win_get_config()|).
 ///

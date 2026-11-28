@@ -2479,10 +2479,11 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
                             tb_mlen = (tb_full_slice.len() - tmp_tb_iter.len()) as i32;
                         }
 
+                        // Full match: mlen == keylen.
+                        // Partial match: tb_mlen == tb_len.
                         keylen = cand.m_keylen;
                         if mlen == keylen
-                            || (mlen == input_state().typebuf.tb_len.get()
-                                && input_state().typebuf.tb_len.get() < keylen)
+                            || (tb_mlen == input_state().typebuf.tb_len.get() && mlen < keylen)
                         {
                             let noremap_slice = input_state().typebuf.tb_noremap.borrow()
                                 [tb_off..tb_off + mlen as usize]

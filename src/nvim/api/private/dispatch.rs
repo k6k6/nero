@@ -94,8 +94,8 @@ use crate::api::window::{
     KeyDictWinResize, KeyDictWinTextHeight, nvim_win_call, nvim_win_close, nvim_win_del_var,
     nvim_win_get_buf, nvim_win_get_cursor, nvim_win_get_height, nvim_win_get_number,
     nvim_win_get_position, nvim_win_get_tabpage, nvim_win_get_var, nvim_win_get_width,
-    nvim_win_hide, nvim_win_is_valid, nvim_win_resize, nvim_win_set_buf, nvim_win_set_cursor,
-    nvim_win_set_hl_ns, nvim_win_set_var, nvim_win_text_height,
+    nvim_win_hide, nvim_win_is_bottom, nvim_win_is_valid, nvim_win_resize, nvim_win_set_buf,
+    nvim_win_set_cursor, nvim_win_set_hl_ns, nvim_win_set_var, nvim_win_text_height,
 };
 use crate::ex_getln::{get_text_locked_msg, text_locked};
 use crate::highlight::{KeyDictHighlight, KeyDictHighlightCterm};
@@ -9990,6 +9990,28 @@ pub fn handle_nvim_win_get_number(channel_id: u64, args: Array) -> Result<Object
     Ok(integer_obj(rv))
 }
 
+pub fn handle_nvim_win_is_bottom(channel_id: u64, args: Array) -> Result<Object, Error> {
+    dlog_internal_call(
+        channel_id,
+        c"handle_nvim__win_is_bottom",
+        c"API: vim -> nvim__win_is_bottom",
+    );
+    if args.size != 1 {
+        return Err(api_error!(
+            ErrorType::ErrorTypeException,
+            c"Wrong number of arguments: expecting 1 but got %zu",
+            args.size
+        ));
+    }
+    let arg_1: Window = extract_handle(
+        args[0].clone(),
+        ObjectType::ObjectTypeWindow,
+        c"Wrong type for argument 1 when calling nvim__win_is_bottom, expecting Window",
+    )?;
+    let rv = nvim_win_is_bottom(arg_1)?;
+    Ok(boolean_obj(rv))
+}
+
 pub fn handle_nvim_win_is_valid(channel_id: u64, args: Array) -> Result<Object, Error> {
     dlog_internal_call(
         channel_id,
@@ -10166,7 +10188,7 @@ macro_rules! rpc_fn {
     ($f:ident) => {{ Some($f) }};
 }
 
-pub static METHOD_HANDLERS: [MsgpackRpcRequestHandler; 283] = [
+pub static METHOD_HANDLERS: [MsgpackRpcRequestHandler; 284] = [
     MsgpackRpcRequestHandler {
         name: c"redraw",
         r#fn: rpc_fn!(handle_ui_client_redraw),
@@ -11865,6 +11887,12 @@ pub static METHOD_HANDLERS: [MsgpackRpcRequestHandler; 283] = [
         fast: false,
         ret_alloc: false,
     },
+    MsgpackRpcRequestHandler {
+        name: c"nvim__win_is_bottom",
+        r#fn: rpc_fn!(handle_nvim_win_is_bottom),
+        fast: false,
+        ret_alloc: false,
+    },
 ];
 
 pub fn msgpack_rpc_get_handler_for_hash(key: &[u8]) -> Option<usize> {
@@ -12152,6 +12180,7 @@ pub fn msgpack_rpc_get_handler_for_hash(key: &[u8]) -> Option<usize> {
         b"nvim_select_popupmenu_item" => Some(280),
         b"nvim__invalidate_glyph_cache" => Some(281),
         b"nvim_buf_create_user_command" => Some(282),
+        b"nvim__win_is_bottom" => Some(283),
         _ => None,
     }
 }
@@ -19960,6 +19989,41 @@ extern "C-unwind" fn nlua_api_nvim_win_get_number(lstate: *mut lua_State) -> i32
     nlua_finish_api_call(lstate, err, err_param, 1)
 }
 
+extern "C-unwind" fn nlua_api_nvim_win_is_bottom(lstate: *mut lua_State) -> i32 {
+    let mut err = Error::new();
+    let mut err_param: Option<&'static std::ffi::CStr> = None;
+    let arg1: Window;
+    'exit_0: {
+        if nlua_gettop(lstate) != 1 {
+            err = api_error_str(ErrorType::ErrorTypeValidation, c"Expected 1 argument");
+            break 'exit_0;
+        }
+        if !nlua_is_deferred_safe() {
+            return nlua_fast_api_disabled_error(lstate, c"nvim__win_is_bottom");
+        }
+        arg1 = match nlua_pop_Window(lstate) {
+            Ok(v) => v,
+            Err(e) => {
+                err = e;
+                err_param = Some(c"win");
+                break 'exit_0;
+            }
+        };
+        let save_active_lstate = active_lstate();
+        set_active_lstate(lstate);
+        match nvim_win_is_bottom(arg1) {
+            Ok(ret) => nlua_push_boolean(
+                lstate,
+                ret,
+                K_NLUA_PUSH_SPECIAL_CONST | K_NLUA_PUSH_FREE_REFS_CONST,
+            ),
+            Err(e) => err = e,
+        }
+        set_active_lstate(save_active_lstate);
+    }
+    nlua_finish_api_call(lstate, err, err_param, 1)
+}
+
 extern "C-unwind" fn nlua_api_nvim_win_is_valid(lstate: *mut lua_State) -> i32 {
     let mut err = Error::new();
     let mut err_param: Option<&'static std::ffi::CStr> = None;
@@ -20495,6 +20559,7 @@ pub extern "C-unwind" fn nlua_add_api_functions(lstate: *mut lua_State) {
         (c"nvim_win_get_tabpage", nlua_api_nvim_win_get_tabpage),
         (c"nvim_win_get_number", nlua_api_nvim_win_get_number),
         (c"nvim_win_is_valid", nlua_api_nvim_win_is_valid),
+        (c"nvim__win_is_bottom", nlua_api_nvim_win_is_bottom),
         (c"nvim_win_hide", nlua_api_nvim_win_hide),
         (c"nvim_win_close", nlua_api_nvim_win_close),
         (c"nvim_win_call", nlua_api_nvim_win_call),
