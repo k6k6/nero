@@ -94,7 +94,11 @@ describe("preserve and (R)ecover with custom 'directory'", function()
 
     local swappath2 = eval('g:swapname')
 
-    expect(expected_text or 'sometext')
+    if type(expected_text) == 'function' then
+      expected_text()
+    else
+      expect(expected_text or 'sometext')
+    end
     -- swapfile from session 1 should end in .swp
     eq(testfile .. '.swp', string.match(swappath1, '[^%%]+$'))
     -- swapfile from session 2 should end in .swo
@@ -131,6 +135,39 @@ describe("preserve and (R)ecover with custom 'directory'", function()
     neq(nil, uv.fs_stat(swappath1))
     eq(0, vim.uv.kill(eval('getpid()'), 'sigkill'))
     test_recover(swappath1, 'updatedtext')
+  end)
+
+  it('recovers multiple write batches, long lines and edits after swap toggles', function()
+    local swappath1 = setup_swapname()
+    n.exec_lua([[
+      local lines = {}
+      for i = 1, 6000 do
+        lines[i] = i % 17 == 0 and '' or (tostring(i) .. string.rep('abc', 1000))
+      end
+      lines[399] = 'before\0after'
+      lines[400] = string.rep('long line', 140000) -- larger than one write batch
+      vim.api.nvim_buf_set_lines(0, 0, -1, true, lines)
+    ]])
+    command('preserve')
+    command('set noswapfile')
+    command('set swapfile')
+    command('preserve')
+    -- Replace and delete across chunk boundaries, retaining other clean pages.
+    api.nvim_buf_set_lines(0, 795, 805, true, { 'changed', 'with\0nul', '' })
+    command('preserve')
+    local digest = n.exec_lua([[
+      return vim.fn.sha256(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), '\n'))
+    ]])
+    eq(0, uv.kill(eval('getpid()'), 'sigkill'))
+    test_recover(swappath1, function()
+      eq(5993, api.nvim_buf_line_count(0))
+      eq(
+        digest,
+        n.exec_lua([[
+        return vim.fn.sha256(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), '\n'))
+      ]])
+      )
+    end)
   end)
 
   it('closing stdio channel without :preserve #22096', function()

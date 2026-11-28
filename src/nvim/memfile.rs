@@ -23,6 +23,7 @@ pub type Mfdirty = i32;
 const MEMFILE_PAGE_SIZE: u32 = 4096;
 pub(crate) const MIN_SWAP_PAGE_SIZE: u32 = 1048;
 const MAX_SWAP_PAGE_SIZE: u64 = 50000;
+const SWAP_WRITE_BATCH_SIZE: usize = 1024 * 1024;
 
 pub(crate) const BH_DIRTY: u32 = 1;
 pub(crate) const BH_LOCKED: u32 = 2;
@@ -54,9 +55,36 @@ pub struct Bhdr {
     pub bh_page_count: u32,
     pub bh_flags: u32,
     pub(crate) bh_data_evicted: bool,
+    pub(crate) bh_deferred: Option<crate::memline::SwapDataBlock>,
 }
 
 impl Bhdr {
+    /// Expand into a reusable batch without retaining a second copy in the cache.
+    fn append_bytes(&self, bytes: &mut Vec<u8>, size: usize) {
+        if let Some(recipe) = &self.bh_deferred {
+            let start = bytes.len();
+            bytes.resize(start + size, 0);
+            recipe.write(&mut bytes[start..]);
+        } else {
+            bytes.extend_from_slice(&self.bh_data[..size]);
+        }
+    }
+
+    pub(crate) fn materialize(&mut self, size: usize) {
+        if let Some(recipe) = self.bh_deferred.take() {
+            self.bh_data = vec![0; size];
+            recipe.write(&mut self.bh_data);
+        }
+    }
+
+    fn written(&mut self) {
+        self.bh_flags &= !BH_DIRTY;
+        if self.bh_deferred.take().is_some() {
+            debug_assert!(self.bh_data.is_empty());
+            self.bh_data_evicted = true;
+        }
+    }
+
     #[inline]
     pub fn data_slice_mut(&mut self) -> &mut [u8] {
         &mut self.bh_data
@@ -80,6 +108,9 @@ pub struct Memfile {
     pub mf_infile_count: Blocknr,
     pub mf_page_size: u32,
     pub mf_dirty: Mfdirty,
+    // A sync cursor must not survive replacement or mutation during input polling.
+    identity: std::rc::Rc<()>,
+    revision: u64,
 }
 
 impl Memfile {
@@ -90,6 +121,7 @@ impl Memfile {
 
     #[inline(always)]
     pub fn bhdr_mut(&mut self, id: BhdrId) -> &mut Bhdr {
+        self.revision = self.revision.wrapping_add(1);
         self.mf_blocks[id.0].as_mut().expect("invalid BhdrId")
     }
 
@@ -99,6 +131,7 @@ impl Memfile {
     }
 
     pub fn insert_bhdr(&mut self, bhdr: Bhdr) -> BhdrId {
+        self.revision = self.revision.wrapping_add(1);
         let bnum = bhdr.bh_bnum;
         let id = if let Some(slot) = self.mf_free_slots.pop() {
             self.mf_blocks[slot] = Some(bhdr);
@@ -113,6 +146,7 @@ impl Memfile {
     }
 
     pub fn remove_bhdr(&mut self, id: BhdrId) -> Option<Bhdr> {
+        self.revision = self.revision.wrapping_add(1);
         let bhdr = self.mf_blocks[id.0].take()?;
         self.mf_hash.remove(&bhdr.bh_bnum);
         self.mf_free_slots.push(id.0);
@@ -145,6 +179,8 @@ pub fn mf_open(fname: Option<std::ffi::CString>, flags: i32) -> Option<Box<Memfi
         mf_infile_count: 0,
         mf_page_size: MEMFILE_PAGE_SIZE,
         mf_dirty: MF_DIRTY_NO,
+        identity: std::rc::Rc::new(()),
+        revision: 0,
     });
 
     if let Some(fname) = fname
@@ -230,6 +266,7 @@ pub fn mf_close_file(buf: &FileBuf, getlines: bool) {
     }
 
     mfp_ref.mf_fd = -1;
+    mfp_ref.revision = mfp_ref.revision.wrapping_add(1);
 
     if let Some(fname) = mfp_ref.mf_fname.clone() {
         os_remove(fname.as_c_str());
@@ -240,6 +277,7 @@ pub fn mf_close_file(buf: &FileBuf, getlines: bool) {
 
 /// Set new size for a memfile.
 pub fn mf_new_page_size(mfp: &mut Memfile, new_size: u32) {
+    mfp.revision = mfp.revision.wrapping_add(1);
     mfp.mf_page_size = new_size;
 }
 
@@ -296,6 +334,10 @@ pub fn mf_get(mfp: &mut Memfile, nr: Blocknr, page_count: u32) -> Option<BhdrId>
     }
 
     if let Some(hp_id) = mfp.find_bhdr(nr) {
+        if mfp.bhdr(hp_id).bh_deferred.is_some() {
+            let size = mfp.bhdr(hp_id).bh_page_count as usize * mfp.mf_page_size as usize;
+            mfp.bhdr_mut(hp_id).materialize(size);
+        }
         if mfp.bhdr(hp_id).bh_data_evicted {
             let page_count = mfp.bhdr(hp_id).bh_page_count;
             let mut bhdr = mf_alloc_bhdr(mfp, nr, page_count, BH_LOCKED);
@@ -357,84 +399,198 @@ pub fn mf_free(mfp: &mut Memfile, hp_id: BhdrId) {
             bh_page_count: page_count,
             bh_flags: 0,
             bh_data_evicted: false,
+            bh_deferred: None,
         });
     }
 }
 
-/// Sync memory file to disk.
-pub fn mf_sync(mfp: &mut Memfile, flags: i32) -> bool {
-    let got_int_save = input_state().got_int.get();
+/// A bounded write buffer, reused for all adjacent runs in a sync.
+#[derive(Default)]
+struct SwapBatch {
+    bytes: Vec<u8>,
+    blocks: Vec<BhdrId>,
+}
 
-    if mfp.mf_fd < 0 {
-        mfp.mf_dirty = MF_DIRTY_NO;
-        return false;
-    }
+struct SwapSync {
+    next: usize,
+    end: usize,
+    flags: i32,
+    status: bool,
+    complete: bool,
+    batch: SwapBatch,
+}
 
-    {
-        input_state().got_int.set(false);
-    }
-
-    let mut status = true;
-    let mut completed_all = true;
-    let mut cur_file_offset: Option<i64> = None;
-    let block_len = mfp.mf_blocks.len();
-
-    for idx in 0..block_len {
-        let Some(hp) = mfp.mf_blocks[idx].as_ref() else {
-            continue;
-        };
-        let bh_bnum = hp.bh_bnum;
-        let bh_flags = hp.bh_flags;
-        let hp_id = BhdrId(idx);
-        if ((flags & MFS_ALL) != 0 || bh_bnum >= 0)
-            && (bh_flags & BH_DIRTY) != 0
-            && (status || (bh_bnum >= 0 && bh_bnum < mfp.mf_infile_count))
-        {
-            if (flags & MFS_ZERO) != 0 && bh_bnum != 0 {
-                completed_all = false;
-                continue;
-            }
-            if !mf_write_tracked(mfp, hp_id, &mut cur_file_offset) {
-                if !status {
-                    completed_all = false;
-                    break;
-                }
-                status = false;
-            }
-            if (flags & MFS_STOP) != 0 {
-                if os_char_avail() {
-                    completed_all = false;
-                    break;
-                }
-            } else {
-                os_breakcheck();
-            }
-            if input_state().got_int.get() {
-                completed_all = false;
-                break;
-            }
+impl SwapSync {
+    fn new(mfp: &Memfile, flags: i32) -> Self {
+        Self {
+            next: 0,
+            end: mfp.mf_blocks.len(),
+            flags,
+            status: true,
+            complete: true,
+            batch: SwapBatch::default(),
         }
     }
 
-    if (flags & MFS_ZERO) == 0 && (completed_all || !status) {
-        mfp.mf_dirty = MF_DIRTY_NO;
+    fn eligible(&self, mfp: &Memfile, hp: &Bhdr) -> bool {
+        (self.flags & MFS_ALL != 0 || hp.bh_bnum >= 0)
+            && hp.bh_flags & BH_DIRTY != 0
+            && (self.status || (hp.bh_bnum >= 0 && hp.bh_bnum < mfp.mf_infile_count))
+            && (self.flags & MFS_ZERO == 0 || hp.bh_bnum == 0)
     }
 
-    if (flags & MFS_FLUSH) != 0 && os_fsync(mfp.mf_fd) != 0 {
-        status = false;
+    /// No event polling or error reporting while the caller borrows the cache.
+    fn step(
+        &mut self,
+        mfp: &mut Memfile,
+        io: &mut impl SwapIo,
+    ) -> Option<Result<(), SwapWriteError>> {
+        while self.next < self.end {
+            let idx = self.next;
+            self.next += 1;
+            let Some(hp) = mfp.mf_blocks[idx].as_ref() else {
+                continue;
+            };
+            if !self.eligible(mfp, hp) {
+                continue;
+            }
+            let id = BhdrId(idx);
+            if hp.bh_bnum < 0 || hp.bh_bnum > mfp.mf_infile_count {
+                return Some(mf_write_block(mfp, id, io, &mut self.batch));
+            }
+
+            self.batch.bytes.clear();
+            self.batch.blocks.clear();
+            let first_bnum = hp.bh_bnum;
+            let mut next_bnum = first_bnum;
+            let mut slot = idx;
+            while let Some(hp) = mfp.mf_blocks[slot].as_ref() {
+                if !self.eligible(mfp, hp) || hp.bh_bnum != next_bnum {
+                    break;
+                }
+                let size = mfp.mf_page_size as usize * hp.bh_page_count as usize;
+                if !self.batch.bytes.is_empty()
+                    && self.batch.bytes.len() + size > SWAP_WRITE_BATCH_SIZE
+                {
+                    break;
+                }
+                hp.append_bytes(&mut self.batch.bytes, size);
+                self.batch.blocks.push(BhdrId(slot));
+                next_bnum += i64::from(hp.bh_page_count);
+                slot += 1;
+                if slot == self.end {
+                    break;
+                }
+            }
+            self.next = slot;
+            let result = mf_write_bytes(mfp, io, first_bnum, &self.batch.bytes);
+            if result.is_ok() {
+                for &id in &self.batch.blocks {
+                    mfp.bhdr_mut(id).written();
+                }
+                mfp.mf_infile_count = mfp.mf_infile_count.max(next_bnum);
+            }
+            return Some(result);
+        }
+        None
     }
 
+    fn finish(&self, mfp: &mut Memfile) {
+        // Preserve the existing automatic-sync policy after an I/O error.
+        // Failed blocks themselves remain dirty for a later explicit retry.
+        if self.flags & MFS_ZERO == 0 && (self.complete || !self.status) {
+            mfp.mf_dirty = MF_DIRTY_NO;
+        }
+    }
+}
+
+/// Sync memory file to disk, releasing the cache borrow before input/event polling.
+pub fn mf_sync(buf: &FileBuf, flags: i32) -> bool {
+    mf_sync_with(buf, flags, &mut NativeSwapIo, || {
+        if flags & MFS_STOP != 0 {
+            os_char_avail()
+        } else {
+            os_breakcheck();
+            false
+        }
+    })
+}
+
+fn mf_sync_with(
+    buf: &FileBuf,
+    flags: i32,
+    io: &mut impl SwapIo,
+    mut poll: impl FnMut() -> bool,
+) -> bool {
+    let Some((identity, mut revision, mut sync)) = buf.b_ml.mfp_opt().and_then(|mut mfp| {
+        if mfp.mf_fd < 0 {
+            mfp.mf_dirty = MF_DIRTY_NO;
+            None
+        } else {
+            Some((
+                mfp.identity.clone(),
+                mfp.revision,
+                SwapSync::new(&mfp, flags),
+            ))
+        }
+    }) else {
+        return false;
+    };
+    let got_int_save = input_state().got_int.replace(false);
+    loop {
+        let result = {
+            let Some(mut mfp) = buf.b_ml.mfp_opt() else {
+                sync.status = false;
+                break;
+            };
+            if !std::rc::Rc::ptr_eq(&identity, &mfp.identity)
+                || revision != mfp.revision
+                || (mfp.mf_fd < 0 && !mfp.mf_reopen)
+            {
+                // A callback replaced, edited, closed, or recursively synced the cache.
+                // Its dirty state belongs to that operation, not to this cursor.
+                sync.status = false;
+                break;
+            }
+            let result = sync.step(&mut mfp, io);
+            revision = mfp.revision;
+            result
+        };
+        let Some(result) = result else { break };
+        match result {
+            Ok(()) => workspace_state().did_swapwrite_msg.set(false),
+            Err(err) => {
+                err.report();
+                if !sync.status {
+                    sync.complete = false;
+                    break;
+                }
+                sync.status = false;
+            }
+        }
+        if poll() || input_state().got_int.get() {
+            sync.complete = false;
+            break;
+        }
+    }
+    if let Some(mut mfp) = buf.b_ml.mfp_opt()
+        && std::rc::Rc::ptr_eq(&identity, &mfp.identity)
+        && revision == mfp.revision
     {
-        input_state()
-            .got_int
-            .set(input_state().got_int.get() | (got_int_save));
+        sync.finish(&mut mfp);
+        if flags & MFS_FLUSH != 0 && os_fsync(mfp.mf_fd) != 0 {
+            sync.status = false;
+        }
     }
-
-    status
+    input_state()
+        .got_int
+        .set(input_state().got_int.get() | got_int_save);
+    sync.status
 }
 
 /// Set dirty flag for all blocks in memory file with a positive block number.
 pub fn mf_set_dirty(mfp: &mut Memfile) {
+    mfp.revision = mfp.revision.wrapping_add(1);
     for hp in mfp.mf_blocks.iter_mut().flatten() {
         if hp.bh_bnum > 0 {
             hp.bh_flags |= BH_DIRTY;
@@ -500,19 +656,32 @@ pub fn mf_release_all() -> bool {
         if buf.b_ml.mfp_opt().is_some_and(|mfp| mfp.mf_fd < 0) && buf.b_may_swap.get() {
             ml_open_file(&buf);
         }
-        if let Some(mut mfp_ref) = buf.b_ml.mfp_opt()
-            && mfp_ref.mf_fd >= 0
+        let mut batch = SwapBatch::default();
+        let error = if let Some(mut mfp) = buf.b_ml.mfp_opt()
+            && mfp.mf_fd >= 0
         {
-            let blocks: Vec<BhdrId> = mfp_ref.mf_hash.values().copied().collect();
-            for hp_id in blocks {
-                let bh_flags = mfp_ref.bhdr(hp_id).bh_flags;
-                if (bh_flags & BH_LOCKED) == 0
-                    && ((bh_flags & BH_DIRTY) == 0 || mf_write(&mut mfp_ref, hp_id))
-                {
-                    let _ = mfp_ref.remove_bhdr(hp_id);
-                    retval = true;
+            let blocks: Vec<BhdrId> = mfp.mf_hash.values().copied().collect();
+            let mut error = None;
+            for id in blocks {
+                let flags = mfp.bhdr(id).bh_flags;
+                if flags & BH_LOCKED != 0 {
+                    continue;
                 }
+                if flags & BH_DIRTY != 0
+                    && let Err(err) = mf_write_block(&mut mfp, id, &mut NativeSwapIo, &mut batch)
+                {
+                    error.get_or_insert(err);
+                    continue;
+                }
+                let _ = mfp.remove_bhdr(id);
+                retval = true;
             }
+            error
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            error.report();
         }
     }
 
@@ -527,6 +696,7 @@ fn mf_alloc_bhdr(mfp: &mut Memfile, bnum: Blocknr, page_count: u32, flags: u32) 
         bh_page_count: page_count,
         bh_flags: flags,
         bh_data_evicted: false,
+        bh_deferred: None,
     }
 }
 
@@ -552,94 +722,126 @@ fn mf_read(mfp: &mut Memfile, hp: &mut Bhdr) -> bool {
     true
 }
 
-fn mf_write(mfp: &mut Memfile, hp_id: BhdrId) -> bool {
-    let mut cur_file_offset = None;
-    mf_write_tracked(mfp, hp_id, &mut cur_file_offset)
+#[derive(Debug, PartialEq, Eq)]
+enum SwapWriteError {
+    Seek(i32),
+    Write,
 }
 
-fn mf_write_tracked(mfp: &mut Memfile, hp_id: BhdrId, cur_file_offset: &mut Option<i64>) -> bool {
-    if mfp.mf_fd < 0 && !mfp.mf_reopen {
-        return false;
+impl SwapWriteError {
+    fn report(self) {
+        match self {
+            Self::Seek(errno) => {
+                let _ = semsg!(
+                    c"%s: %s",
+                    gettext(c"E296: Seek error in swap file write"),
+                    strerror(errno)
+                );
+            }
+            Self::Write => {
+                if !workspace_state().did_swapwrite_msg.replace(true) {
+                    emsg(gettext(c"E297: Write error in swap file"));
+                }
+            }
+        }
     }
+}
 
-    if mfp.bhdr(hp_id).bh_bnum < 0 && !mf_trans_add(mfp, hp_id) {
-        return false;
-    }
+// Keep the production retry/commit policy testable with short writes and ENOSPC.
+trait SwapIo {
+    fn seek(&mut self, fd: i32, offset: i64) -> Result<(), i32>;
+    fn write(&mut self, fd: i32, data: &[u8]) -> isize;
+    fn reopen(&mut self, fd: i32, name: &std::ffi::CStr, flags: i32) -> i32;
+}
 
-    let page_size = mfp.mf_page_size;
-
-    loop {
-        let target_bnum = mfp.bhdr(hp_id).bh_bnum;
-        let (nr, hp2_id) = if target_bnum > mfp.mf_infile_count {
-            let nr = mfp.mf_infile_count;
-            (nr, mfp.find_bhdr(nr))
+struct NativeSwapIo;
+impl SwapIo for NativeSwapIo {
+    fn seek(&mut self, fd: i32, offset: i64) -> Result<(), i32> {
+        if vim_lseek(fd, offset, SEEK_SET) == offset {
+            Ok(())
         } else {
-            (target_bnum, Some(hp_id))
-        };
-
-        let offset = i64::from(page_size).wrapping_mul(nr);
-        let page_count = hp2_id.map_or(1, |id| mfp.bhdr(id).bh_page_count);
-        let size = (page_size * page_count) as usize;
-
-        for attempt in 1..=2 {
-            if mfp.mf_fd >= 0 {
-                if *cur_file_offset != Some(offset) {
-                    if vim_lseek(mfp.mf_fd, offset, SEEK_SET) != offset {
-                        *cur_file_offset = None;
-                        perror_msg(c"E296: Seek error in swap file write");
-                        return false;
-                    }
-                    *cur_file_offset = Some(offset);
-                }
-                let data_id = hp2_id.unwrap_or(hp_id);
-                let data = &mfp.bhdr(data_id).bh_data[..size];
-                let nwritten = write_eintr(mfp.mf_fd, data);
-                if (nwritten as usize) == size {
-                    *cur_file_offset = Some(offset + size as i64);
-                    break;
-                }
-                *cur_file_offset = None;
-            }
-
-            if attempt == 1 {
-                if mfp.mf_fd >= 0 {
-                    let _ = close(mfp.mf_fd);
-                }
-                *cur_file_offset = None;
-                {
-                    mfp.mf_fd = os_open(
-                        mfp.mf_fname.as_ref().unwrap(),
-                        mfp.mf_flags,
-                        S_IREAD | S_IWRITE,
-                    );
-                }
-                mfp.mf_reopen = mfp.mf_fd < 0;
-            }
-            if attempt == 2 || mfp.mf_fd < 0 {
-                {
-                    if !workspace_state().did_swapwrite_msg.get() {
-                        emsg(gettext(c"E297: Write error in swap file"));
-                    }
-                    workspace_state().did_swapwrite_msg.set(true);
-                }
-                return false;
-            }
-        }
-
-        {
-            workspace_state().did_swapwrite_msg.set(false);
-        }
-        if let Some(hp2_id) = hp2_id {
-            mfp.bhdr_mut(hp2_id).bh_flags &= !BH_DIRTY;
-        }
-        if nr + i64::from(page_count) > mfp.mf_infile_count {
-            mfp.mf_infile_count = nr + i64::from(page_count);
-        }
-        if nr == target_bnum {
-            break;
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
         }
     }
-    true
+    fn write(&mut self, fd: i32, data: &[u8]) -> isize {
+        write_eintr(fd, data)
+    }
+    fn reopen(&mut self, fd: i32, name: &std::ffi::CStr, flags: i32) -> i32 {
+        if fd >= 0 {
+            let _ = close(fd);
+        }
+        os_open(name, flags, S_IREAD | S_IWRITE)
+    }
+}
+
+fn mf_write_bytes(
+    mfp: &mut Memfile,
+    io: &mut impl SwapIo,
+    bnum: Blocknr,
+    data: &[u8],
+) -> Result<(), SwapWriteError> {
+    if mfp.mf_fd < 0 && !mfp.mf_reopen {
+        return Err(SwapWriteError::Write);
+    }
+    let offset = i64::from(mfp.mf_page_size).wrapping_mul(bnum);
+    for attempt in 0..2 {
+        if mfp.mf_fd >= 0 {
+            // Polling can seek this descriptor, so each batch establishes its offset.
+            io.seek(mfp.mf_fd, offset).map_err(SwapWriteError::Seek)?;
+            if io.write(mfp.mf_fd, data) == data.len() as isize {
+                return Ok(());
+            }
+        }
+        if attempt == 0 {
+            let Some(name) = mfp.mf_fname.as_deref() else {
+                return Err(SwapWriteError::Write);
+            };
+            mfp.mf_fd = io.reopen(mfp.mf_fd, name, mfp.mf_flags);
+            mfp.mf_reopen = mfp.mf_fd < 0;
+            if mfp.mf_reopen {
+                break;
+            }
+        }
+    }
+    Err(SwapWriteError::Write)
+}
+
+/// Preserve the existing hole-filling and negative-block translation policy.
+fn mf_write_block(
+    mfp: &mut Memfile,
+    hp_id: BhdrId,
+    io: &mut impl SwapIo,
+    batch: &mut SwapBatch,
+) -> Result<(), SwapWriteError> {
+    if mfp.bhdr(hp_id).bh_bnum < 0 && !mf_trans_add(mfp, hp_id) {
+        return Err(SwapWriteError::Write);
+    }
+    loop {
+        let target = mfp.bhdr(hp_id).bh_bnum;
+        let (nr, id) = if target > mfp.mf_infile_count {
+            (mfp.mf_infile_count, mfp.find_bhdr(mfp.mf_infile_count))
+        } else {
+            (target, Some(hp_id))
+        };
+        let pages = id.map_or(1, |id| mfp.bhdr(id).bh_page_count);
+        let size = mfp.mf_page_size as usize * pages as usize;
+        batch.bytes.clear();
+        let source = mfp.bhdr(id.unwrap_or(hp_id));
+        // A filler page can be the prefix of an oversized target block.
+        source.append_bytes(
+            &mut batch.bytes,
+            mfp.mf_page_size as usize * source.bh_page_count as usize,
+        );
+        batch.bytes.truncate(size);
+        mf_write_bytes(mfp, io, nr, &batch.bytes)?;
+        if let Some(id) = id {
+            mfp.bhdr_mut(id).written();
+        }
+        mfp.mf_infile_count = mfp.mf_infile_count.max(nr + i64::from(pages));
+        if nr == target {
+            return Ok(());
+        }
+    }
 }
 
 fn mf_trans_add(mfp: &mut Memfile, hp_id: BhdrId) -> bool {
@@ -716,6 +918,7 @@ pub fn mf_fullname(mut mfp: Option<&mut Memfile>) {
 }
 
 fn mf_do_open(mfp: &mut Memfile, fname: std::ffi::CString, mut flags: i32) -> bool {
+    mfp.revision = mfp.revision.wrapping_add(1);
     mf_set_fnames(mfp, fname);
     let fname_cstr = mfp.mf_fname.clone().unwrap();
 
@@ -744,6 +947,208 @@ fn mf_do_open(mfp: &mut Memfile, fname: std::ffi::CString, mut flags: i32) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_file(mfp: &mut Memfile) {
+        let mut sync = SwapSync::new(mfp, 0);
+        while let Some(result) = sync.step(mfp, &mut NativeSwapIo) {
+            result.unwrap();
+        }
+        sync.finish(mfp);
+    }
+
+    #[derive(Default)]
+    struct FakeSwapIo {
+        offset: usize,
+        disk: Vec<u8>,
+        writes: Vec<(usize, usize)>,
+        short_writes: std::collections::VecDeque<usize>,
+        reopens: usize,
+        seek_error: bool,
+    }
+
+    impl SwapIo for FakeSwapIo {
+        fn seek(&mut self, _: i32, offset: i64) -> Result<(), i32> {
+            if self.seek_error {
+                return Err(5);
+            }
+            self.offset = offset as usize;
+            Ok(())
+        }
+        fn write(&mut self, _: i32, data: &[u8]) -> isize {
+            self.writes.push((self.offset, data.len()));
+            let len = self
+                .short_writes
+                .pop_front()
+                .unwrap_or(data.len())
+                .min(data.len());
+            self.disk.resize(self.disk.len().max(self.offset + len), 0);
+            self.disk[self.offset..self.offset + len].copy_from_slice(&data[..len]);
+            self.offset += len;
+            len as isize
+        }
+        fn reopen(&mut self, _: i32, _: &std::ffi::CStr, _: i32) -> i32 {
+            self.reopens += 1;
+            42
+        }
+    }
+
+    fn dirty_file(pages: usize) -> Box<Memfile> {
+        let mut mfp = mf_open(None, 0).unwrap();
+        mfp.mf_fd = 42; // FakeSwapIo only; never passed to the native driver.
+        mfp.mf_fname = Some(c"test-swap".into());
+        for i in 0..pages {
+            let id = mf_new(&mut mfp, false, 1);
+            mfp.bhdr_mut(id).bh_data.fill((i % 251) as u8);
+            mf_put(&mut mfp, id, true, false);
+        }
+        mfp
+    }
+
+    #[test]
+    fn swap_batches_respect_size_zero_flag_and_slot_gaps() {
+        let mut mfp = dirty_file(600);
+        let mut io = FakeSwapIo::default();
+        let mut sync = SwapSync::new(&mfp, MFS_ZERO);
+        while let Some(result) = sync.step(&mut mfp, &mut io) {
+            result.unwrap();
+        }
+        sync.finish(&mut mfp);
+        assert_eq!(io.writes, [(0, 4096)]);
+        assert_eq!(mfp.mf_dirty, MF_DIRTY_YES);
+        // Keep the page in the file but remove its cache slot.
+        mfp.mf_infile_count = 600;
+        let _ = mfp.remove_bhdr(BhdrId(100));
+        let mut sync = SwapSync::new(&mfp, 0);
+        while let Some(result) = sync.step(&mut mfp, &mut io) {
+            result.unwrap();
+        }
+        sync.finish(&mut mfp);
+        assert_eq!(
+            io.writes,
+            [
+                (0, 4096),
+                (4096, 99 * 4096),
+                (101 * 4096, 256 * 4096),
+                (357 * 4096, 243 * 4096)
+            ]
+        );
+        for i in [1, 99, 101, 356, 357, 599] {
+            assert!(
+                io.disk[i * 4096..(i + 1) * 4096]
+                    .iter()
+                    .all(|&b| b == (i % 251) as u8)
+            );
+        }
+        assert_eq!(mfp.mf_dirty, MF_DIRTY_NO);
+    }
+
+    #[test]
+    fn failed_batch_retains_dirty_pages_and_retries_from_original_offset() {
+        let mut mfp = dirty_file(4);
+        let mut io = FakeSwapIo::default();
+        io.short_writes.extend([5000, 6000]);
+        let mut sync = SwapSync::new(&mfp, 0);
+        assert_eq!(
+            sync.step(&mut mfp, &mut io),
+            Some(Err(SwapWriteError::Write))
+        );
+        assert_eq!(mfp.mf_infile_count, 0);
+        assert!(
+            mfp.mf_blocks
+                .iter()
+                .flatten()
+                .all(|hp| hp.bh_flags & BH_DIRTY != 0)
+        );
+        assert_eq!(io.writes, [(0, 16384), (0, 16384)]);
+        assert_eq!(io.reopens, 1);
+        sync.status = false;
+        sync.finish(&mut mfp);
+        // Automatic retry scheduling is unchanged, but explicit sync still
+        // finds the failed blocks by their retained BH_DIRTY flags.
+        assert_eq!(mfp.mf_dirty, MF_DIRTY_NO);
+        let mut sync = SwapSync::new(&mfp, 0);
+        io.short_writes.push_back(8000);
+        assert_eq!(sync.step(&mut mfp, &mut io), Some(Ok(())));
+        assert_eq!(mfp.mf_infile_count, 4);
+        assert!(
+            mfp.mf_blocks
+                .iter()
+                .flatten()
+                .all(|hp| hp.bh_flags & BH_DIRTY == 0)
+        );
+        assert_eq!(io.writes[2..], [(0, 16384), (0, 16384)]);
+        for i in 0..4 {
+            assert!(
+                io.disk[i * 4096..(i + 1) * 4096]
+                    .iter()
+                    .all(|&b| b == i as u8)
+            );
+        }
+        mf_set_dirty(&mut mfp);
+        io.seek_error = true;
+        let mut sync = SwapSync::new(&mfp, 0);
+        assert_eq!(
+            sync.step(&mut mfp, &mut io),
+            Some(Err(SwapWriteError::Seek(5)))
+        );
+        assert_ne!(mfp.bhdr(BhdrId(1)).bh_flags & BH_DIRTY, 0);
+    }
+
+    #[test]
+    fn swap_batches_keep_negative_translation_and_hole_filling() {
+        let mut mfp = dirty_file(3);
+        // Move the first slot to the end so it has to fill the gap first.
+        let mut first = mfp.remove_bhdr(BhdrId(0)).unwrap();
+        first.bh_bnum = 3;
+        mfp.mf_blocknr_max = 4;
+        mfp.insert_bhdr(first);
+        let neg = mf_new(&mut mfp, true, 2);
+        mf_put(&mut mfp, neg, true, false);
+        let mut io = FakeSwapIo::default();
+        let mut sync = SwapSync::new(&mfp, MFS_ALL);
+        while let Some(result) = sync.step(&mut mfp, &mut io) {
+            result.unwrap();
+        }
+        assert_eq!(mfp.bhdr(neg).bh_bnum, 4);
+        assert_eq!(mfp.mf_infile_count, 6);
+        assert_eq!(
+            io.writes,
+            [
+                (0, 4096),
+                (4096, 4096),
+                (8192, 4096),
+                (12288, 4096),
+                (16384, 8192)
+            ]
+        );
+    }
+
+    #[test]
+    fn swap_sync_releases_borrows_and_stops_on_interrupt_or_reentry() {
+        let _editor = crate::main_init::test_editor();
+        let buf = curbuf();
+        let original = buf.b_ml.ml_mfp.replace(Some(dirty_file(600)));
+        let mut io = FakeSwapIo::default();
+        assert!(mf_sync_with(&buf, MFS_STOP, &mut io, || {
+            assert!(buf.b_ml.mfp_ref().is_some());
+            true
+        }));
+        assert_eq!(io.writes.len(), 1);
+        assert_eq!(buf.b_ml.mfp_ref().unwrap().mf_dirty, MF_DIRTY_YES);
+        assert!(!mf_sync_with(&buf, 0, &mut io, || {
+            // Mutation/replacement is allowed here; the old cursor must stop.
+            buf.b_ml.ml_mfp.replace(Some(dirty_file(4)));
+            false
+        }));
+        assert_eq!(io.writes.len(), 2);
+        assert_eq!(buf.b_ml.mfp_ref().unwrap().mf_infile_count, 0);
+        assert!(!mf_sync_with(&buf, 0, &mut io, || {
+            mf_set_dirty(&mut buf.b_ml.mfp_mut());
+            false
+        }));
+        assert_eq!(buf.b_ml.mfp_ref().unwrap().mf_dirty, MF_DIRTY_YES);
+        buf.b_ml.ml_mfp.replace(original);
+    }
 
     #[test]
     fn memory_only_memfile_allocates_gets_puts_and_frees_blocks() {
@@ -784,6 +1189,7 @@ mod tests {
                 bh_page_count: 1,
                 bh_flags: 0,
                 bh_data_evicted: false,
+                bh_deferred: None,
             };
             let id = mfp.insert_bhdr(bhdr);
             assert_eq!(Some(id), mfp.find_bhdr(key));
@@ -846,7 +1252,7 @@ mod tests {
         mfp.bhdr_mut(data_block).bh_data.copy_from_slice(&expected);
         let data_bnum = mfp.bhdr(data_block).bh_bnum;
 
-        assert!(mf_sync(&mut mfp, 0));
+        sync_file(&mut mfp);
         assert_eq!(mf_release_clean_blocks(&mut mfp), 0); // Locked pages stay resident.
         mf_put(&mut mfp, block0, false, false);
         mf_put(&mut mfp, block1, false, false);
@@ -865,7 +1271,7 @@ mod tests {
         mfp.bhdr_mut(reloaded).bh_data[0] = changed_byte;
         expected[0] = changed_byte;
         mf_put(&mut mfp, reloaded, true, false);
-        assert!(mf_sync(&mut mfp, 0));
+        sync_file(&mut mfp);
         assert_eq!(mf_release_clean_blocks(&mut mfp), 1);
         assert!(mfp.bhdr(reloaded).bh_data_evicted);
 

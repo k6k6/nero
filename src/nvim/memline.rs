@@ -1730,7 +1730,7 @@ pub fn ml_open(buf: &FileBuf) -> bool {
     b0p.write_to_bytes(&mut buf.b_ml.bhdr_mut(hp).bh_data);
     mf_put(&mut buf.b_ml.mfp_mut(), hp, true, false);
     if !buf.b_help.get() && !buf.b_spell.get() {
-        mf_sync(&mut buf.b_ml.mfp_mut(), 0);
+        mf_sync(buf, 0);
     }
 
     true
@@ -1886,7 +1886,7 @@ pub fn ml_open_file(buf: &FileBuf) {
         if opened {
             ml_upd_block0(buf, UpdBlock0::UbSameDir);
 
-            let synced = mf_sync(&mut buf.b_ml.mfp_mut(), MFS_ZERO);
+            let synced = mf_sync(buf, MFS_ZERO);
             if synced {
                 buf.b_ml.ml_swap_dirty.set(true);
                 mf_set_dirty(&mut buf.b_ml.mfp_mut());
@@ -3085,6 +3085,95 @@ fn recov_file_names(names: &mut Vec<std::ffi::CString>, path: &CStr, prepend_dot
     }
 }
 
+/// Immutable line snapshot for a swap data page. The text is shared with Memline;
+/// only the current write batch is expanded into the on-disk representation.
+/// Keeping the snapshot until a successful write also makes retries independent
+/// of later edits to the buffer.
+pub(crate) struct SwapDataBlock {
+    lines: std::sync::Arc<[LineEntry]>,
+    range: std::ops::Range<usize>,
+}
+
+impl SwapDataBlock {
+    /// `bytes` is a fresh, zero-filled page (including padding).
+    pub(crate) fn write(&self, bytes: &mut [u8]) {
+        let lines = &self.lines[self.range.clone()];
+        bytes[0..2].copy_from_slice(&DATA_ID.to_ne_bytes());
+        let end = bytes.len() as u32;
+        bytes[12..16].copy_from_slice(&end.to_ne_bytes());
+        bytes[16..24].copy_from_slice(&(lines.len() as i64).to_ne_bytes());
+        let mut start = bytes.len();
+        for (i, entry) in lines.iter().enumerate() {
+            let text = entry.text().to_bytes_with_nul();
+            start -= text.len();
+            let index = start as u32 | if entry.marked { DB_MARKED } else { 0 };
+            let offset = HEADER_SIZE + i * INDEX_SIZE;
+            bytes[offset..offset + INDEX_SIZE].copy_from_slice(&index.to_ne_bytes());
+            bytes[start..start + text.len()].copy_from_slice(text);
+        }
+        let free = start - HEADER_SIZE - lines.len() * INDEX_SIZE;
+        bytes[4..8].copy_from_slice(&(free as u32).to_ne_bytes());
+        bytes[8..12].copy_from_slice(&(start as u32).to_ne_bytes());
+    }
+}
+
+fn plan_chunk_blocks(
+    first_lnum: Linenr,
+    lines: &[LineEntry],
+    page_size: u32,
+    deferred: bool,
+) -> Vec<(Bhdr, PointerEntry)> {
+    let mut blocks = Vec::with_capacity(8);
+    let lines: std::sync::Arc<[LineEntry]> = if lines.is_empty() {
+        vec![LineEntry::EMPTY].into()
+    } else {
+        lines.to_vec().into()
+    };
+    let mut next = 0;
+    while next < lines.len() {
+        let start = next;
+        let needed = HEADER_SIZE + INDEX_SIZE + lines[start].text().to_bytes_with_nul().len();
+        let page_count = needed.div_ceil(page_size as usize).max(1) as u32;
+        let size = page_count as usize * page_size as usize;
+        let mut free = size - HEADER_SIZE;
+        while next < lines.len() {
+            let needed = INDEX_SIZE + lines[next].text().to_bytes_with_nul().len();
+            if needed > free {
+                break;
+            }
+            free -= needed;
+            next += 1;
+        }
+        let recipe = SwapDataBlock {
+            lines: lines.clone(),
+            range: start..next,
+        };
+        let mut hp = Bhdr {
+            bh_bnum: 0,
+            bh_data: Vec::new(),
+            bh_page_count: page_count,
+            bh_flags: BH_DIRTY,
+            bh_data_evicted: false,
+            bh_deferred: Some(recipe),
+        };
+        // Memory-only callers (including recovery helpers) still access pages
+        // directly. File-backed pages are expanded only by mf_get or the writer.
+        if !deferred {
+            hp.materialize(size);
+        }
+        blocks.push((
+            hp,
+            PointerEntry {
+                pe_bnum: 0,
+                pe_page_count: page_count as i32,
+                pe_old_lnum: first_lnum + start as Linenr,
+                pe_line_count: (next - start) as Linenr,
+            },
+        ));
+    }
+    blocks
+}
+
 fn ml_sync_swap_blocks(buf: &FileBuf) {
     ml_flush_line(buf, false);
     if !buf.b_ml.ml_swap_dirty.get() {
@@ -3176,124 +3265,7 @@ fn ml_sync_swap_blocks(buf: &FileBuf) {
             pe_line_count: 1,
         });
     } else {
-        fn serialize_chunk_blocks(
-            first_lnum: Linenr,
-            lines: &[LineEntry],
-            page_size: u32,
-        ) -> Vec<(crate::memfile::Bhdr, PointerEntry)> {
-            let mut blocks = Vec::with_capacity(8);
-            let mut line_iter = lines.iter().peekable();
-            let mut cur_lnum = first_lnum;
-            loop {
-                let first_entry = line_iter.peek().copied().unwrap_or(&LineEntry::EMPTY);
-                let first_len = first_entry.text().to_bytes().len() + 1;
-                let first_needed = HEADER_SIZE + INDEX_SIZE + first_len;
-                let page_count = first_needed.div_ceil(page_size as usize).max(1) as u32;
-                let txt_end = page_count.wrapping_mul(page_size);
-                let mut hp = crate::memfile::Bhdr {
-                    bh_bnum: 0,
-                    bh_data: vec![0u8; txt_end as usize],
-                    bh_page_count: page_count,
-                    bh_flags: BH_DIRTY,
-                    bh_data_evicted: false,
-                };
-                hp.set_db_id(DATA_ID);
-                hp.set_db_txt_end(txt_end);
-                hp.set_db_txt_start(txt_end);
-                let mut free = txt_end - (HEADER_SIZE as u32);
-                hp.set_db_free(free);
-                hp.set_db_line_count(0);
-
-                let start_lnum = cur_lnum;
-                let mut db_line_count: i32 = 0;
-
-                while let Some(&entry) = line_iter.peek() {
-                    let text_bytes = entry.text().to_bytes();
-                    let len = text_bytes.len() + 1;
-                    let needed = (len + INDEX_SIZE) as u32;
-
-                    if db_line_count > 0 && free < needed {
-                        break;
-                    }
-                    let _ = line_iter.next();
-
-                    let new_txt_start = hp.db_txt_start() - (len as u32);
-                    hp.set_db_txt_start(new_txt_start);
-                    let idx_val = new_txt_start | if entry.marked { DB_MARKED } else { 0 };
-                    hp.set_db_idx(db_line_count as usize, idx_val);
-                    free -= needed;
-                    hp.set_db_free(free);
-                    hp.set_db_line_count(i64::from(db_line_count + 1));
-                    bh_write_bytes(&mut hp, new_txt_start as usize, text_bytes, len);
-
-                    db_line_count += 1;
-                    cur_lnum += 1;
-                }
-
-                if db_line_count == 0 {
-                    let new_txt_start = hp.db_txt_start() - 1;
-                    hp.set_db_txt_start(new_txt_start);
-                    hp.set_db_idx(0, new_txt_start);
-                    let free2 = hp.db_free() - (1 + INDEX_SIZE as u32);
-                    hp.set_db_free(free2);
-                    hp.set_db_line_count(1);
-                    bh_write_bytes(&mut hp, new_txt_start as usize, b"", 1);
-                    db_line_count = 1;
-                }
-
-                let pe = PointerEntry {
-                    pe_bnum: 0,
-                    pe_page_count: page_count as i32,
-                    pe_old_lnum: start_lnum,
-                    pe_line_count: db_line_count,
-                };
-                blocks.push((hp, pe));
-
-                if line_iter.peek().is_none() {
-                    break;
-                }
-            }
-            blocks
-        }
-
-        let dirty_count = chunks
-            .iter()
-            .filter(|(_, ch)| ch.swap_blocks.is_empty())
-            .count();
-        let mut prebuilt: Vec<Option<Vec<(crate::memfile::Bhdr, PointerEntry)>>> =
-            if dirty_count >= 8 {
-                let chunk_refs: Vec<(Linenr, &LineChunk)> = chunks.iter().collect();
-                let nthreads = std::thread::available_parallelism()
-                    .map_or(4, |n| n.get().min(8))
-                    .min(chunk_refs.len());
-                let group_len = chunk_refs.len().div_ceil(nthreads).max(1);
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(nthreads);
-                    for slice in chunk_refs.chunks(group_len) {
-                        handles.push(s.spawn(move || {
-                            slice
-                                .iter()
-                                .map(|&(first_lnum, ch)| {
-                                    ch.swap_blocks.is_empty().then(|| {
-                                        serialize_chunk_blocks(first_lnum, ch.lines(), page_size)
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        }));
-                    }
-                    let mut all = Vec::with_capacity(chunk_refs.len());
-                    for h in handles {
-                        if let Ok(mut part) = h.join() {
-                            all.append(&mut part);
-                        }
-                    }
-                    all
-                })
-            } else {
-                Vec::new()
-            };
-
-        for (c_idx, (first_lnum, ch)) in chunks.iter_mut().enumerate() {
+        for (first_lnum, ch) in chunks.iter_mut() {
             if !ch.swap_blocks.is_empty() {
                 let mut cur_lnum = first_lnum;
                 for &mut (ref mut pe, _) in &mut ch.swap_blocks {
@@ -3304,10 +3276,7 @@ fn ml_sync_swap_blocks(buf: &FileBuf) {
                 continue;
             }
 
-            let blocks = prebuilt
-                .get_mut(c_idx)
-                .and_then(Option::take)
-                .unwrap_or_else(|| serialize_chunk_blocks(first_lnum, ch.lines(), page_size));
+            let blocks = plan_chunk_blocks(first_lnum, ch.lines(), page_size, mfp.mf_fd >= 0);
 
             for (bhdr, mut pe) in blocks {
                 let (db_id, db_bnum) = crate::memfile::mf_insert_new_bhdr(&mut mfp, bhdr);
@@ -3390,8 +3359,10 @@ pub fn ml_sync_all(check_file: i32, check_char: i32, do_fsync: bool) {
                 } else {
                     0
                 });
-            mf_sync(&mut buf.b_ml.mfp_mut(), sync_flags);
-            let _ = crate::memfile::mf_release_clean_blocks(&mut buf.b_ml.mfp_mut());
+            mf_sync(&buf, sync_flags);
+            if let Some(mut mfp) = buf.b_ml.mfp_opt() {
+                let _ = crate::memfile::mf_release_clean_blocks(&mut mfp);
+            }
             if check_char != 0 && os_char_avail() {
                 break;
             }
@@ -3413,11 +3384,10 @@ pub fn ml_preserve(buf: &FileBuf, message: bool, do_fsync: bool) {
     input_state().got_int.set(false);
 
     ml_sync_swap_blocks(buf);
-    let status = mf_sync(
-        &mut buf.b_ml.mfp_mut(),
-        MFS_ALL | if do_fsync { MFS_FLUSH } else { 0 },
-    );
-    let _ = crate::memfile::mf_release_clean_blocks(&mut buf.b_ml.mfp_mut());
+    let status = mf_sync(buf, MFS_ALL | if do_fsync { MFS_FLUSH } else { 0 });
+    if let Some(mut mfp) = buf.b_ml.mfp_opt() {
+        let _ = crate::memfile::mf_release_clean_blocks(&mut mfp);
+    }
 
     input_state()
         .got_int
@@ -5247,7 +5217,7 @@ pub fn ml_setflags(buf: &FileBuf) {
     b0p.write_to_bytes(&mut hp_ref.bh_data);
     hp_ref.bh_flags |= BH_DIRTY;
     drop(hp_ref);
-    mf_sync(&mut buf.b_ml.mfp_mut(), MFS_ZERO);
+    mf_sync(buf, MFS_ZERO);
 }
 
 /// Find offset for line or line with offset.
@@ -5754,6 +5724,97 @@ mod tests {
 
         ml_close(&buf, 1);
         workspace_state().curbuf.set(saved_curbuf);
+    }
+
+    #[test]
+    fn deferred_swap_pages_keep_snapshot_and_exact_native_layout() {
+        let lines = [
+            LineEntry::new(RcCStr::from_bytes(b"abc"), true),
+            LineEntry::EMPTY,
+            LineEntry::new(RcCStr::from_bytes(b"a\nb"), false),
+        ];
+        let mut blocks = plan_chunk_blocks(42, &lines, 4096, true);
+        assert_eq!(blocks.len(), 1);
+        let (hp, pe) = &mut blocks[0];
+        assert_eq!(
+            (pe.pe_old_lnum, pe.pe_line_count, pe.pe_page_count),
+            (42, 3, 1)
+        );
+        assert!(hp.bh_data.is_empty());
+        assert!(hp.bh_deferred.is_some());
+        // Drop all original line handles: the pending write owns its snapshot.
+        drop(lines);
+        hp.materialize(4096);
+        assert_eq!(hp.db_id(), DATA_ID);
+        assert_eq!(hp.db_line_count(), 3);
+        assert_eq!(hp.db_txt_end(), 4096);
+        assert_eq!(hp.db_txt_start(), 4087);
+        assert_eq!(
+            hp.db_free(),
+            4087 - HEADER_SIZE as u32 - 3 * INDEX_SIZE as u32
+        );
+        assert_eq!(hp.db_idx(0), 4092 | DB_MARKED);
+        assert_eq!(hp.db_idx(1), 4091);
+        assert_eq!(hp.db_idx(2), 4087);
+        assert_eq!(&hp.bh_data[4087..], b"a\nb\0\0abc\0");
+        assert!(
+            hp.bh_data[HEADER_SIZE + 3 * INDEX_SIZE..4087]
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
+    #[test]
+    fn deferred_swap_pages_stay_unallocated_until_written_and_reload() {
+        let _editor = crate::main_init::test_editor();
+        let buf = FileBuf::new_rc();
+        buf.b_p_swf.set(false);
+        assert!(ml_open(&buf));
+        let path =
+            std::env::temp_dir().join(format!("nero-deferred-swap-{}.swp", std::process::id()));
+        let name = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        assert!(mf_open_file(&mut buf.b_ml.mfp_mut(), name));
+        let text = RcCStr::from_bytes(&vec![b'x'; 3000]);
+        for i in 1..=4000 {
+            assert!(ml_append_buf_cstr(&buf, i, text.clone(), false));
+        }
+        ml_sync_swap_blocks(&buf);
+        let pages: Vec<_> = {
+            let mfp = buf.b_ml.mfp_ref().unwrap();
+            let pages: Vec<_> = mfp
+                .mf_blocks
+                .iter()
+                .flatten()
+                .filter(|hp| hp.bh_deferred.is_some())
+                .map(|hp| (hp.bh_bnum, hp.bh_page_count))
+                .collect();
+            assert!(pages.len() >= 4000);
+            // Pointer pages are resident; the >15 MiB data payload is not.
+            assert!(
+                mfp.mf_blocks
+                    .iter()
+                    .flatten()
+                    .map(|hp| hp.bh_data.len())
+                    .sum::<usize>()
+                    < 256 * 1024
+            );
+            pages
+        };
+        assert!(mf_sync(&buf, MFS_ALL));
+        let mut mfp = buf.b_ml.mfp_mut();
+        for &(bnum, pages) in &pages {
+            let id = mfp.find_bhdr(bnum).unwrap();
+            assert!(mfp.bhdr(id).bh_data.is_empty());
+            assert!(mfp.bhdr(id).bh_deferred.is_none());
+            assert!(mfp.bhdr(id).bh_data_evicted);
+            assert_eq!(mfp.bhdr(id).bh_flags & BH_DIRTY, 0);
+            let id = mf_get(&mut mfp, bnum, pages).unwrap();
+            assert_eq!(mfp.bhdr(id).db_id(), DATA_ID);
+            mf_put(&mut mfp, id, false, false);
+        }
+        drop(mfp);
+        ml_close(&buf, 1);
+        assert!(!path.exists());
     }
 
     #[test]
