@@ -367,10 +367,7 @@ const REQUIRED_ENV_VARS: &[&CStr] = &[];
 pub(crate) const PROCESS_ALL_ACCESS: u32 = 0x001F0FFF;
 const fn compute_build_has_flags() -> u32 {
     let mut flags = 0u32;
-    if match option_env!("NVIM_HAVE_UNIBILIUM") {
-        Some(s) => !s.is_empty() && s.as_bytes()[0] != b'0',
-        None => true,
-    } {
+    if cfg!(nvim_have_unibilium) {
         flags |= 1 << 1;
     }
     if cfg!(target_os = "linux") {
@@ -5458,9 +5455,7 @@ pub fn f_msgpackdump(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFunc
     if argvars[1].var_type() != VarType::VarUnknown && tv_get_string(&argvars[1]).to_bytes() == b"B"
     {
         let b = tv_blob_alloc_ret(rettv);
-        if !data.is_empty() {
-            b.bv_ga.borrow_mut().extend_from_slice(&data);
-        }
+        *b.bv_ga.borrow_mut() = data;
     } else {
         encode_list_write(
             Some(&tv_list_alloc_ret(rettv, K_LIST_LEN_MAY_KNOW_CONST)),
@@ -5548,21 +5543,27 @@ fn msgpackparse_unpack_list(list: Option<&TvList>, ret_list: &TvList) {
 }
 
 fn msgpackparse_unpack_blob(blob: Option<&TvBlob>, ret_list: &TvList) {
-    let len = tv_blob_len(blob);
-    if len == 0 {
+    let Some(blob) = blob else {
         return;
-    }
-
-    let bv = blob.unwrap().bv_ga.borrow().clone();
-    let mut parse_slice = &bv[..len as usize];
-    while !parse_slice.is_empty() {
-        let mut tv = tv_initial_value();
-        let status = unpack_typval(&mut parse_slice, &mut tv);
-        if status != MPACK_OK {
-            emsg_mpack_error(status);
-            return;
+    };
+    // Decoding only allocates new values; it runs no code that could
+    // access the blob, so the input can stay borrowed while parsing.
+    let status = {
+        let bytes = blob.bv_ga.borrow();
+        let mut parse_slice = bytes.as_slice();
+        let mut status = MPACK_OK;
+        while !parse_slice.is_empty() {
+            let mut tv = tv_initial_value();
+            status = unpack_typval(&mut parse_slice, &mut tv);
+            if status != MPACK_OK {
+                break;
+            }
+            tv_list_append_owned_tv(ret_list, tv);
         }
-        tv_list_append_owned_tv(ret_list, tv);
+        status
+    };
+    if status != MPACK_OK {
+        emsg_mpack_error(status);
     }
 }
 

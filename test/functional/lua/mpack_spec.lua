@@ -115,4 +115,111 @@ describe('lua vim.mpack', function()
       eq(expected_header, result:sub(2, 2), 'dict key length ' .. len .. ' should use fixstr')
     end
   end)
+
+  it('round-trips strings larger than the packer buffer', function()
+    eq(
+      { true, true, true },
+      exec_lua(function()
+        local s = ('0123456789abcdef'):rep(256 * 1024) .. 'tail'
+        local packed = vim.mpack.encode({ s, 1, s })
+        local decoded = vim.mpack.decode(packed)
+        local packer_out = vim.mpack.Packer()({ s, 1, s })
+        return { decoded[1] == s and decoded[3] == s, decoded[2] == 1, packer_out == packed }
+      end)
+    )
+  end)
+
+  it('decodes fragmented binary and extension values', function()
+    eq(
+      true,
+      exec_lua(function()
+        local payload = 'a\000\255b'
+        local wire = string.char(0x92, 0xc4, #payload)
+          .. payload
+          .. string.char(0xc7, 3, 42)
+          .. 'xyz'
+        for split = 1, #wire - 1 do
+          local unpack = vim.mpack.Unpacker({
+            ext = {
+              [42] = function(tag, bytes)
+                return { tag, vim.mpack.decode(vim.mpack.encode(bytes)) }
+              end,
+            },
+          })
+          local partial, next_pos = unpack(wire:sub(1, split))
+          assert(partial == nil and next_pos == split + 1)
+          local value, final_pos = unpack(wire:sub(split + 1))
+          assert(final_pos == #wire - split + 1)
+          assert(value[1] == payload and value[2][1] == 42 and value[2][2] == 'xyz')
+        end
+        return true
+      end)
+    )
+  end)
+
+  it('reuses an unpacker for whole and fragmented strings', function()
+    eq(
+      true,
+      exec_lua(function()
+        local values =
+          { '', 'abc', ('x'):rep(100) .. '\000', { 'a\000', '', 'b' }, ('y'):rep(70000) }
+        local unpack = vim.mpack.Unpacker()
+        for _, v in ipairs(values) do
+          local wire = vim.mpack.encode(v)
+          local value, pos = unpack(wire)
+          assert(vim.deep_equal(value, v) and pos == #wire + 1)
+          if #wire > 1 then
+            local cut = math.floor(#wire / 2)
+            for _, piece in ipairs({ wire:sub(1, cut), wire:sub(cut + 1) }) do
+              value, pos = unpack(piece)
+              assert(pos == #piece + 1)
+            end
+            assert(vim.deep_equal(value, v))
+          end
+        end
+        return true
+      end)
+    )
+  end)
+
+  it('preserves streamed tokens when the unpacker grows', function()
+    eq(
+      true,
+      exec_lua(function()
+        local payload = 'a\000\255b'
+        local values = {
+          string.char(0xdb, 0, 0, 0, #payload) .. payload,
+          string.char(0xc7, #payload, 42) .. payload,
+        }
+        for _, depth in ipairs({ 31, 32, 63, 64 }) do
+          for _, encoded in ipairs(values) do
+            local wire = string.char(0x91):rep(depth) .. encoded
+            for split = 1, #wire do
+              local unpack = vim.mpack.Unpacker({
+                ext = {
+                  [42] = function(tag, bytes)
+                    assert(tag == 42)
+                    return bytes
+                  end,
+                },
+              })
+              local value, pos = unpack(wire:sub(1, split))
+              if split < #wire then
+                assert(value == nil and pos == split + 1)
+                value, pos = unpack(wire:sub(split + 1))
+                assert(pos == #wire - split + 1)
+              else
+                assert(pos == #wire + 1)
+              end
+              for _ = 1, depth do
+                value = value[1]
+              end
+              assert(value == payload)
+            end
+          end
+        end
+        return true
+      end)
+    )
+  end)
 end)

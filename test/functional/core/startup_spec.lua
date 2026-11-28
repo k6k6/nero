@@ -526,15 +526,17 @@ describe('startup', function()
       command([[set shellcmdflag=/s\ /c shellxquote=\"]])
     end
     os.remove('Xtest_startup_ttyout')
+    os.remove('Xtest_startup_pipe')
     finally(function()
       os.remove('Xtest_startup_ttyout')
+      os.remove('Xtest_startup_pipe')
     end)
-    -- Running in :terminal
-    fn.jobstart(
+    -- BSD cat can fail with EAGAIN when writing back to the shared PTY.
+    local job = fn.jobstart(
       (
         [["%s" -u NONE -i NONE --cmd "%s"]]
         .. [[ -c "call writefile([has('ttyin'), has('ttyout')], 'Xtest_startup_ttyout')"]]
-        .. [[ -c q | cat -v]]
+        .. [[ -c q | cat -v > Xtest_startup_pipe]]
       ):format(nvim_prog, nvim_set),
       {
         term = true,
@@ -550,6 +552,8 @@ describe('startup', function()
         read_file('Xtest_startup_ttyout')
       )
     end)
+    local status = fn.jobwait({ job }, 5000)
+    eq({ 0 }, status, table.concat(api.nvim_buf_get_lines(0, 0, -1, false), '\n'))
   end)
 
   it('input from pipe: has("ttyin")==0 has("ttyout")==1', function()
@@ -1947,6 +1951,30 @@ describe('runtime:', function()
       '+set rtp+=$FOO | set syntax',
     }, { term = true, env = { VIMRUNTIME = os.getenv('VIMRUNTIME') } })
     screen:expect({ any = 'syntax', none = 'Process exited 1' })
+  end)
+
+  it('does not rebuild search_path for each UI callback', function()
+    t.skip(is_os('win'), 'expanding $FOO in runtimepath does not use the shell')
+    clear()
+    local screen = Screen.new()
+    local shell_log = 'Xsearch_path_shell.log'
+    write_file('Xsearch_path_shell.sh', ('echo >> %s\nexec sh "$@"\n'):format(shell_log))
+    finally(function()
+      os.remove('Xsearch_path_shell.sh')
+      os.remove(shell_log)
+    end)
+    fn.jobstart({
+      nvim_prog,
+      '--clean',
+      '--cmd',
+      'set shell=sh\\ Xsearch_path_shell.sh',
+      '+lua require("vim._core.ui2").enable()',
+      '+set rtp+=$FOO | set syntax',
+    }, { term = true, env = { VIMRUNTIME = os.getenv('VIMRUNTIME') } })
+    screen:expect({ any = 'syntax', none = 'Process exited' })
+    -- Each build expands $FOO with the shell.
+    local _, builds = read_file(shell_log):gsub('\n', '')
+    ok(builds >= 1 and builds <= 2, '1 or 2 search_path builds', builds)
   end)
 end)
 

@@ -451,6 +451,7 @@ describe(':terminal', function()
     -- Start terminal smaller.
     local screen = Screen.new(50, 50, { rgb = false })
     feed([[:terminal<cr>]])
+    local job = eval('b:terminal_job_id')
 
     -- Generate very wide output.
     feed('ifor i in $(seq 1 10000); do echo -n $i; done\r\n')
@@ -460,5 +461,10 @@ describe(':terminal', function()
     command('call jobresize(b:terminal_job_id, 5000, 5000)')
 
     assert_alive()
+    screen:try_resize(50, 50)
+    command('call jobresize(b:terminal_job_id, 50, 50)')
+    fn.chansend(job, 'exit\n')
+    eq({ 0 }, fn.jobwait({ job }, 30000))
+    eq(0, n.quit_wait(30000))
   end)
 end)

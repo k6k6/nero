@@ -455,6 +455,29 @@ function M.check_close(noblock)
   session = nil
 end
 
+function M.quit_wait(timeout_ms)
+  assert(session)
+  local process = session._rpc_stream._stream
+  session:notify('nvim_command', 'qa!')
+  process:read_start()
+  local exited = vim.wait(timeout_ms, function()
+    return process.status ~= nil
+  end)
+  if not exited then
+    if process._proc and not process._proc:is_closing() then
+      process._proc:kill('sigkill')
+    end
+    vim.wait(2000, function()
+      return process.status ~= nil
+    end)
+  end
+  M.check_close(true)
+  if not exited then
+    error(('editor did not exit within %d ms'):format(timeout_ms))
+  end
+  return process.status, process.signal
+end
+
 local function close_extra_sessions(test_id, noblock)
   for s in pairs(sessions) do
     if s ~= session and (test_id == nil or (s.data and s.data.test_id == test_id)) then
@@ -530,13 +553,12 @@ function M.new_session(keep, ...)
     n_processes = n_processes - 1
     local delta = 0
     if closed then
-      uv.update_time() -- Update cached value of uv.now() (libuv: uv_now()).
-      delta = uv.now() - closed
+      delta = math.floor((uv.hrtime() - closed) / 1e6)
     end
     if delta > 500 then
       print(
-        ('\nNvim session %s took %d milliseconds to exit\n'):format(test_id, delta)
-          .. 'This indicates a likely problem with the test even if it passed!'
+        ('\nNvim session %s exit was observed after %d milliseconds\n'):format(test_id, delta)
+          .. 'This may reflect delayed event-loop delivery or a problem with the test.'
       )
       io.stdout:flush()
     end
