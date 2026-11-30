@@ -15,9 +15,9 @@ Terminal buffers behave like normal buffers, except:
 - With 'modifiable', lines can be edited but not deleted.
 - 'scrollback' controls how many lines are kept.
 - Output is followed ("tailed") if cursor is on the last line.
-- In Normal mode, a synchronized redraw that clears and replays history preserves
-  the reading position when the cursor line and its neighbors remain unique and
-  unchanged. Deleted or ambiguous text retains the usual history-clear behavior.
+- When reading earlier output in Normal mode, a synchronized history redraw
+  keeps the cursor on the same buffer line number, even if its text changes.
+  If that line no longer exists, the cursor moves to the new last line.
 - 'modified' is the default. You can set 'nomodified' to avoid a warning when
   closing the terminal buffer.
 - 'bufhidden' defaults to "hide".

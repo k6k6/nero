@@ -2508,7 +2508,7 @@ fn refresh_terminal(term_id: TermId) {
 
     let resized = refresh_size(term_id);
     // Snapshot at refresh time, so a user can keep browsing while a synchronized
-    // redraw is arriving in separate writes. Ordinary output does no text search.
+    // redraw is arriving in separate writes.
     let reading = with_term_mut(term_id, |term| {
         std::mem::take(&mut term.sync_scrollback_cleared)
             .then_some((term.sb_deleted - term.old_sb_deleted).min(ml_before as usize) as Linenr)
@@ -2517,7 +2517,7 @@ fn refresh_terminal(term_id: TermId) {
     refresh_scrollback(term_id, &buf);
     refresh_screen(term_id, &buf);
 
-    let reading = reading.map(|views| views.resolve(term_id, &buf));
+    let reading = reading.map(|views| views.unmoved(term_id, &buf));
     let ml_added = buf.b_ml.ml_line_count.get() - ml_before;
     adjust_topline_cursor(term_id, &buf, ml_added);
     if let Some(reading) = reading {

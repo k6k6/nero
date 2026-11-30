@@ -576,8 +576,9 @@ STARTUP
 
 TERMINAL
 
-• In Normal mode, |terminal| preserves the reading position across synchronized
-  history redraws when the cursor line and its neighbors can be uniquely matched.
+• When reading |terminal| history in Normal mode, synchronized redraws preserve
+  the cursor line number, or use the last line if the saved row no longer
+  exists.
 
 TREESITTER
 

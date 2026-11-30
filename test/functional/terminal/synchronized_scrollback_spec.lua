@@ -78,17 +78,17 @@ describe('terminal reading position across synchronized history redraws', functi
     screen:expect(table.concat(visible, '\n'))
   end)
 
-  it('follows surviving text when rows are inserted or removed before it', function()
+  it('stays at the saved row even if earlier lines are inserted or removed', function()
     table.insert(lines, 50, 'inserted one')
     table.insert(lines, 51, 'inserted two')
     redraw(lines)
-    eq({ 102, 4, 99 }, view())
+    eq({ 100, 4, 97 }, view())
 
     for _ = 1, 5 do
       table.remove(lines, 50)
     end
     redraw(lines)
-    eq({ 97, 4, 94 }, view())
+    eq({ 100, 4, 97 }, view())
   end)
 
   it('uses the latest reading position when a redraw arrives in fragments', function()
@@ -118,6 +118,7 @@ describe('terminal reading position across synchronized history redraws', functi
 
   it('preserves the saved reading position of a hidden buffer', function()
     n.command('enew')
+    lines[100] = 'hidden: replaced line'
     lines[202] = 'row 000202'
     redraw(lines)
     n.feed('<C-^>')
@@ -191,40 +192,40 @@ describe('terminal reading position across synchronized history redraws', functi
     eq({ 100, 4, 97 }, view())
   end)
 
-  it('does not restore text that was cleared', function()
+  it('keeps the row when all history is replaced', function()
     local replacement = {}
     for row = 1, 202 do
       replacement[row] = ('new session %06d'):format(row)
     end
     redraw(replacement)
-    eq({ 1, 0, 1 }, view())
+    eq({ 100, 4, 97 }, view())
   end)
 
-  it('does not guess between repeated reading contexts', function()
+  it('keeps the row between repeated prompts and blank lines', function()
     for _, row in ipairs({ 100, 150 }) do
       lines[row - 1], lines[row], lines[row + 1] = 'before', '', 'after'
     end
     redraw(lines)
-    read_at(100, 0, 97)
+    read_at(150, 0, 147)
     lines[202] = 'row 000202'
     redraw(lines)
-    eq({ 1, 0, 1 }, view())
+    eq({ 150, 0, 147 }, view())
   end)
 
-  it('does not guess when the redraw duplicates a previously unique context', function()
+  it('keeps the row when the redraw duplicates its text and neighbors', function()
     lines[149], lines[150], lines[151] = lines[99], lines[100], lines[101]
     lines[202] = 'row 000202'
     redraw(lines)
-    eq({ 1, 0, 1 }, view())
+    eq({ 100, 4, 97 }, view())
   end)
 
-  it('still clears history when a synchronized frame does not replay it', function()
+  it('clamps to the last available row when a synchronized clear shrinks the buffer', function()
     local replacement = { 'new prompt' }
     for _ = 2, 10 do
       replacement[#replacement + 1] = ''
     end
     redraw(replacement)
-    eq({ 1, 0, 1 }, view())
+    eq({ 10, 0 }, api.nvim_win_get_cursor(0))
   end)
 
   it(
@@ -249,13 +250,28 @@ describe('terminal reading position across synchronized history redraws', functi
     end
   )
 
-  it('recognizes a blank line from its unique neighbors', function()
-    lines[100] = ''
+  it('clamps the column to a valid character on the restored row', function()
+    -- Saved byte 4 is inside the second character of the replacement.
+    lines[100] = '猫狗'
     redraw(lines)
-    read_at(100, 0, 97)
-    lines[202] = 'row 000202'
+    eq({ 100, 3, 97 }, view())
+    lines[100] = 'x'
     redraw(lines)
     eq({ 100, 0, 97 }, view())
+  end)
+
+  it('keeps the row when pi changes its padding after a width change', function()
+    for row = 1, #lines do
+      lines[row] = ('%-50s'):format(lines[row])
+    end
+    redraw(lines)
+    read_at(100, 4, 97)
+    screen:try_resize(65, 10)
+    for row = 1, #lines do
+      lines[row] = ('%-65s'):format(lines[row])
+    end
+    redraw(lines)
+    eq({ 100, 4, 97 }, view())
   end)
 
   it('still clears history without synchronized output', function()

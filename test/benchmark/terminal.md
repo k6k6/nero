@@ -348,6 +348,9 @@ commands are documented in [INSTALL.md](../../INSTALL.md#reproducible-ghostty-bu
 
 ## Reading position across synchronized history redraws
 
+These historical results measure the original text-matching implementation,
+not the subsequent line-number restoration policy.
+
 Measured on 2026-11-26 on Linux x86_64 / AMD Ryzen 7 7840H, with rustc 1.99.0
 and release fat LTO. Three alternating pairs per backend compare commit
 `ffd1a4363bd1843810469fb33c987a2453dd939b` with the reading-position fix. The
@@ -398,3 +401,9 @@ Temporary workspace artifacts are in `/tmp/nero-pi-scrollback/`:
 `benchmark-samples.json`, `benchmark-summary.json`, `benchmark-binaries.json`
 (executable and library hashes), and `bench-{default,ghostty}-{1,2,3}-{baseline,changed}.log`.
 They are not repository fixtures.
+
+On the same Linux host, three alternating Ghostty release pairs compared the
+three-line matcher (`6af9cf28c6`) with restoring the saved line number. Both
+used the same native libraries and release flags. Median time for 20 redraws
+was 107.20 → 105.91 ms at 1,000 rows and 1174.94 → 1186.86 ms at 10,000
+rows. Removing the text search did not yield a consistent end-to-end speedup.
