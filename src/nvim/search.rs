@@ -125,9 +125,7 @@ use crate::option_vars::*;
 use crate::os::fs::CFile;
 use crate::os::input::{fast_breakcheck, line_breakcheck};
 use crate::os::time::{Timestamp, os_delay, os_time};
-use crate::path::{
-    K_PATH_CMP_EXPAND, K_PATH_CMP_FULL, path_equal, path_try_shorten_fname, to_slash,
-};
+use crate::path::{PathCmp, path_equal, path_try_shorten_fname, to_slash};
 use crate::plines::getvcol;
 use crate::profile::{Proftime, profile_passed_limit, profile_setlimit};
 use crate::regexp::{
@@ -190,7 +188,7 @@ pub struct SearchPattern {
     pub no_scs: bool,
     pub timestamp: Timestamp,
     pub off: SearchOffset,
-    pub additional_data: Option<AdditionalData>,
+    pub additional_data: Option<Box<AdditionalData>>,
 }
 
 impl SearchPattern {
@@ -3483,7 +3481,10 @@ pub fn find_pattern_in_path(
                         if path_equal(
                             nf.to_bytes(),
                             files[i as usize].name_ptr().map_or(b"", CStr::to_bytes),
-                            K_PATH_CMP_EXPAND | K_PATH_CMP_FULL,
+                            PathCmp::FileId {
+                                expand_env: true,
+                                full_name: true,
+                            },
                         ) {
                             if type_ != CHECK_PATH
                                 && action == ACTION_SHOW_ALL

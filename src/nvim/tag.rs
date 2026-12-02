@@ -51,8 +51,8 @@ use crate::option_vars::*;
 use crate::os::fs::{CFile, os_path_exists};
 use crate::os::input::{fast_breakcheck, line_breakcheck, os_breakcheck};
 use crate::path::{
-    FullName_save, K_PATH_CMP_EXPAND, K_PATH_CMP_FULL, PathCmpFlags, path_equal, path_has_wildcard,
-    path_tail, simplify_filename, to_slash_save, vim_isAbsName,
+    FullName_save, PathCmp, path_equal, path_has_wildcard, path_tail, simplify_filename,
+    to_slash_save, vim_isAbsName,
 };
 use crate::quickfix::{CMDBUFFSIZE, K_OPT_SWB_FLAG_USETAB, set_errorlist};
 use crate::regexp::{MAXCOL, RE_MAGIC, Regmatch, skip_regexp, vim_regcomp, vim_regexec};
@@ -3008,7 +3008,10 @@ fn test_for_current(
         retval = path_equal(
             fullname.as_bytes(),
             buf_ffname.to_bytes(),
-            (K_PATH_CMP_EXPAND | K_PATH_CMP_FULL) as PathCmpFlags,
+            PathCmp::FileId {
+                expand_env: true,
+                full_name: true,
+            },
         );
     }
     retval

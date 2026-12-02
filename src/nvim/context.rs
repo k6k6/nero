@@ -32,7 +32,7 @@ use crate::normal::Visualinfo;
 use crate::option::buf_copy_options;
 use crate::option_vars::*;
 use crate::os::fs::{MAXPATHL, os_chdir, os_dirname, os_dirname_cstr};
-use crate::path::{K_PATH_CMP_LITERAL, path_equal};
+use crate::path::{PathCmp, path_equal};
 use crate::register::{Yankreg, get_y_register};
 use crate::shada::{
     K_SHA_DA_FORCEIT, K_SHA_DA_NANOS, K_SHA_DA_NO_HISTORY, K_SHA_DA_NO_OPT, K_SHA_DA_WANT_INFO,
@@ -694,7 +694,7 @@ fn ctx_bufcwd_enter(cs: &mut CtxSwitch) {
         return;
     }
     let cwd = crate::memory::bytes_as_cstr(&cwd);
-    if path_equal(localdir.as_bytes(), cwd.to_bytes(), K_PATH_CMP_LITERAL) {
+    if path_equal(localdir.as_bytes(), cwd.to_bytes(), PathCmp::Literal) {
         return;
     }
     if cs.cs_ctxwin_idx < 0 && (cs.cs_flags & (K_CTX_KEEP_CWD | K_CTX_KEEP_DIRS)) == 0 {
@@ -718,7 +718,7 @@ fn ctx_in_entered_dir(cs: &CtxSwitch) -> bool {
         && path_equal(
             entered.to_bytes(),
             crate::memory::bytes_as_cstr(&cwd).to_bytes(),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         )
 }
 

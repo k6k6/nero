@@ -161,11 +161,30 @@ impl MpackParser {
     }
 }
 
-pub type MpackWalkCb<C> = Option<fn(w: &mut MpackParser, ctx: &mut C, node_idx: usize)>;
+/// Builds a value from the nodes `mpack_parse` visits.
+///
+/// `mpack_parse` calls these methods for every node. Implementations mark
+/// them `#[inline]` so they are compiled with the walker and can be inlined
+/// into its loop.
+pub trait MpackParseHandler {
+    /// Visits a node that is not a chunk once its token is read.
+    fn enter(&mut self, parser: &mut MpackParser, node_idx: usize);
+    /// Receives a chunk node's payload bytes, borrowed from the parser's input.
+    fn chunk(&mut self, parser: &mut MpackParser, node_idx: usize, chunk: &[u8]);
+    /// Visits a node once it and its children are complete.
+    fn exit(&mut self, parser: &mut MpackParser, node_idx: usize);
+}
 
-/// Receives a chunk node's payload bytes, borrowed from the parser's input.
-pub type MpackChunkCb<C> =
-    Option<fn(w: &mut MpackParser, ctx: &mut C, node_idx: usize, chunk: &[u8])>;
+/// Supplies the tokens `mpack_unparse` writes.
+///
+/// Implementations mark their methods `#[inline]`, as for
+/// [`MpackParseHandler`].
+pub trait MpackUnparseHandler {
+    /// Sets the token of a node before it is written.
+    fn enter(&mut self, parser: &mut MpackParser, node_idx: usize);
+    /// Visits a node once it and its children are written.
+    fn exit(&mut self, parser: &mut MpackParser, node_idx: usize);
+}
 
 pub fn mpack_parser_init(parser: &mut MpackParser, capacity: MpackUint32) {
     mpack_tokbuf_init(&mut parser.tokbuf);
@@ -195,15 +214,13 @@ pub fn mpack_parser_grow(p: &mut MpackParser) {
 /// Enters `tok`, or exits finished nodes if the previous call entered one.
 ///
 /// `chunk` holds the payload when `tok` is a chunk read from the input; it
-/// goes to `chunk_cb` instead of `enter_cb`.
-pub fn mpack_parse_tok<C: ?Sized>(
+/// goes to `handler.chunk` instead of `handler.enter`.
+#[inline]
+pub fn mpack_parse_tok<H: MpackParseHandler + ?Sized>(
     parser: &mut MpackParser,
-    ctx: &mut C,
+    handler: &mut H,
     tok: MpackToken,
     chunk: Option<&[u8]>,
-    enter_cb: MpackWalkCb<C>,
-    chunk_cb: MpackChunkCb<C>,
-    exit_cb: MpackWalkCb<C>,
 ) -> i32 {
     if parser.status == MPACK_EXCEPTION {
         return MPACK_EXCEPTION;
@@ -215,14 +232,9 @@ pub fn mpack_parse_tok<C: ?Sized>(
         }
         let n_idx = mpack_parser_push(parser);
         parser.items[n_idx].tok = tok;
-        match (chunk, chunk_cb) {
-            (Some(bytes), Some(cb)) => cb(parser, ctx, n_idx, bytes),
-            (Some(_), None) => {}
-            (None, _) => {
-                if let Some(cb) = enter_cb {
-                    cb(parser, ctx, n_idx);
-                }
-            }
+        match chunk {
+            Some(bytes) => handler.chunk(parser, n_idx, bytes),
+            None => handler.enter(parser, n_idx),
         }
         if parser.status == MPACK_EXCEPTION {
             return MPACK_EXCEPTION;
@@ -233,9 +245,7 @@ pub fn mpack_parse_tok<C: ?Sized>(
 
     parser.exiting = 0;
     while let Some(n_idx) = mpack_parser_pop(parser) {
-        if let Some(cb) = exit_cb {
-            cb(parser, ctx, n_idx);
-        }
+        handler.exit(parser, n_idx);
         if parser.status == MPACK_EXCEPTION {
             return MPACK_EXCEPTION;
         }
@@ -247,12 +257,11 @@ pub fn mpack_parse_tok<C: ?Sized>(
     MPACK_EOF
 }
 
-pub fn mpack_unparse_tok<C: ?Sized>(
+#[inline]
+pub fn mpack_unparse_tok<H: MpackUnparseHandler + ?Sized>(
     parser: &mut MpackParser,
-    ctx: &mut C,
+    handler: &mut H,
     tok: &mut MpackToken,
-    enter_cb: MpackWalkCb<C>,
-    exit_cb: MpackWalkCb<C>,
 ) -> i32 {
     if parser.status == MPACK_EXCEPTION {
         return MPACK_EXCEPTION;
@@ -263,9 +272,7 @@ pub fn mpack_unparse_tok<C: ?Sized>(
             return MPACK_NOMEM;
         }
         let n_idx = mpack_parser_push(parser);
-        if let Some(cb) = enter_cb {
-            cb(parser, ctx, n_idx);
-        }
+        handler.enter(parser, n_idx);
         *tok = parser.items[n_idx].tok.clone();
         if parser.status == MPACK_EXCEPTION {
             return MPACK_EXCEPTION;
@@ -276,9 +283,7 @@ pub fn mpack_unparse_tok<C: ?Sized>(
 
     parser.exiting = 0;
     while let Some(n_idx) = mpack_parser_pop(parser) {
-        if let Some(cb) = exit_cb {
-            cb(parser, ctx, n_idx);
-        }
+        handler.exit(parser, n_idx);
         if parser.status == MPACK_EXCEPTION {
             return MPACK_EXCEPTION;
         }
@@ -290,13 +295,15 @@ pub fn mpack_unparse_tok<C: ?Sized>(
     MPACK_EOF
 }
 
-pub fn mpack_parse<C: ?Sized>(
+/// Parses tokens from `buf`, passing each node to `handler`.
+///
+/// Inlined so each caller's codegen unit compiles the walker together with
+/// the handler's methods.
+#[inline]
+pub fn mpack_parse<H: MpackParseHandler + ?Sized>(
     parser: &mut MpackParser,
-    ctx: &mut C,
+    handler: &mut H,
     buf: &mut &[u8],
-    enter_cb: MpackWalkCb<C>,
-    chunk_cb: MpackChunkCb<C>,
-    exit_cb: MpackWalkCb<C>,
 ) -> i32 {
     let mut status = MPACK_EOF;
     if parser.status == MPACK_EXCEPTION {
@@ -323,15 +330,7 @@ pub fn mpack_parse<C: ?Sized>(
         }
 
         loop {
-            status = mpack_parse_tok(
-                parser,
-                ctx,
-                std::mem::take(&mut tok),
-                chunk.take(),
-                enter_cb,
-                chunk_cb,
-                exit_cb,
-            );
+            status = mpack_parse_tok(parser, handler, std::mem::take(&mut tok), chunk.take());
             if parser.status == MPACK_EXCEPTION {
                 return MPACK_EXCEPTION;
             }
@@ -352,12 +351,14 @@ pub fn mpack_parse<C: ?Sized>(
     status
 }
 
-pub fn mpack_unparse<C: ?Sized>(
+/// Writes tokens to `buf` from the nodes `handler` supplies.
+///
+/// Inlined for the same reason as `mpack_parse`.
+#[inline]
+pub fn mpack_unparse<H: MpackUnparseHandler + ?Sized>(
     parser: &mut MpackParser,
-    ctx: &mut C,
+    handler: &mut H,
     buf: &mut &mut [u8],
-    enter_cb: MpackWalkCb<C>,
-    exit_cb: MpackWalkCb<C>,
 ) -> i32 {
     let mut status = MPACK_EOF;
     if parser.status == MPACK_EXCEPTION {
@@ -368,7 +369,7 @@ pub fn mpack_unparse<C: ?Sized>(
         let mut tok = MpackToken::new();
 
         if parser.tokbuf.plen == 0 {
-            parser.status = mpack_unparse_tok(parser, ctx, &mut tok, enter_cb, exit_cb);
+            parser.status = mpack_unparse_tok(parser, handler, &mut tok);
         }
 
         if parser.status == MPACK_EXCEPTION {
@@ -396,6 +397,7 @@ const fn mpack_parser_full(parser: &MpackParser) -> bool {
     parser.size == parser.capacity
 }
 
+#[inline]
 fn mpack_parser_push(parser: &mut MpackParser) -> usize {
     debug_assert!(parser.size < parser.capacity);
     let top_idx = (parser.size as usize) + 1;
@@ -408,6 +410,7 @@ fn mpack_parser_push(parser: &mut MpackParser) -> usize {
     top_idx
 }
 
+#[inline]
 fn mpack_parser_pop(parser: &mut MpackParser) -> Option<usize> {
     debug_assert!(parser.size != 0);
     let top_idx = parser.size as usize;

@@ -187,8 +187,8 @@ use crate::os::lang::ex_language;
 use crate::os::shell::shell_build_argv;
 use crate::os::time::os_hrtime;
 use crate::path::{
-    FullName_save, K_PATH_CMP_LITERAL, path_equal, path_has_wildcard, path_tail,
-    path_try_shorten_fname, to_slash, to_slash_save,
+    FullName_save, PathCmp, path_equal, path_has_wildcard, path_tail, path_try_shorten_fname,
+    to_slash, to_slash_save,
 };
 use crate::plines::plines_m_win_fill;
 use crate::popupmenu::pum_make_popup;
@@ -4965,14 +4965,14 @@ fn is_other_file(fnum: i32, ffname: Option<&CStr>) -> bool {
         return false;
     }
 
-    if !curbuf().file_id_valid.get()
+    if curbuf().file_id.get().is_none()
         && curbuf().b_sfname.get().is_some()
         && !curbuf().sfname_bytes().is_empty()
     {
         return !path_equal(
             ffname.to_bytes(),
             &curbuf().sfname_bytes(),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         );
     }
 
@@ -8438,6 +8438,16 @@ pub fn replace_makeprg(
     arg
 }
 
+/// The offset of the first place in `arg` where `expand_filename` may find a
+/// special string: `%`, `#`, `<`, or a `` `=expr` `` to skip.
+fn find_cmdline_special(arg: &[u8]) -> Option<usize> {
+    arg.iter().enumerate().find_map(|(i, &b)| match b {
+        b'%' | b'#' | b'<' => Some(i),
+        b'`' if arg.get(i + 1) == Some(&b'=') => Some(i),
+        _ => None,
+    })
+}
+
 pub fn expand_filename(
     eap: &mut Exarg,
     errormsgp: &mut Option<std::borrow::Cow<'static, std::ffi::CStr>>,
@@ -8446,24 +8456,19 @@ pub fn expand_filename(
     let mut has_wildcards = path_has_wildcard(eap.arg.wrapping_add(arg_off).as_bytes(), true);
 
     loop {
-        let rem = eap.arg.wrapping_add(arg_off);
-        if rem.is_empty() {
+        let arg = eap.arg.as_bytes();
+        let Some(special) = arg.get(arg_off..).and_then(find_cmdline_special) else {
             break;
-        }
-        if rem.as_bytes().starts_with(b"`=") {
-            arg_off += 2;
-            let after_tick = eap.arg.wrapping_add(arg_off);
-            let mut p_bytes = after_tick.as_bytes();
-            let base_len = p_bytes.len();
+        };
+        arg_off += special;
+        if arg[arg_off] == b'`' {
+            // Skip over `=expr`, wildcards in it are not expanded.
+            let mut p_bytes = &arg[arg_off + 2..];
             skip_expr(&mut p_bytes, None);
-            arg_off += base_len - p_bytes.len();
-            if eap.arg.byte_at(arg_off) == b'`' {
+            arg_off = arg.len() - p_bytes.len();
+            if p_bytes.first() == Some(&b'`') {
                 arg_off += 1;
             }
-            continue;
-        }
-        if !crate::strings::vim_haschr(c"%#<", i32::from(rem.first_byte())) {
-            arg_off += 1;
             continue;
         }
 
@@ -11013,7 +11018,7 @@ pub fn do_chdir(new_dir: Option<&[u8]>, scope: CdScope) -> bool {
 
     let dir_differs = pdir
         .as_ref()
-        .is_none_or(|p| !path_equal(p.as_bytes(), new_dir_owned.as_bytes(), K_PATH_CMP_LITERAL));
+        .is_none_or(|p| !path_equal(p.as_bytes(), new_dir_owned.as_bytes(), PathCmp::Literal));
     if dir_differs {
         if !bcd_active {
             do_autocmd_dirchanged(&new_dir_owned, scope, K_CD_CAUSE_MANUAL, true);

@@ -43,7 +43,7 @@ use crate::os::fs::{MAXPATHL, os_remove};
 use crate::os::input::{fast_breakcheck, line_breakcheck};
 #[cfg(windows)]
 use crate::path::path_to_slash;
-use crate::path::{K_PATH_CMP_EXPAND, K_PATH_CMP_LITERAL, PathCmpFlags, path_equal, path_tail};
+use crate::path::{PathCmp, path_equal, path_tail};
 use crate::regexp::{MAXCOL, RE_MAGIC, Regmatch, Regprog, vim_regexec, vim_regexec_prog};
 use crate::runtime::{DIP_ALL, RuntimeCallback, do_in_runtimepath};
 use crate::search::{BACKWARD, Direction, FORWARD, K_SHM_SEARCH, do_search};
@@ -1693,7 +1693,7 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
                 && path_equal(
                     &lang[(len - 4) as usize..len as usize],
                     b".spl",
-                    K_PATH_CMP_LITERAL as PathCmpFlags,
+                    PathCmp::Literal,
                 ) {
                 let lang_bytes = &lang[..len as usize];
                 let tail_bytes = path_tail(lang_bytes);
@@ -1727,7 +1727,10 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
                                     path_equal(
                                         lang_bytes,
                                         f.as_bytes(),
-                                        K_PATH_CMP_EXPAND as PathCmpFlags,
+                                        PathCmp::FileId {
+                                            expand_env: true,
+                                            full_name: false,
+                                        },
                                     )
                                 })
                             })
@@ -1797,7 +1800,10 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
                                 path_equal(
                                     lang_bytes,
                                     f.as_bytes(),
-                                    K_PATH_CMP_EXPAND as PathCmpFlags,
+                                    PathCmp::FileId {
+                                        expand_env: true,
+                                        full_name: false,
+                                    },
                                 )
                             })
                         } else {
@@ -1864,7 +1870,14 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
                 let mut c = 0;
                 while c < ga.len() {
                     if ga[c].lp_slang.rc().sl_fname.as_ref().is_some_and(|p| {
-                        path_equal(spf_b, p.as_bytes(), K_PATH_CMP_EXPAND as PathCmpFlags)
+                        path_equal(
+                            spf_b,
+                            p.as_bytes(),
+                            PathCmp::FileId {
+                                expand_env: true,
+                                full_name: false,
+                            },
+                        )
                     }) {
                         break;
                     }
@@ -1884,7 +1897,14 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
                     .find(|(_, s)| {
                         s.as_ref().is_some_and(|s| {
                             s.sl_fname.as_ref().is_some_and(|f| {
-                                path_equal(spf_b, f.as_bytes(), K_PATH_CMP_EXPAND as PathCmpFlags)
+                                path_equal(
+                                    spf_b,
+                                    f.as_bytes(),
+                                    PathCmp::FileId {
+                                        expand_env: true,
+                                        full_name: false,
+                                    },
+                                )
                             })
                         })
                     })

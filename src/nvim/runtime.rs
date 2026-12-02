@@ -63,9 +63,9 @@ use crate::os::fs::{PATHSEP, os_file_is_readable, os_isdir, os_open, os_set_cloe
 use crate::os::input::line_breakcheck;
 use crate::os::stdpaths::{XDGVarType, get_appname, stdpaths_get_xdg_var};
 use crate::path::{
-    ENV_SEPCHAR, EW_DIR, EW_FILE, EW_NOBREAK, K_PATH_CMP_LITERAL, add_pathsep, after_pathsep,
-    append_path, fix_fname, gen_expand_wildcards_vec, get_past_head, path_cmp, path_equal,
-    path_tail, path_with_extension, to_slash, vim_ispathsep, vim_ispathsep_nocolon,
+    ENV_SEPCHAR, EW_DIR, EW_FILE, EW_NOBREAK, PathCmp, add_pathsep, after_pathsep, append_path,
+    fix_fname, gen_expand_wildcards_vec, get_past_head, path_cmp, path_equal, path_tail,
+    path_with_extension, to_slash, vim_ispathsep, vim_ispathsep_nocolon,
 };
 use crate::profile::{
     Estack, Proftime, Scriptitem, prof_child_enter, prof_child_exit, profile_add, profile_end,
@@ -1441,7 +1441,8 @@ fn add_pack_dir_to_rtp(fname_cstr: &std::ffi::CStr, is_pack: bool) -> bool {
                     rtp_ffname.as_bytes(),
                     ffname_owned.as_bytes(),
                     fname_len,
-                ) == 0
+                )
+                .is_eq()
                 {
                     insp_off = Some(entry_off);
                 }
@@ -1617,7 +1618,7 @@ fn add_pack_plugins(opt: bool, fnames: &[std::ffi::CString], all: bool, action: 
             let mut p = p_rtp.as_bytes();
             while !p.is_empty() {
                 let part_len = copy_option_part(&mut p, &mut buf[..MAXPATHL], c",");
-                if path_equal(&buf[..part_len], fname_cstr.as_bytes(), K_PATH_CMP_LITERAL) {
+                if path_equal(&buf[..part_len], fname_cstr.as_bytes(), PathCmp::Literal) {
                     found = true;
                     break;
                 }
@@ -2959,7 +2960,7 @@ pub fn find_script_by_name(name: &std::ffi::CStr) -> Option<i32> {
         let matched = with_script_item(sid, |si| {
             si.sn_name
                 .as_ref()
-                .is_some_and(|sn| path_equal(sn.as_bytes(), name.to_bytes(), K_PATH_CMP_LITERAL))
+                .is_some_and(|sn| path_equal(sn.as_bytes(), name.to_bytes(), PathCmp::Literal))
         });
         if matched {
             return Some(sid);

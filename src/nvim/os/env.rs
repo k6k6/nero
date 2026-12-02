@@ -727,7 +727,8 @@ fn remove_tail(path_slice: &[u8], pend_off: usize, dirname: &[u8]) -> usize {
             &path_slice[new_tail_off..pend_off],
             dirname,
             len,
-        ) == 0
+        )
+        .is_eq()
             && (new_tail_off == 0 || after_pathsep(&path_slice[..new_tail_off]))
         {
             return new_tail_off;
@@ -975,7 +976,8 @@ pub fn home_replace(
                         &src_bytes[src_idx..],
                         p.to_bytes(),
                         len,
-                    ) == 0
+                    )
+                    .is_eq()
                 });
 
             let next_b = src_bytes.get(src_idx + len).copied().unwrap_or(0);

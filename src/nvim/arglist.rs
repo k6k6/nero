@@ -27,9 +27,8 @@ use crate::normal::reset_visual_and_resel;
 use crate::option_vars::*;
 use crate::os::input::os_breakcheck;
 use crate::path::{
-    EW_ADDSLASH, EW_DIR, EW_FILE, EW_NOTFOUND, EW_NOTWILD, FullName_save, K_PATH_CMP_EXPAND,
-    K_PATH_CMP_FULL, K_PATH_CMP_LITERAL, expand_wildcards_vec, fix_fname, gen_expand_wildcards_vec,
-    path_equal,
+    EW_ADDSLASH, EW_DIR, EW_FILE, EW_NOTFOUND, EW_NOTWILD, FullName_save, PathCmp,
+    expand_wildcards_vec, fix_fname, gen_expand_wildcards_vec, path_equal,
 };
 use crate::regexp::{RE_MAGIC, Regmatch, vim_regcomp, vim_regexec};
 use crate::strings::gettext;
@@ -454,7 +453,10 @@ pub fn editing_arg_idx(win: &WinInfoInfo) -> bool {
         path_equal(
             alist_name(&entry).as_deref().map_or(b"", CStr::to_bytes),
             ffname.to_bytes(),
-            K_PATH_CMP_EXPAND | K_PATH_CMP_FULL,
+            PathCmp::FileId {
+                expand_env: true,
+                full_name: true,
+            },
         )
     })
 }
@@ -480,7 +482,10 @@ pub fn check_arg_idx(win: &WinInfoInfo) {
                             .as_deref()
                             .map_or(b"", CStr::to_bytes),
                         buf.ffname_cstr().to_bytes(),
-                        K_PATH_CMP_EXPAND | K_PATH_CMP_FULL,
+                        PathCmp::FileId {
+                            expand_env: true,
+                            full_name: true,
+                        },
                     ))
             {
                 workspace_state().arg_had_last.set(true);
@@ -693,7 +698,7 @@ pub fn ex_argdedupe(_eap: &mut Exarg) {
             let dup = path_equal(
                 first_fullname.as_deref().map_or(b"", CStr::to_bytes),
                 second_fullname.as_deref().map_or(b"", CStr::to_bytes),
-                K_PATH_CMP_LITERAL,
+                PathCmp::Literal,
             );
 
             if dup {
@@ -883,7 +888,10 @@ fn arg_all_close_unused_windows(aall: &mut ArgAllState) {
                             || path_equal(
                                 alist_name(entry).as_deref().map_or(b"", CStr::to_bytes),
                                 buf.ffname_cstr().to_bytes(),
-                                K_PATH_CMP_EXPAND | K_PATH_CMP_FULL,
+                                PathCmp::FileId {
+                                    expand_env: true,
+                                    full_name: true,
+                                },
                             ))
                     {
                         let mut weight: i32 = 1;

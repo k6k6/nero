@@ -2434,7 +2434,9 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
         with_maphash_list(local_state, tb_b1, |global_list| {
             let cb = curbuf();
             cb.with_maphash(|buf_maphash| {
-                let buf_list = buf_maphash[map_hash(local_state, tb_b1 as u8)].as_slice();
+                let buf_list = buf_maphash.map_or(&[][..], |maphash| {
+                    maphash[map_hash(local_state, tb_b1 as u8)].as_slice()
+                });
                 for cand in buf_list.iter().chain(global_list) {
                     let m_keys_slice = cand.m_keys.as_bytes();
                     let mut key_iter: &[u8] = m_keys_slice;

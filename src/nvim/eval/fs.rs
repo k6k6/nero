@@ -227,7 +227,8 @@ pub fn modify_fname(
                         p_cstr.to_bytes(),
                         crate::memory::bytes_until_nul(&dirname),
                         dirnamelen,
-                    ) == 0
+                    )
+                    .is_eq()
                     {
                         let p_bytes = p_cstr.to_bytes();
                         let p_rem = p_bytes.get(dirnamelen..).unwrap_or(&[]);

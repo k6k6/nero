@@ -16,11 +16,10 @@ use crate::mbyte::{mb_strcmp_ic, utf_fold, utfc_ptr2len};
 use crate::memory::bytes_to_cstring;
 use crate::option::copy_option_part;
 use crate::option_vars::*;
-use crate::os::env::{expand_env_esc, expand_env_save_opt, os_getenv_cstr, vim_env_iter};
+use crate::os::env::{expand_env_save, expand_env_save_opt, os_getenv_cstr, vim_env_iter};
 use crate::os::fs::{
-    FileID, FileInfo, MAXPATHL, os_can_exe, os_dirname, os_file_is_readable, os_fileid,
-    os_fileid_equal, os_fileinfo, os_fileinfo_id_equal, os_fileinfo_link, os_isdir, os_path_exists,
-    os_realpath,
+    FileInfo, MAXPATHL, os_can_exe, os_dirname, os_file_is_readable, os_fileid, os_fileinfo,
+    os_fileinfo_id_equal, os_fileinfo_link, os_isdir, os_path_exists, os_realpath,
 };
 use crate::os::input::os_breakcheck;
 use crate::os::shell::get_cmd_output;
@@ -41,7 +40,7 @@ pub fn remove_duplicate_strings(fnames: &mut Vec<std::ffi::CString>) {
         if path_equal(
             fnames[i - 1].as_bytes(),
             fnames[i].as_bytes(),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         ) {
             fnames.remove(i);
         }
@@ -74,7 +73,20 @@ pub fn concat_cstrings(strings: &[std::ffi::CString], sep: &std::ffi::CStr) -> s
     }
 }
 
-pub type PathCmpFlags = i32;
+/// How [`path_equal`] decides whether two paths name the same file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathCmp {
+    /// Compare the names, ignoring case if 'fileignorecase' is set. A URL must also have the
+    /// same length.
+    Literal,
+    /// Compare the file IDs of existing files.
+    FileId {
+        /// Expand environment variables in the first path.
+        expand_env: bool,
+        /// Compare the full names if neither file exists.
+        full_name: bool,
+    },
+}
 
 const MAXSUFLEN: usize = 30;
 
@@ -119,10 +131,6 @@ pub const EW_EMPTYOK: i32 = 0x8000;
 pub const EW_NOTENV: i32 = 0x10000;
 pub const EW_CDPATH: i32 = 0x20000;
 pub const EW_NOBREAK: i32 = 0x40000;
-
-pub const K_PATH_CMP_LITERAL: PathCmpFlags = 1 << 0;
-pub const K_PATH_CMP_EXPAND: PathCmpFlags = 1 << 1;
-pub const K_PATH_CMP_FULL: PathCmpFlags = 1 << 2;
 
 struct PathModuleState {
     scandir_count: std::cell::Cell<i32>,
@@ -169,58 +177,45 @@ pub fn to_slash_save(p: Option<&[u8]>) -> Option<std::ffi::CString> {
     }
 }
 
-pub fn path_equal(s1: &[u8], s2: &[u8], flags: PathCmpFlags) -> bool {
-    let s1_bytes = crate::memory::bytes_until_nul(s1);
-    let s2_bytes = crate::memory::bytes_until_nul(s2);
-    let mut expanded_s1 = [0u8; MAXPATHL];
-    let mut s2_buf = [0u8; MAXPATHL];
-    let mut full1 = [0u8; MAXPATHL];
-    let mut full2 = [0u8; MAXPATHL];
-    let mut file_id1 = FileID {
-        inode: 0,
-        device_id: 0,
+/// Check whether `s1` and `s2` name the same file, as `cmp` selects. The paths must not contain
+/// NUL.
+pub fn path_equal(s1: &[u8], s2: &[u8], cmp: PathCmp) -> bool {
+    debug_assert!(!s1.contains(&b'\0') && !s2.contains(&b'\0'));
+
+    let PathCmp::FileId {
+        expand_env,
+        full_name,
+    } = cmp
+    else {
+        let is_url = path_with_url(s1) || path_with_url(s2);
+        // URL comparison is scheme-agnostic, so a trailing slash is significant.
+        return (!is_url || s1.len() == s2.len())
+            && path_cmp(opt_vars().p_fic.get(), s1, s2, MAXPATHL).is_eq();
     };
-    let mut file_id2 = FileID {
-        inode: 0,
-        device_id: 0,
+
+    let s1 = if expand_env {
+        expand_env_save(&bytes_to_cstring(s1))
+    } else {
+        bytes_to_cstring(&s1[..s1.len().min(MAXPATHL - 1)])
     };
-
-    debug_assert!((flags & K_PATH_CMP_LITERAL) == 0 || flags == K_PATH_CMP_LITERAL);
-
-    if flags == K_PATH_CMP_LITERAL {
-        let is_url = path_with_url(s1_bytes) || path_with_url(s2_bytes);
-        return (!is_url || s1_bytes.len() == s2_bytes.len())
-            && path_cmp(opt_vars().p_fic.get(), s1_bytes, s2_bytes, MAXPATHL) == 0;
+    let s2 = bytes_to_cstring(s2);
+    match (os_fileid(&s1), os_fileid(&s2)) {
+        (Some(id1), Some(id2)) => id1 == id2,
+        (None, None) if full_name => {
+            let mut full1 = [0u8; MAXPATHL];
+            let mut full2 = [0u8; MAXPATHL];
+            vim_full_name(Some(s1.as_bytes()), &mut full1, false);
+            vim_full_name(Some(s2.as_bytes()), &mut full2, false);
+            path_cmp(
+                opt_vars().p_fic.get(),
+                crate::memory::bytes_until_nul(&full1),
+                crate::memory::bytes_until_nul(&full2),
+                MAXPATHL,
+            )
+            .is_eq()
+        }
+        _ => false,
     }
-
-    crate::memory::copy_bytes_to_c_buf(&mut s2_buf, s2_bytes);
-    let s2_cstr = crate::memory::bytes_as_cstr(&s2_buf);
-
-    if (flags & K_PATH_CMP_EXPAND) != 0 {
-        let mut s1_buf = [0u8; MAXPATHL];
-        crate::memory::copy_bytes_to_c_buf(&mut s1_buf, s1_bytes);
-        expand_env_esc(
-            crate::memory::bytes_as_cstr(&s1_buf),
-            &mut expanded_s1,
-            None,
-            false,
-            None,
-        );
-    } else if flags != 0 {
-        crate::memory::copy_bytes_to_c_buf(&mut expanded_s1, s1_bytes);
-    }
-
-    let id_ok1 = os_fileid(crate::memory::bytes_as_cstr(&expanded_s1), &mut file_id1);
-    let id_ok2 = os_fileid(s2_cstr, &mut file_id2);
-    if id_ok1 && id_ok2 && os_fileid_equal(&file_id1, &file_id2) {
-        return true;
-    }
-    if !id_ok1 && !id_ok2 && (flags & K_PATH_CMP_FULL) != 0 {
-        vim_full_name(Some(&expanded_s1), &mut full1, false);
-        vim_full_name(Some(s2_bytes), &mut full2, false);
-        return path_cmp(opt_vars().p_fic.get(), &full1, &full2, MAXPATHL) == 0;
-    }
-    false
 }
 
 pub fn path_tail(fname: &[u8]) -> &[u8] {
@@ -687,7 +682,8 @@ fn do_path_expand(
                         &path_bytes[len.min(path_bytes.len())..],
                         name_bytes,
                         e_pos - s_idx,
-                    ) == 0);
+                    )
+                    .is_eq());
             if dot_ok && reg_ok {
                 len += format_to_buf!(&mut buf_vec[s_idx..], c"%s", name) as usize;
                 if len + 1 >= buflen {
@@ -732,16 +728,8 @@ fn do_path_expand(
 
     let matches = gap.len() - start_len;
     if matches > 0 && !input_state().got_int.get() {
-        gap[start_len..].sort_by(|a, b| {
-            let cmp = path_cmp(opt_vars().p_fic.get(), a.as_bytes(), b.as_bytes(), MAXPATHL);
-            if cmp < 0 {
-                Ordering::Less
-            } else if cmp > 0 {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        });
+        gap[start_len..]
+            .sort_by(|a, b| path_cmp(opt_vars().p_fic.get(), a.as_bytes(), b.as_bytes(), MAXPATHL));
     }
     matches
 }
@@ -778,7 +766,7 @@ fn is_unique(maybe_unique: &[u8], gap: &[std::ffi::CString], i: usize) -> bool {
         }
         let offset = other_bytes.len() - candidate_len;
         let rival = &other_bytes[offset..];
-        if path_equal(maybe_unique, rival, K_PATH_CMP_LITERAL)
+        if path_equal(maybe_unique, rival, PathCmp::Literal)
             && (offset == 0 || vim_ispathsep(i32::from(other_bytes[offset - 1])))
         {
             return false;
@@ -925,7 +913,8 @@ fn uniquefy_paths(gap: &mut Vec<std::ffi::CString>, pattern: &[u8], path_option:
         let dir_end = gettail_dir(path_bytes);
 
         let dir_len = path_bytes.len() - dir_end.len();
-        let is_in_curdir = path_cmp(opt_vars().p_fic.get(), &curdir_arr, path_bytes, dir_len) == 0
+        let is_in_curdir = path_cmp(opt_vars().p_fic.get(), &curdir_arr, path_bytes, dir_len)
+            .is_eq()
             && curdir_arr[dir_len] == 0;
         if is_in_curdir {
             in_curdir[i] = Some(gap[i].clone());
@@ -1625,28 +1614,25 @@ pub fn path_is_url(bytes: &[u8]) -> bool {
     bytes.starts_with(b":/")
 }
 
+/// Check whether `fname` is a URL rather than a file path: "deno:/a" and "fugitive:///a" are
+/// URLs; "C:/a" (a drive letter) and "mailto:a" are not.
 pub fn path_with_url(fname: &[u8]) -> bool {
-    let bytes = crate::memory::bytes_until_nul(fname);
-    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+    // The first character must be alpha.
+    if !fname.first().is_some_and(u8::is_ascii_alphabetic) {
         return false;
     }
 
-    if path_has_drive_letter(bytes) {
-        return false;
-    }
+    // The scheme is alpha, digit, '+', '-' and '.', following RFC 3986.
+    let scheme_len = fname
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+        .unwrap_or(fname.len());
 
-    let mut i: usize = 1;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.'))
-    {
-        i += 1;
-    }
-
-    if matches!(bytes[i - 1], b'+' | b'-' | b'.') {
-        return false;
-    }
-
-    bytes[i..].starts_with(b":/")
+    // A one-character scheme is a drive letter, and the last character must not be '+', '-'
+    // or '.'. Then ":/" must follow.
+    scheme_len >= 2
+        && !matches!(fname[scheme_len - 1], b'+' | b'-' | b'.')
+        && path_is_url(&fname[scheme_len..])
 }
 
 pub fn path_with_extension(path: &[u8], extension: &[u8]) -> bool {
@@ -1780,94 +1766,144 @@ pub fn same_directory(f1: Option<&[u8]>, f2: Option<&[u8]>) -> bool {
     let t2 = path_tail_with_sep(f2_bytes);
     let d1 = ffname_slice.len() - t1.len();
     let d2 = f2_bytes.len() - t2.len();
-    d1 == d2 && path_cmp(opt_vars().p_fic.get(), ffname_slice, f2_bytes, d1) == 0
+    d1 == d2 && path_cmp(opt_vars().p_fic.get(), ffname_slice, f2_bytes, d1).is_eq()
 }
 
-pub fn path_fold_char(ic: bool, p: &[u8], len: &mut i32) -> i32 {
-    let b0 = p.first().copied().unwrap_or(0);
-    if vim_ispathsep_nocolon(i32::from(b0)) {
-        *len = 1;
-        return i32::from(PATHSEP);
-    }
-    *len = if ic {
-        crate::mbyte::utfc_slice2len(p) as i32
+/// Returns the character at the start of `p` as [`path_cmp`] compares it, with its length in
+/// bytes, or `None` at the end of the path: the end of `p`, a NUL byte, or a character that
+/// decodes to NUL. A separator folds to [`PATHSEP`]; with `ic`, a character folds its case.
+#[inline]
+pub fn path_fold_char(ic: bool, p: &[u8]) -> Option<(i32, usize)> {
+    let &b0 = p.first()?;
+    let (c, len) = if ic && !vim_ispathsep_nocolon(i32::from(b0)) {
+        (
+            utf_fold(crate::mbyte::utf_slice2char(p)),
+            crate::mbyte::utfc_slice2len(p),
+        )
     } else {
-        1
+        (i32::from(fold_sep(b0)), 1)
     };
-    if ic {
-        utf_fold(crate::mbyte::utf_slice2char(p))
+    (c != i32::from(NUL)).then_some((c, len))
+}
+
+/// Returns [`PATHSEP`] for a separator byte, or the byte itself.
+#[inline]
+fn fold_sep(b: u8) -> u8 {
+    if vim_ispathsep_nocolon(i32::from(b)) {
+        PATHSEP
     } else {
-        i32::from(b0)
+        b
     }
 }
 
-pub fn path_cmp(ic: bool, p: &[u8], q: &[u8], maxlen: usize) -> i32 {
-    let mut p_bytes = crate::memory::bytes_until_nul(p);
-    let mut q_bytes = crate::memory::bytes_until_nul(q);
-    let mut c1: i32 = NUL as i32;
-    let mut c2: i32 = NUL as i32;
-    let mut len: usize = 0;
-
+/// Compares paths like `strncmp()`, up to `maxlen` bytes of `p`, without filesystem calls.
+///
+/// - `/` and `\` are equal on Windows.
+/// - With `ic`, characters are compared with `utf_fold()`.
+/// - A single trailing separator is ignored: `foo` == `foo/`, but `foo/` != `foo//`.
+/// - A separator sorts before any other character: `foo/bar` < `foobar`.
+/// - On Windows, an explicit drive equal to the current drive matches an implicit one:
+///   `C:/foo` == `/foo` when the current drive is `C:`.
+pub fn path_cmp(ic: bool, p: &[u8], q: &[u8], maxlen: usize) -> Ordering {
     #[cfg(windows)]
-    {
-        if p_bytes
-            .first()
-            .is_some_and(|&b| vim_ispathsep_nocolon(b as i32))
-            && q_bytes.first().is_some_and(u8::is_ascii_alphabetic)
-            && q_bytes.get(1) == Some(&b':')
-        {
-            if q_bytes[0].to_ascii_lowercase() as i32 == _getdrive() + (b'a' as i32) - 1 {
-                q_bytes = &q_bytes[2..];
+    let (p, q) = skip_current_drive(p, q);
+    if ic {
+        cmp_path_chars(p, q, 0, maxlen, |s| path_fold_char(true, s))
+    } else {
+        // Every character is one byte, so the equal ones can be skipped without decoding.
+        let n = p.len().min(q.len()).min(maxlen);
+        let equal = equal_prefix_len(&p[..n], &q[..n]);
+        cmp_path_chars(p, q, equal, maxlen, |s| path_fold_char(false, s))
+    }
+}
+
+/// The length of the common prefix of `p` and `q` that has no NUL, comparing separators as
+/// equal.
+fn equal_prefix_len(p: &[u8], q: &[u8]) -> usize {
+    // Identical words are equal however separators fold, so skip the NUL-free ones first.
+    let words = p
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(q.as_chunks::<8>().0)
+        .take_while(|&(a, b)| a == b && crate::strings::zero_bytes(u64::from_ne_bytes(*a)) == 0)
+        .count();
+    let start = words * 8;
+    start
+        + p[start..]
+            .iter()
+            .zip(&q[start..])
+            .take_while(|&(&a, &b)| a != 0 && fold_sep(a) == fold_sep(b))
+            .count()
+}
+
+/// Compares the characters of `p` and `q` that `fold` returns, after their first `equal` bytes
+/// and up to `maxlen` bytes of `p`.
+fn cmp_path_chars(
+    p: &[u8],
+    q: &[u8],
+    equal: usize,
+    maxlen: usize,
+    fold: impl Fn(&[u8]) -> Option<(i32, usize)>,
+) -> Ordering {
+    let (mut i, mut j) = (equal, equal);
+    while i < maxlen {
+        match (fold(&p[i..]), fold(&q[j..])) {
+            (Some((c1, len1)), Some((c2, len2))) if c1 == c2 => {
+                i += len1;
+                j += len2;
             }
-        } else if q_bytes
-            .first()
-            .is_some_and(|&b| vim_ispathsep_nocolon(b as i32))
-            && p_bytes.first().is_some_and(u8::is_ascii_alphabetic)
-            && p_bytes.get(1) == Some(&b':')
-            && p_bytes[0].to_ascii_lowercase() as i32 == _getdrive() + (b'a' as i32) - 1
+            (Some((c1, _)), Some((c2, _))) => {
+                return if vim_ispathsep(c1) {
+                    Ordering::Less
+                } else if vim_ispathsep(c2) {
+                    Ordering::Greater
+                } else {
+                    c1.cmp(&c2)
+                };
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) if is_trailing_sep(q, j) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) if is_trailing_sep(p, i) => return Ordering::Equal,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+    Ordering::Equal
+}
+
+/// Whether `path[at..]` is a single separator after a name, like the end of `foo/` but not of
+/// `foo//` (or of `C:/` on Windows).
+pub(crate) fn is_trailing_sep(path: &[u8], at: usize) -> bool {
+    matches!(path[at..], [sep] | [sep, 0, ..] if vim_ispathsep_nocolon(i32::from(sep)))
+        && at > 0
+        && !vim_ispathsep(i32::from(path[at - 1]))
+}
+
+/// Skips the explicit drive of one path when the other starts with a separator and the drive is
+/// the current one.
+#[cfg(windows)]
+fn skip_current_drive<'a>(p: &'a [u8], q: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let starts_with_sep = |s: &[u8]| {
+        s.first()
+            .is_some_and(|&b| vim_ispathsep_nocolon(i32::from(b)))
+    };
+    let after_current_drive = |s: &'a [u8]| match *s {
+        [d, b':', ..]
+            if d.is_ascii_alphabetic()
+                && i32::from(d.to_ascii_lowercase()) == _getdrive() + i32::from(b'a') - 1 =>
         {
-            p_bytes = &p_bytes[2..];
+            Some(&s[2..])
         }
+        _ => None,
+    };
+    if starts_with_sep(p) {
+        (p, after_current_drive(q).unwrap_or(q))
+    } else if starts_with_sep(q) {
+        (after_current_drive(p).unwrap_or(p), q)
+    } else {
+        (p, q)
     }
-
-    let mut i: i32 = 0;
-    let mut j: i32 = 0;
-    let mut prev_c: i32 = NUL as i32;
-    while len < maxlen {
-        c1 = path_fold_char(ic, p_bytes, &mut i);
-        c2 = path_fold_char(ic, q_bytes, &mut j);
-        if c1 == NUL as i32 || c2 == NUL as i32 || c1 != c2 {
-            break;
-        }
-        prev_c = c1;
-        p_bytes = &p_bytes[(i as usize).min(p_bytes.len())..];
-        q_bytes = &q_bytes[(j as usize).min(q_bytes.len())..];
-        len += i as usize;
-    }
-
-    if (c1 == NUL as i32 && c2 == NUL as i32) || len >= maxlen {
-        return 0;
-    }
-
-    if c1 != NUL as i32 && c2 != NUL as i32 {
-        if vim_ispathsep(c1) {
-            return -1;
-        }
-        if vim_ispathsep(c2) {
-            return 1;
-        }
-        return c1 - c2;
-    }
-
-    let s_bytes = if c1 == NUL as i32 { q_bytes } else { p_bytes };
-    if s_bytes.len() == 1
-        && vim_ispathsep_nocolon(s_bytes[0] as i32)
-        && len > 0
-        && !vim_ispathsep(prev_c)
-    {
-        return 0;
-    }
-    if c1 == NUL as i32 { -1 } else { 1 }
 }
 
 pub fn path_try_shorten_fname(full_path: Option<&[u8]>) -> Option<&[u8]> {
@@ -1889,7 +1925,7 @@ pub fn path_shorten_fname<'a>(full_path: Option<&'a [u8]>, dir_name: &[u8]) -> O
 
     let ic = opt_vars().p_fic.get();
 
-    if path_cmp(ic, dir_bytes, full_bytes, len) != 0 {
+    if path_cmp(ic, dir_bytes, full_bytes, len).is_ne() {
         return None;
     }
 
@@ -1988,7 +2024,8 @@ pub fn match_suffix(fname: &[u8]) -> bool {
                     &suf_buf[..setsuflen],
                     &fname_bytes[fnamelen - setsuflen..],
                     setsuflen,
-                ) == 0
+                )
+                .is_eq()
             {
                 break;
             }
@@ -2212,21 +2249,142 @@ mod tests {
         assert_eq!(joined.to_str().unwrap(), "aaa,bbb,ccc");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn path_cmp_skips_the_current_drive() {
+        let drive = b'a' + u8::try_from(_getdrive() - 1).unwrap();
+        let other = if drive == b'z' { b'y' } else { drive + 1 };
+        let current = [drive.to_ascii_uppercase(), b':', b'/', b'f', b'o', b'o'];
+        assert_eq!(
+            path_cmp(false, b"/foo", &current, MAXPATHL),
+            Ordering::Equal
+        );
+        assert_eq!(
+            path_cmp(false, &current, b"\\foo", MAXPATHL),
+            Ordering::Equal
+        );
+        assert_ne!(
+            path_cmp(
+                false,
+                b"/foo",
+                &[other, b':', b'/', b'f', b'o', b'o'],
+                MAXPATHL
+            ),
+            Ordering::Equal
+        );
+        assert_ne!(path_cmp(false, b"foo", &current, MAXPATHL), Ordering::Equal);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_cmp_treats_both_separators_alike() {
+        for ic in [false, true] {
+            assert_eq!(
+                path_cmp(ic, b"a\\b/c", b"a/b\\c\\", MAXPATHL),
+                Ordering::Equal
+            );
+            assert_eq!(path_cmp(ic, b"a\\b", b"ab", MAXPATHL), Ordering::Less);
+            assert_eq!(path_cmp(ic, b"a\\c", b"a/b", MAXPATHL), Ordering::Greater);
+            assert_eq!(
+                path_cmp(
+                    ic,
+                    b"C:\\project\\src\\lib\\a.rs",
+                    b"C:/project/src/lib/a.rs",
+                    MAXPATHL
+                ),
+                Ordering::Equal
+            );
+        }
+    }
+
     #[test]
     fn path_cmp_shorten_and_append_path() {
         let _guard = crate::globals::TEST_GLOBAL_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         {
-            assert_eq!(path_cmp(false, b"foo/bar", b"foo/bar", 7), 0);
-            assert_eq!(path_cmp(false, b"foobar", b"foo/bar", 7), 1);
-            assert_eq!(path_cmp(false, b"foo/bar", b"foobar", 7), -1);
-            assert_ne!(path_cmp(false, b"foo/bar", b"foo/baz", 7), 0);
-            assert_eq!(path_cmp(false, b"foo/bar", b"foo/baz", 6), 0);
-            assert_eq!(path_cmp(false, b"foo", b"foo/", 4), 0);
-            assert_ne!(path_cmp(false, b"/", b"//", 2), 0);
-            assert_ne!(path_cmp(false, b"foo", b"foo//", 5), 0);
-            assert_ne!(path_cmp(false, b"foo/", b"foo//", 5), 0);
+            assert_eq!(path_cmp(false, b"foo/bar", b"foo/bar", 7), Ordering::Equal);
+            assert_eq!(path_cmp(false, b"foobar", b"foo/bar", 7), Ordering::Greater);
+            assert_eq!(path_cmp(false, b"foo/bar", b"foobar", 7), Ordering::Less);
+            assert_eq!(path_cmp(false, b"foo/bar", b"foo/baz", 7), Ordering::Less);
+            assert_eq!(path_cmp(false, b"foo/bar", b"foo/baz", 6), Ordering::Equal);
+            assert_eq!(path_cmp(false, b"foo", b"foo/", 4), Ordering::Equal);
+            assert_eq!(path_cmp(false, b"/", b"//", 2), Ordering::Less);
+            assert_eq!(path_cmp(false, b"foo", b"foo//", 5), Ordering::Less);
+            assert_eq!(path_cmp(false, b"foo/", b"foo//", 5), Ordering::Less);
+
+            // A NUL byte ends a path, as in a NUL-padded buffer.
+            assert_eq!(
+                path_cmp(false, b"foo/\0xyz", b"foo", MAXPATHL),
+                Ordering::Equal
+            );
+            assert_eq!(
+                path_cmp(false, b"foo\0bar", b"foo\0baz", MAXPATHL),
+                Ordering::Equal
+            );
+            assert_eq!(
+                path_cmp(false, b"foo\0", b"foo/bar", MAXPATHL),
+                Ordering::Less
+            );
+            // Paths longer than a block end at a NUL and order by their first difference.
+            assert_eq!(
+                path_cmp(
+                    false,
+                    b"/project/src/\0lib/a.rs",
+                    b"/project/src/\0lib/b.rs",
+                    MAXPATHL
+                ),
+                Ordering::Equal
+            );
+            assert_eq!(
+                path_cmp(
+                    false,
+                    b"/project/src/lib/a.rs",
+                    b"/project/src/lib/b.rs",
+                    MAXPATHL
+                ),
+                Ordering::Less
+            );
+            assert_eq!(
+                path_cmp(
+                    false,
+                    b"/project/src/lib/nested/a.rs",
+                    b"/project/src/lib/nested/a.rs/",
+                    MAXPATHL
+                ),
+                Ordering::Equal
+            );
+            assert_eq!(path_cmp(false, b"//\0", b"/", MAXPATHL), Ordering::Greater);
+            // A lone separator does not follow a name.
+            assert_eq!(path_cmp(false, b"/", b"", MAXPATHL), Ordering::Greater);
+            assert_eq!(path_cmp(false, b"", b"/\0", MAXPATHL), Ordering::Less);
+
+            assert_eq!(
+                path_cmp(true, "Ä/B".as_bytes(), "ä/b/".as_bytes(), MAXPATHL),
+                Ordering::Equal
+            );
+            assert_eq!(
+                path_cmp(false, "Ä/B".as_bytes(), "ä/B".as_bytes(), MAXPATHL),
+                Ordering::Less
+            );
+            // `maxlen` counts the bytes of the first path.
+            assert_eq!(
+                path_cmp(true, "Äx".as_bytes(), b"\xc3\xa4y", 2),
+                Ordering::Equal
+            );
+            assert_eq!(
+                path_cmp(true, "Äx".as_bytes(), b"\xc3\xa4y", 3),
+                Ordering::Less
+            );
+            // With 'fileignorecase', a character that decodes to NUL ends a path.
+            assert_eq!(
+                path_cmp(true, b"foo\xc0\x80bar", b"foo", MAXPATHL),
+                Ordering::Equal
+            );
+            assert_eq!(
+                path_cmp(false, b"foo\xc0\x80bar", b"foo", MAXPATHL),
+                Ordering::Greater
+            );
 
             let dir = b"some/very/long";
             assert!(path_shorten_fname(None, dir).is_none());
@@ -2319,6 +2477,13 @@ mod tests {
         assert!(!path_with_url(b"c:/xyz/foo/b5"));
         assert!(!path_with_url(b"C:/xyz/foo/b5"));
         assert!(!path_with_url(b"C:\\xyz\\foo\\b5"));
+        assert!(path_with_url(b"ab:/x"));
+        assert!(!path_with_url(b"a:/x"));
+        assert!(!path_with_url(b"ab:"));
+        assert!(!path_with_url(b"ab"));
+        assert!(!path_with_url(b""));
+        assert!(path_with_url(b"ab:/x\0padding"));
+        assert!(!path_with_url(b"ab\0:/x"));
     }
 
     #[test]
@@ -2351,39 +2516,57 @@ mod tests {
             assert!(path_equal(
                 f1_c.as_bytes(),
                 f1_c.as_bytes(),
-                K_PATH_CMP_EXPAND
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: false
+                }
             ));
             assert!(path_equal(
                 f1_c.as_bytes(),
                 f1_abs_c.as_bytes(),
-                K_PATH_CMP_EXPAND
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: false
+                }
             ));
             assert!(!path_equal(
                 f1_c.as_bytes(),
                 f2_c.as_bytes(),
-                K_PATH_CMP_EXPAND
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: false
+                }
             ));
             assert!(!path_equal(
                 f1_c.as_bytes(),
                 b"nonexistent_ut_file.txt",
-                K_PATH_CMP_EXPAND
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: false
+                }
             ));
             assert!(!path_equal(
                 b"nonexistent_ut_file.txt",
                 b"nonexistent_ut_file.txt",
-                K_PATH_CMP_EXPAND
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: false
+                }
             ));
             assert!(path_equal(
                 b"nonexistent_ut_file.txt",
                 b"nonexistent_ut_file.txt",
-                K_PATH_CMP_EXPAND | K_PATH_CMP_FULL
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: true
+                }
             ));
 
             let saved_fic = opt_vars().p_fic.get();
             opt_vars().p_fic.set(false);
-            assert!(!path_equal(b"Foo", b"foo", K_PATH_CMP_LITERAL));
+            assert!(!path_equal(b"Foo", b"foo", PathCmp::Literal));
             opt_vars().p_fic.set(true);
-            assert!(path_equal(b"Foo", b"foo", K_PATH_CMP_LITERAL));
+            assert!(path_equal(b"Foo", b"foo", PathCmp::Literal));
             opt_vars().p_fic.set(saved_fic);
 
             // path_full_dir_name

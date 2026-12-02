@@ -70,7 +70,7 @@ pub struct Histentry {
     pub hisstr: Option<std::ffi::CString>,
     pub sep: u8,
     pub timestamp: u64,
-    pub additional_data: Option<crate::search::AdditionalData>,
+    pub additional_data: Option<Box<crate::search::AdditionalData>>,
 }
 
 impl Histentry {

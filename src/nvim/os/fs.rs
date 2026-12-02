@@ -35,21 +35,12 @@ pub(crate) const MAXPATHL: usize = 4096;
 
 #[cfg(windows)]
 use crate::os::os_win_console::os_redirect_stdin_to_conin;
+/// Identifies a file independently of the names that refer to it.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileID {
     pub inode: u64,
     pub device_id: u64,
-}
-
-impl FileID {
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            inode: 0,
-            device_id: 0,
-        }
-    }
 }
 
 #[repr(C)]
@@ -2709,9 +2700,11 @@ pub fn os_fileinfo_id_equal(file_info_1: &FileInfo, file_info_2: &FileInfo) -> b
 
 /// Get the `FileID` of a `FileInfo`.
 #[cfg(test)]
-pub fn os_fileinfo_id(file_info: &FileInfo, file_id: &mut FileID) {
-    file_id.inode = file_info.stat.st_ino;
-    file_id.device_id = file_info.stat.st_dev;
+pub fn os_fileinfo_id(file_info: &FileInfo) -> FileID {
+    FileID {
+        inode: file_info.stat.st_ino,
+        device_id: file_info.stat.st_dev,
+    }
 }
 
 /// Get the inode of a `FileInfo`.
@@ -2734,21 +2727,13 @@ pub fn os_fileinfo_blocksize(file_info: &FileInfo) -> u64 {
     file_info.stat.st_blksize
 }
 
-/// Get the `FileID` for a given path.
-pub fn os_fileid(path: &CStr, file_id: &mut FileID) -> bool {
+/// Get the `FileID` for a given path, or `None` if the file cannot be found.
+pub fn os_fileid(path: &CStr) -> Option<FileID> {
     let mut statbuf = uv_stat_t::default();
-    if os_stat(path, &mut statbuf) == 0 {
-        file_id.inode = statbuf.st_ino;
-        file_id.device_id = statbuf.st_dev;
-        true
-    } else {
-        false
-    }
-}
-
-/// Check if two `FileID`s are equal.
-pub fn os_fileid_equal(file_id_1: &FileID, file_id_2: &FileID) -> bool {
-    file_id_1.inode == file_id_2.inode && file_id_1.device_id == file_id_2.device_id
+    (os_stat(path, &mut statbuf) == 0).then_some(FileID {
+        inode: statbuf.st_ino,
+        device_id: statbuf.st_dev,
+    })
 }
 
 /// Return the canonicalized absolute pathname.
@@ -2961,13 +2946,13 @@ mod tests {
         assert_eq!(os_fileinfo_hardlinks(&fi1), 2);
         assert_eq!(os_fileinfo_blocksize(&fi1), 4096);
 
-        let mut id1 = FileID::new();
-        os_fileinfo_id(&fi1, &mut id1);
-        let id2 = FileID {
-            inode: 42,
-            device_id: 7,
-        };
-        assert!(os_fileid_equal(&id1, &id2));
+        assert_eq!(
+            os_fileinfo_id(&fi1),
+            FileID {
+                inode: 42,
+                device_id: 7,
+            }
+        );
     }
 
     #[test]
@@ -3100,10 +3085,10 @@ mod tests {
             assert_eq!(os_fileinfo_size(&fi), payload.len() as u64);
             assert!(os_fileinfo_blocksize(&fi) > 0);
 
-            let mut fid = FileID::new();
-            assert!(!os_fileid(c"/non-existent-xyz", &mut fid));
-            assert!(os_fileid(fpath_c.as_c_str(), &mut fid));
-            assert!(os_fileid_equal(&fid, &fid));
+            assert_eq!(os_fileid(c"/non-existent-xyz"), None);
+            let fid = os_fileid(fpath_c.as_c_str());
+            assert!(fid.is_some());
+            assert_eq!(os_fileid(fpath_c.as_c_str()), fid);
 
             // os_rename & os_remove
             let renamed = format!("{base}/renamed.dat");

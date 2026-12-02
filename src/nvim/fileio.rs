@@ -94,8 +94,8 @@ use crate::os::input::os_breakcheck;
 use crate::os::time::{os_hrtime, time_t};
 use crate::os::users::os_get_username;
 use crate::path::{
-    K_PATH_CMP_LITERAL, add_pathsep, after_pathsep, dir_of_file_exists, path_equal,
-    path_is_absolute, path_shorten_fname, path_tail, path_with_url, vim_full_name, vim_ispathsep,
+    PathCmp, add_pathsep, after_pathsep, dir_of_file_exists, path_equal, path_is_absolute,
+    path_shorten_fname, path_tail, path_with_url, vim_full_name, vim_ispathsep,
 };
 use crate::regexp::{RE_MAGIC, Regmatch, Regprog, vim_regcomp, vim_regexec};
 use crate::shada::check_marks_read;
@@ -3014,7 +3014,7 @@ fn rename_with_tmp(from: &CStr, to: &CStr) -> bool {
 pub fn vim_rename(from: &CStr, to: &CStr) -> bool {
     let mut use_tmp_file = false;
 
-    if path_equal(from.to_bytes(), to.to_bytes(), K_PATH_CMP_LITERAL) {
+    if path_equal(from.to_bytes(), to.to_bytes(), PathCmp::Literal) {
         if opt_vars().p_fic.get() && path_tail(from.to_bytes()) != path_tail(to.to_bytes()) {
             use_tmp_file = true;
         } else {

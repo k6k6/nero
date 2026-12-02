@@ -104,7 +104,7 @@ pub struct Yankreg {
     pub y_type: MotionType,
     pub y_width: i32,
     pub timestamp: u64,
-    pub additional_data: Option<crate::search::AdditionalData>,
+    pub additional_data: Option<Box<crate::search::AdditionalData>>,
 }
 
 impl Yankreg {

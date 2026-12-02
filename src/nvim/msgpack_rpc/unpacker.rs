@@ -11,7 +11,9 @@ use crate::mpack::mpack_core::{
     MPACK_OK, MpackTokbuf, MpackToken, MpackTokenType, mpack_read, mpack_read_chunk, mpack_rtoken,
     mpack_tokbuf_init,
 };
-use crate::mpack::object::{MpackData, MpackParser, mpack_parse, mpack_parser_init};
+use crate::mpack::object::{
+    MpackData, MpackParseHandler, MpackParser, mpack_parse, mpack_parser_init,
+};
 use crate::msgpack_rpc::packer::{EXT_OBJECT_TYPE_SHIFT, Integer};
 use crate::ui_client::{
     UIClientHandler, handle_ui_client_redraw, ui_client_event_grid_line,
@@ -22,13 +24,15 @@ const MAX_EXT_LEN: usize = 9;
 const EXT_OBJECT_TYPE_MAX: i32 = (ObjectType::ObjectTypeTabpage as i32) - EXT_OBJECT_TYPE_SHIFT;
 const K_UNPACK_TYPE_STRING_ARRAY: i32 = -1;
 
+/// Unrecognized ShaDa entry items, kept to write back unchanged. Holders box
+/// it because most entries have none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdditionalData {
     pub nitems: u32,
     pub bytes: Vec<u8>,
 }
 
-pub type AdditionalDataBuilder = Option<AdditionalData>;
+pub type AdditionalDataBuilder = Option<Box<AdditionalData>>;
 pub type StringArray = Vec<NvimString>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,167 +102,175 @@ struct ApiParseCtx<'a> {
     ext_buf: &'a mut [u8; MAX_EXT_LEN],
 }
 
-fn api_parse_enter(parser: &mut MpackParser, _p: &mut ApiParseCtx<'_>, node_idx: usize) {
-    let (node, parent) = parser.node_and_parent_mut(node_idx);
-    if let Some(parent) = parent
-        && !matches!(
-            parent.tok.r#type,
-            MpackTokenType::MpackTokenArray | MpackTokenType::MpackTokenMap
-        )
-    {
-        // Strings and extensions contain only chunks, which bypass `enter`.
-        std::process::abort();
-    }
+impl MpackParseHandler for ApiParseCtx<'_> {
+    #[inline]
+    fn enter(&mut self, parser: &mut MpackParser, node_idx: usize) {
+        let (node, parent) = parser.node_and_parent_mut(node_idx);
+        if let Some(parent) = parent
+            && !matches!(
+                parent.tok.r#type,
+                MpackTokenType::MpackTokenArray | MpackTokenType::MpackTokenMap
+            )
+        {
+            // Strings and extensions contain only chunks, which bypass `enter`.
+            std::process::abort();
+        }
 
-    match node.tok.r#type {
-        MpackTokenType::MpackTokenNil => {
-            node.data[0] = MpackData::Object(nil_obj());
-        }
-        MpackTokenType::MpackTokenBoolean => {
-            node.data[0] = MpackData::Object(Object::Boolean(mpack_unpack_boolean(&node.tok)));
-        }
-        MpackTokenType::MpackTokenSint => {
-            node.data[0] = MpackData::Object(Object::Integer(mpack_unpack_sint(&node.tok)));
-        }
-        MpackTokenType::MpackTokenUint => {
-            node.data[0] =
-                MpackData::Object(Object::Integer(mpack_unpack_uint(&node.tok) as Integer));
-        }
-        MpackTokenType::MpackTokenFloat => {
-            node.data[0] = MpackData::Object(Object::Float(mpack_unpack_float_fast(&node.tok)));
-        }
-        MpackTokenType::MpackTokenBin | MpackTokenType::MpackTokenStr => {
-            let len = node.tok.length as usize;
-            node.data[0] = if len <= NvimString::INLINE_CAP {
-                MpackData::Object(Object::String(NvimString::zeroed(len)))
-            } else {
-                // Assemble longer strings without zero-filling them first.
-                MpackData::OwnedBytes(Vec::new())
-            };
-        }
-        MpackTokenType::MpackTokenExt => {
-            node.data[0] = MpackData::Object(nil_obj());
-        }
-        MpackTokenType::MpackTokenChunk => {
-            unreachable!("chunks are passed to api_parse_chunk")
-        }
-        MpackTokenType::MpackTokenArray => {
-            let len = node.tok.length as usize;
-            let mut arr = Array::with_capacity(len);
-            arr.size = len;
-            node.data[0] = MpackData::Object(Object::Array(arr));
-        }
-        MpackTokenType::MpackTokenMap => {
-            let len = node.tok.length as usize;
-            let mut dict = Dict::with_capacity(len);
-            dict.size = len;
-            node.data[0] = MpackData::Object(Object::Dict(dict));
-        }
-        MpackTokenType::MpackTokenNone => std::process::abort(),
-    }
-}
-
-fn api_parse_chunk(
-    parser: &mut MpackParser,
-    p: &mut ApiParseCtx<'_>,
-    node_idx: usize,
-    chunk: &[u8],
-) {
-    let (_, parent) = parser.node_and_parent_mut(node_idx);
-    let parent = parent.expect("chunks belong to a payload");
-    let pos = parent.pos;
-    let total = parent.tok.length as usize;
-    match &mut parent.data[0] {
-        MpackData::OwnedBytes(bytes) => {
-            debug_assert_eq!(bytes.len(), pos);
-            // Reserve the terminator `api_parse_exit` adds.
-            bytes.reserve_exact(total + 1 - bytes.len());
-            bytes.extend_from_slice(chunk);
-        }
-        MpackData::Object(Object::String(string)) => {
-            string.as_bytes_with_nul_mut()[pos..pos + chunk.len()].copy_from_slice(chunk);
-        }
-        MpackData::Object(res) => {
-            debug_assert_eq!(parent.tok.r#type, MpackTokenType::MpackTokenExt);
-            let endlen = pos + chunk.len();
-            if endlen > MAX_EXT_LEN {
-                *res = nil_obj();
-                return;
+        match node.tok.r#type {
+            MpackTokenType::MpackTokenNil => {
+                node.data[0] = MpackData::Object(nil_obj());
             }
-            p.ext_buf[pos..endlen].copy_from_slice(chunk);
-            if endlen < total {
-                return;
+            MpackTokenType::MpackTokenBoolean => {
+                node.data[0] = MpackData::Object(Object::Boolean(mpack_unpack_boolean(&node.tok)));
             }
-            let mut buf = &p.ext_buf[..total];
-            let mut ext_tok = MpackToken::new();
-            let status = mpack_rtoken(&mut buf, &mut ext_tok);
-            if status != 0 || ext_tok.r#type != MpackTokenType::MpackTokenUint {
-                *res = nil_obj();
-                return;
+            MpackTokenType::MpackTokenSint => {
+                node.data[0] = MpackData::Object(Object::Integer(mpack_unpack_sint(&node.tok)));
             }
-            let ext_type = parent.tok.data.ext_type();
-            if (0..=EXT_OBJECT_TYPE_MAX).contains(&ext_type)
-                && let Some(obj_type) = ObjectType::from_raw(ext_type + EXT_OBJECT_TYPE_SHIFT)
-            {
-                let handle = mpack_unpack_uint(&ext_tok) as i64;
-                *res = match obj_type {
-                    ObjectType::ObjectTypeBuffer => Object::Buffer(handle),
-                    ObjectType::ObjectTypeWindow => Object::Window(handle),
-                    ObjectType::ObjectTypeTabpage => Object::Tabpage(handle),
-                    _ => unreachable!("validated handle extension type"),
+            MpackTokenType::MpackTokenUint => {
+                node.data[0] =
+                    MpackData::Object(Object::Integer(mpack_unpack_uint(&node.tok) as Integer));
+            }
+            MpackTokenType::MpackTokenFloat => {
+                node.data[0] = MpackData::Object(Object::Float(mpack_unpack_float_fast(&node.tok)));
+            }
+            MpackTokenType::MpackTokenBin | MpackTokenType::MpackTokenStr => {
+                let len = node.tok.length as usize;
+                node.data[0] = if len <= NvimString::INLINE_CAP {
+                    MpackData::Object(Object::String(NvimString::zeroed(len)))
+                } else {
+                    // Assemble longer strings without zero-filling them first.
+                    MpackData::OwnedBytes(Vec::new())
                 };
-            } else {
-                *res = nil_obj();
             }
-        }
-        _ => unreachable!("chunks belong to a string or extension"),
-    }
-}
-fn api_parse_exit(parser: &mut MpackParser, p: &mut ApiParseCtx<'_>, node_idx: usize) {
-    let (node, parent) = parser.node_and_parent_mut(node_idx);
-    if node.tok.r#type == MpackTokenType::MpackTokenChunk {
-        return;
-    }
-    let obj = match std::mem::take(&mut node.data[0]) {
-        MpackData::OwnedBytes(mut bytes) => {
-            bytes.push(0);
-            Object::String(NvimString::from_vec_with_nul(bytes))
-        }
-        mut data => data.take_object(),
-    };
-    if let Some(parent) = parent {
-        match parent.tok.r#type {
+            MpackTokenType::MpackTokenExt => {
+                node.data[0] = MpackData::Object(nil_obj());
+            }
+            MpackTokenType::MpackTokenChunk => {
+                unreachable!("chunks are passed to `chunk`")
+            }
             MpackTokenType::MpackTokenArray => {
-                let Object::Array(array) = parent.data[0].object_mut() else {
-                    unreachable!("array items require an array parent");
-                };
-                array[parent.pos - 1] = obj;
+                let len = node.tok.length as usize;
+                let mut arr = Array::with_capacity(len);
+                arr.size = len;
+                node.data[0] = MpackData::Object(Object::Array(arr));
             }
             MpackTokenType::MpackTokenMap => {
-                let Object::Dict(dict) = parent.data[0].object_mut() else {
-                    unreachable!("map items require a dictionary parent");
-                };
-                if parent.key_visited != 0 {
-                    let kv = &mut dict[parent.pos];
-                    match obj {
-                        Object::String(key) => kv.key = key,
-                        value => {
-                            kv.key = NvimString::new();
-                            kv.value = value;
-                        }
-                    }
+                let len = node.tok.length as usize;
+                let mut dict = Dict::with_capacity(len);
+                dict.size = len;
+                node.data[0] = MpackData::Object(Object::Dict(dict));
+            }
+            MpackTokenType::MpackTokenNone => std::process::abort(),
+        }
+    }
+
+    #[inline]
+    fn chunk(&mut self, parser: &mut MpackParser, node_idx: usize, chunk: &[u8]) {
+        let (_, parent) = parser.node_and_parent_mut(node_idx);
+        let parent = parent.expect("chunks belong to a payload");
+        let pos = parent.pos;
+        let total = parent.tok.length as usize;
+        match &mut parent.data[0] {
+            MpackData::OwnedBytes(bytes) => {
+                debug_assert_eq!(bytes.len(), pos);
+                // Reserve the terminator `exit` adds.
+                bytes.reserve_exact(total + 1 - bytes.len());
+                bytes.extend_from_slice(chunk);
+            }
+            MpackData::Object(Object::String(string)) => {
+                string.as_bytes_with_nul_mut()[pos..pos + chunk.len()].copy_from_slice(chunk);
+            }
+            MpackData::Object(res) => {
+                debug_assert_eq!(parent.tok.r#type, MpackTokenType::MpackTokenExt);
+                let endlen = pos + chunk.len();
+                if endlen > MAX_EXT_LEN {
+                    *res = nil_obj();
+                    return;
+                }
+                self.ext_buf[pos..endlen].copy_from_slice(chunk);
+                if endlen < total {
+                    return;
+                }
+                let mut buf = &self.ext_buf[..total];
+                let mut ext_tok = MpackToken::new();
+                let status = mpack_rtoken(&mut buf, &mut ext_tok);
+                if status != 0 || ext_tok.r#type != MpackTokenType::MpackTokenUint {
+                    *res = nil_obj();
+                    return;
+                }
+                let ext_type = parent.tok.data.ext_type();
+                if (0..=EXT_OBJECT_TYPE_MAX).contains(&ext_type)
+                    && let Some(obj_type) = ObjectType::from_raw(ext_type + EXT_OBJECT_TYPE_SHIFT)
+                {
+                    let handle = mpack_unpack_uint(&ext_tok) as i64;
+                    *res = match obj_type {
+                        ObjectType::ObjectTypeBuffer => Object::Buffer(handle),
+                        ObjectType::ObjectTypeWindow => Object::Window(handle),
+                        ObjectType::ObjectTypeTabpage => Object::Tabpage(handle),
+                        _ => unreachable!("validated handle extension type"),
+                    };
                 } else {
-                    dict[parent.pos - 1].value = obj;
+                    *res = nil_obj();
                 }
             }
-            _ => std::process::abort(),
+            _ => unreachable!("chunks belong to a string or extension"),
         }
-    } else {
-        *p.result = obj;
+    }
+
+    #[inline]
+    fn exit(&mut self, parser: &mut MpackParser, node_idx: usize) {
+        let (node, parent) = parser.node_and_parent_mut(node_idx);
+        if node.tok.r#type == MpackTokenType::MpackTokenChunk {
+            return;
+        }
+        let obj = match std::mem::take(&mut node.data[0]) {
+            MpackData::OwnedBytes(mut bytes) => {
+                bytes.push(0);
+                Object::String(NvimString::from_vec_with_nul(bytes))
+            }
+            mut data => data.take_object(),
+        };
+        if let Some(parent) = parent {
+            match parent.tok.r#type {
+                MpackTokenType::MpackTokenArray => {
+                    let Object::Array(array) = parent.data[0].object_mut() else {
+                        unreachable!("array items require an array parent");
+                    };
+                    array[parent.pos - 1] = obj;
+                }
+                MpackTokenType::MpackTokenMap => {
+                    let Object::Dict(dict) = parent.data[0].object_mut() else {
+                        unreachable!("map items require a dictionary parent");
+                    };
+                    if parent.key_visited != 0 {
+                        let kv = &mut dict[parent.pos];
+                        match obj {
+                            Object::String(key) => kv.key = key,
+                            value => {
+                                kv.key = NvimString::new();
+                                kv.value = value;
+                            }
+                        }
+                    } else {
+                        dict[parent.pos - 1].value = obj;
+                    }
+                }
+                _ => std::process::abort(),
+            }
+        } else {
+            *self.result = obj;
+        }
     }
 }
 
-fn parse_nop(_parser: &mut MpackParser, _ctx: &mut (), _node_idx: usize) {}
+/// Parses a value without building it.
+struct SkipValue;
+
+impl MpackParseHandler for SkipValue {
+    fn enter(&mut self, _parser: &mut MpackParser, _node_idx: usize) {}
+    fn chunk(&mut self, _parser: &mut MpackParser, _node_idx: usize, _chunk: &[u8]) {}
+    fn exit(&mut self, _parser: &mut MpackParser, _node_idx: usize) {}
+}
 
 /// Unpack a single MessagePack value into an `Object` (`unpack`).
 pub fn unpack(mut bytes: &[u8]) -> Result<Object, Error> {
@@ -270,14 +282,7 @@ pub fn unpack(mut bytes: &[u8]) -> Result<Object, Error> {
             result: &mut unpacker.result,
             ext_buf: &mut unpacker.ext_buf,
         };
-        mpack_parse(
-            &mut unpacker.parser,
-            &mut ctx,
-            &mut bytes,
-            Some(api_parse_enter),
-            Some(api_parse_chunk),
-            Some(api_parse_exit),
-        )
+        mpack_parse(&mut unpacker.parser, &mut ctx, &mut bytes)
     };
 
     if result == MPACK_NOMEM {
@@ -509,14 +514,7 @@ pub fn unpacker_advance(p: &mut Unpacker, read_buf: &mut &[u8]) -> bool {
                     result: &mut p.result,
                     ext_buf: &mut p.ext_buf,
                 };
-                mpack_parse(
-                    &mut p.parser,
-                    &mut ctx,
-                    read_buf,
-                    Some(api_parse_enter),
-                    Some(api_parse_chunk),
-                    Some(api_parse_exit),
-                )
+                mpack_parse(&mut p.parser, &mut ctx, read_buf)
             };
             if result == MPACK_EOF {
                 return false;
@@ -794,25 +792,18 @@ pub fn unpack_uint_or_sint(tok: MpackToken) -> Option<Integer> {
 pub fn unpack_skip(buf: &mut &[u8]) -> i32 {
     let mut parser = MpackParser::new(0);
     mpack_parser_init(&mut parser, 0);
-    mpack_parse(
-        &mut parser,
-        &mut (),
-        buf,
-        Some(parse_nop),
-        None,
-        Some(parse_nop),
-    )
+    mpack_parse(&mut parser, &mut SkipValue, buf)
 }
 
 /// Append raw msgpack key-value bytes to `AdditionalDataBuilder` (`push_additional_data`).
 pub fn push_additional_data(ad: &mut AdditionalDataBuilder, bytes: &[u8]) {
-    let entry = ad.get_or_insert_with(AdditionalData::default);
+    let entry = ad.get_or_insert_with(Box::default);
     entry.nitems += 1;
     entry.bytes.extend_from_slice(bytes);
 }
 
 #[inline]
-pub fn additional_data_take(ad: &mut AdditionalDataBuilder) -> Option<AdditionalData> {
+pub fn additional_data_take(ad: &mut AdditionalDataBuilder) -> Option<Box<AdditionalData>> {
     ad.take()
 }
 

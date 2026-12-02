@@ -30,7 +30,7 @@ pub(crate) const SURROGATE_LO_END: i32 = 0xDFFF;
 pub(crate) const SURROGATE_FIRST_CHAR: i32 = 0x10000;
 
 use crate::mpack::mpack_core::{MPACK_OK, MpackTokenType};
-use crate::mpack::object::{MpackParser, mpack_parse, mpack_parser_init};
+use crate::mpack::object::{MpackParseHandler, MpackParser, mpack_parse, mpack_parser_init};
 
 use crate::mpack::conv::{
     mpack_unpack_boolean, mpack_unpack_float_fast, mpack_unpack_sint, mpack_unpack_uint,
@@ -984,115 +984,228 @@ fn write_target_tv(
     }
 }
 
-fn typval_parse_enter(parser: &mut MpackParser, root_tv: &mut TypVal, node_idx: usize) {
-    let (node, parent) = parser.node_and_parent_mut(node_idx);
-    let target = match parent {
-        Some(parent) => match parent.tok.r#type {
+/// Builds the `TypVal` a msgpack value decodes to.
+struct TypvalParser<'a> {
+    root: &'a mut TypVal,
+}
+
+impl MpackParseHandler for TypvalParser<'_> {
+    #[inline]
+    fn enter(&mut self, parser: &mut MpackParser, node_idx: usize) {
+        let (node, parent) = parser.node_and_parent_mut(node_idx);
+        let target = match parent {
+            Some(parent) => match parent.tok.r#type {
+                MpackTokenType::MpackTokenArray => {
+                    let list = parent.data[1].list();
+                    let li = crate::eval::typval::tv_list_item_alloc();
+                    crate::eval::typval::tv_list_append(list, &li);
+                    MpackData::ListItem(li)
+                }
+                MpackTokenType::MpackTokenMap => {
+                    MpackData::MapSlot(parent.pos, parent.key_visited as usize)
+                }
+                // Strings and extensions contain only chunks, which bypass `enter`.
+                _ => std::process::abort(),
+            },
+            None => MpackData::RootTypval,
+        };
+
+        node.data[0] = target.clone();
+        node.data[1] = MpackData::Null;
+
+        match node.tok.r#type {
+            MpackTokenType::MpackTokenNil => {
+                write_target_tv(
+                    parser,
+                    self.root,
+                    node_idx,
+                    &target,
+                    TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: crate::eval::typval::TvValue::Null,
+                    },
+                );
+            }
+            MpackTokenType::MpackTokenBoolean => {
+                let b = mpack_unpack_boolean(&node.tok);
+
+                write_target_tv(
+                    parser,
+                    self.root,
+                    node_idx,
+                    &target,
+                    TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: crate::eval::typval::TvValue::Bool(b),
+                    },
+                );
+            }
+            MpackTokenType::MpackTokenSint => {
+                let sint = mpack_unpack_sint(&node.tok);
+                write_target_tv(
+                    parser,
+                    self.root,
+                    node_idx,
+                    &target,
+                    TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: TvValue::Number(sint),
+                    },
+                );
+            }
+            MpackTokenType::MpackTokenUint => {
+                let uint = mpack_unpack_uint(&node.tok);
+                let mut tv = TypVal::new();
+                positive_integer_to_special_typval(&mut tv, uint);
+                write_target_tv(parser, self.root, node_idx, &target, tv);
+            }
+            MpackTokenType::MpackTokenFloat => {
+                let flt = mpack_unpack_float_fast(&node.tok);
+                write_target_tv(
+                    parser,
+                    self.root,
+                    node_idx,
+                    &target,
+                    TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: TvValue::Float(flt),
+                    },
+                );
+            }
+            MpackTokenType::MpackTokenBin
+            | MpackTokenType::MpackTokenStr
+            | MpackTokenType::MpackTokenExt => {
+                node.data[1] = MpackData::OwnedBytes(Vec::new());
+            }
+            MpackTokenType::MpackTokenChunk => {
+                unreachable!("chunks are passed to `chunk`")
+            }
             MpackTokenType::MpackTokenArray => {
-                let list = parent.data[1].list();
-                let li = crate::eval::typval::tv_list_item_alloc();
-                crate::eval::typval::tv_list_append(list, &li);
-                MpackData::ListItem(li)
+                let list = tv_list_alloc(node.tok.length as isize);
+                tv_list_ref(Some(&list));
+
+                node.data[1] = MpackData::List(list.clone());
+
+                write_target_tv(
+                    parser,
+                    self.root,
+                    node_idx,
+                    &target,
+                    TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: TvValue::List(list),
+                    },
+                );
             }
             MpackTokenType::MpackTokenMap => {
-                MpackData::MapSlot(parent.pos, parent.key_visited as usize)
+                node.data[1] = MpackData::MapPairs(vec![
+                    [const { TypVal::new() }; 2];
+                    node.tok.length as usize
+                ]);
             }
-            // Strings and extensions contain only chunks, which bypass `enter`.
-            _ => std::process::abort(),
-        },
-        None => MpackData::RootTypval,
-    };
+            MpackTokenType::MpackTokenNone => std::process::abort(),
+        }
+    }
 
-    node.data[0] = target.clone();
-    node.data[1] = MpackData::Null;
+    #[inline]
+    fn chunk(&mut self, parser: &mut MpackParser, node_idx: usize, chunk: &[u8]) {
+        let (_, parent) = parser.node_and_parent_mut(node_idx);
+        let parent = parent.expect("chunks belong to a payload");
+        let total = parent.tok.length as usize;
+        let data = parent.data[1].owned_bytes_mut();
+        debug_assert_eq!(data.len(), parent.pos);
+        // Reserve the terminator `decode_string_owned` may add.
+        data.reserve_exact(total + 1 - data.len());
+        data.extend_from_slice(chunk);
+    }
 
-    match node.tok.r#type {
-        MpackTokenType::MpackTokenNil => {
-            write_target_tv(
-                parser,
-                root_tv,
-                node_idx,
-                &target,
-                TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: crate::eval::typval::TvValue::Null,
-                },
-            );
-        }
-        MpackTokenType::MpackTokenBoolean => {
-            let b = mpack_unpack_boolean(&node.tok);
+    #[inline]
+    fn exit(&mut self, parser: &mut MpackParser, node_idx: usize) {
+        let tok_type = parser.items[node_idx].tok.r#type;
+        let tok_len = parser.items[node_idx].tok.length as usize;
+        match tok_type {
+            MpackTokenType::MpackTokenBin | MpackTokenType::MpackTokenStr => {
+                let target = parser.items[node_idx].data[0].clone();
+                let bytes = parser.items[node_idx].data[1].take_owned_bytes();
+                debug_assert_eq!(bytes.len(), tok_len);
+                let tv = decode_string_owned(bytes, false);
+                write_target_tv(parser, self.root, node_idx, &target, tv);
+            }
+            MpackTokenType::MpackTokenExt => {
+                let target = parser.items[node_idx].data[0].clone();
+                let ext_type = parser.items[node_idx].tok.data.ext_type();
+                let bytes = parser.items[node_idx].data[1].take_owned_bytes();
+                let list = tv_list_alloc(2);
+                tv_list_ref(Some(&list));
+                tv_list_append_number(&list, i64::from(ext_type));
+                let ext_val_list = tv_list_alloc(K_LIST_LEN_MAY_KNOW);
+                tv_list_append_list(&list, Some(&ext_val_list));
+                let mut tv = TypVal::new();
+                create_special_dict(
+                    &mut tv,
+                    K_MP_EXT,
+                    TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: TvValue::List(list),
+                    },
+                );
+                encode_list_write(Some(&ext_val_list), &bytes[..tok_len]);
+                write_target_tv(parser, self.root, node_idx, &target, tv);
+            }
+            MpackTokenType::MpackTokenMap => {
+                let target = parser.items[node_idx].data[0].clone();
+                let mut items = parser.items[node_idx].data[1].take_map_pairs();
+                let len = tok_len;
+                let mut can_be_dict = items[..len].iter().all(|pair| {
+                    let key = &pair[0];
+                    key.var_type() == VarType::VarString && !key.value.string_is_empty()
+                });
 
-            write_target_tv(
-                parser,
-                root_tv,
-                node_idx,
-                &target,
-                TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: crate::eval::typval::TvValue::Bool(b),
-                },
-            );
-        }
-        MpackTokenType::MpackTokenSint => {
-            let sint = mpack_unpack_sint(&node.tok);
-            write_target_tv(
-                parser,
-                root_tv,
-                node_idx,
-                &target,
-                TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: TvValue::Number(sint),
-                },
-            );
-        }
-        MpackTokenType::MpackTokenUint => {
-            let uint = mpack_unpack_uint(&node.tok);
-            let mut tv = TypVal::new();
-            positive_integer_to_special_typval(&mut tv, uint);
-            write_target_tv(parser, root_tv, node_idx, &target, tv);
-        }
-        MpackTokenType::MpackTokenFloat => {
-            let flt = mpack_unpack_float_fast(&node.tok);
-            write_target_tv(
-                parser,
-                root_tv,
-                node_idx,
-                &target,
-                TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: TvValue::Float(flt),
-                },
-            );
-        }
-        MpackTokenType::MpackTokenBin
-        | MpackTokenType::MpackTokenStr
-        | MpackTokenType::MpackTokenExt => {
-            node.data[1] = MpackData::OwnedBytes(Vec::new());
-        }
-        MpackTokenType::MpackTokenChunk => unreachable!("chunks are passed to typval_parse_chunk"),
-        MpackTokenType::MpackTokenArray => {
-            let list = tv_list_alloc(node.tok.length as isize);
-            tv_list_ref(Some(&list));
+                let mut tv = TypVal::new();
+                if can_be_dict {
+                    let dict = tv_dict_alloc();
+                    dict.dv_refcount.set(dict.dv_refcount.get() + 1);
+                    tv = TypVal {
+                        v_lock: VAR_UNLOCKED,
+                        value: TvValue::Dict(dict.clone()),
+                    };
+                    for pair in &items[..len] {
+                        let di = crate::eval::typval::tv_dict_item_alloc_len(
+                            pair[0].value.string_bytes(),
+                        );
+                        if !tv_dict_add(&dict, &di) {
+                            for (_, d) in dict.dv_hashtab.iter_items() {
+                                d.set_tv(TypVal {
+                                    v_lock: VAR_UNLOCKED,
+                                    value: crate::eval::typval::TvValue::Null,
+                                });
+                            }
+                            tv_clear(&mut tv);
+                            crate::eval::typval::tv_dict_item_free(&di);
+                            can_be_dict = false;
+                            break;
+                        }
+                        di.set_tv(pair[1].clone());
+                    }
+                }
 
-            node.data[1] = MpackData::List(list.clone());
-
-            write_target_tv(
-                parser,
-                root_tv,
-                node_idx,
-                &target,
-                TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: TvValue::List(list),
-                },
-            );
+                if can_be_dict {
+                    for pair in &mut items[..len] {
+                        tv_clear(&mut pair[0]);
+                    }
+                } else {
+                    let list = decode_create_map_special_dict(&mut tv, len as isize);
+                    for pair in &mut items[..len] {
+                        let kv_pair = tv_list_alloc(2);
+                        tv_list_append_list(&list, Some(&kv_pair));
+                        tv_list_append_owned_tv(&kv_pair, std::mem::take(&mut pair[0]));
+                        tv_list_append_owned_tv(&kv_pair, std::mem::take(&mut pair[1]));
+                    }
+                }
+                write_target_tv(parser, self.root, node_idx, &target, tv);
+            }
+            _ => {}
         }
-        MpackTokenType::MpackTokenMap => {
-            node.data[1] =
-                MpackData::MapPairs(vec![[const { TypVal::new() }; 2]; node.tok.length as usize]);
-        }
-        MpackTokenType::MpackTokenNone => std::process::abort(),
     }
 }
 
@@ -1112,119 +1225,9 @@ pub fn typval_parser_error_free(p: &mut MpackParser) {
     }
 }
 
-fn typval_parse_chunk(
-    parser: &mut MpackParser,
-    _root_tv: &mut TypVal,
-    node_idx: usize,
-    chunk: &[u8],
-) {
-    let (_, parent) = parser.node_and_parent_mut(node_idx);
-    let parent = parent.expect("chunks belong to a payload");
-    let total = parent.tok.length as usize;
-    let data = parent.data[1].owned_bytes_mut();
-    debug_assert_eq!(data.len(), parent.pos);
-    // Reserve the terminator `decode_string_owned` may add.
-    data.reserve_exact(total + 1 - data.len());
-    data.extend_from_slice(chunk);
-}
-
-fn typval_parse_exit(parser: &mut MpackParser, root_tv: &mut TypVal, node_idx: usize) {
-    let tok_type = parser.items[node_idx].tok.r#type;
-    let tok_len = parser.items[node_idx].tok.length as usize;
-    match tok_type {
-        MpackTokenType::MpackTokenBin | MpackTokenType::MpackTokenStr => {
-            let target = parser.items[node_idx].data[0].clone();
-            let bytes = parser.items[node_idx].data[1].take_owned_bytes();
-            debug_assert_eq!(bytes.len(), tok_len);
-            let tv = decode_string_owned(bytes, false);
-            write_target_tv(parser, root_tv, node_idx, &target, tv);
-        }
-        MpackTokenType::MpackTokenExt => {
-            let target = parser.items[node_idx].data[0].clone();
-            let ext_type = parser.items[node_idx].tok.data.ext_type();
-            let bytes = parser.items[node_idx].data[1].take_owned_bytes();
-            let list = tv_list_alloc(2);
-            tv_list_ref(Some(&list));
-            tv_list_append_number(&list, i64::from(ext_type));
-            let ext_val_list = tv_list_alloc(K_LIST_LEN_MAY_KNOW);
-            tv_list_append_list(&list, Some(&ext_val_list));
-            let mut tv = TypVal::new();
-            create_special_dict(
-                &mut tv,
-                K_MP_EXT,
-                TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: TvValue::List(list),
-                },
-            );
-            encode_list_write(Some(&ext_val_list), &bytes[..tok_len]);
-            write_target_tv(parser, root_tv, node_idx, &target, tv);
-        }
-        MpackTokenType::MpackTokenMap => {
-            let target = parser.items[node_idx].data[0].clone();
-            let mut items = parser.items[node_idx].data[1].take_map_pairs();
-            let len = tok_len;
-            let mut can_be_dict = items[..len].iter().all(|pair| {
-                let key = &pair[0];
-                key.var_type() == VarType::VarString && !key.value.string_is_empty()
-            });
-
-            let mut tv = TypVal::new();
-            if can_be_dict {
-                let dict = tv_dict_alloc();
-                dict.dv_refcount.set(dict.dv_refcount.get() + 1);
-                tv = TypVal {
-                    v_lock: VAR_UNLOCKED,
-                    value: TvValue::Dict(dict.clone()),
-                };
-                for pair in &items[..len] {
-                    let di =
-                        crate::eval::typval::tv_dict_item_alloc_len(pair[0].value.string_bytes());
-                    if !tv_dict_add(&dict, &di) {
-                        for (_, d) in dict.dv_hashtab.iter_items() {
-                            d.set_tv(TypVal {
-                                v_lock: VAR_UNLOCKED,
-                                value: crate::eval::typval::TvValue::Null,
-                            });
-                        }
-                        tv_clear(&mut tv);
-                        crate::eval::typval::tv_dict_item_free(&di);
-                        can_be_dict = false;
-                        break;
-                    }
-                    di.set_tv(pair[1].clone());
-                }
-            }
-
-            if can_be_dict {
-                for pair in &mut items[..len] {
-                    tv_clear(&mut pair[0]);
-                }
-            } else {
-                let list = decode_create_map_special_dict(&mut tv, len as isize);
-                for pair in &mut items[..len] {
-                    let kv_pair = tv_list_alloc(2);
-                    tv_list_append_list(&list, Some(&kv_pair));
-                    tv_list_append_owned_tv(&kv_pair, std::mem::take(&mut pair[0]));
-                    tv_list_append_owned_tv(&kv_pair, std::mem::take(&mut pair[1]));
-                }
-            }
-            write_target_tv(parser, root_tv, node_idx, &target, tv);
-        }
-        _ => {}
-    }
-}
-
 /// Parse msgpack data into a `TypVal` using `parser` (`mpack_parse_typval`).
 pub fn mpack_parse_typval(parser: &mut MpackParser, ret: &mut TypVal, buf: &mut &[u8]) -> i32 {
-    mpack_parse(
-        parser,
-        ret,
-        buf,
-        Some(typval_parse_enter),
-        Some(typval_parse_chunk),
-        Some(typval_parse_exit),
-    )
+    mpack_parse(parser, &mut TypvalParser { root: ret }, buf)
 }
 
 /// Unpack msgpack buffer `buf` into `*ret` (`unpack_typval`).

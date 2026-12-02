@@ -4,8 +4,8 @@
 use crate::buffer::FileBuf;
 use crate::globals::*;
 use crate::mbyte::{
-    UTF8LEN_TAB, mb_islower, mb_isupper, mb_tolower, utf_char2cells, utf_char2len, utf_char2slice,
-    utf_class_tab, utf_printable, utf_slice2char, utf_slice2len, utfc_slice2len,
+    CaseMap, UTF8LEN_TAB, mb_tolower, utf_char2cells, utf_char2len, utf_char2slice, utf_class_tab,
+    utf_printable, utf_slice2char, utf_slice2len, utfc_slice2len,
 };
 use crate::memory::bytes_to_cstring;
 use crate::option::{get_fileformat, skip_to_option_part_slice};
@@ -267,6 +267,7 @@ pub fn check_isopt(var: &[u8]) -> bool {
 }
 
 pub fn parse_isopt(mut p: &[u8], mut chartab: Option<&mut [u64; 4]>) -> bool {
+    let case_map = CaseMap::current();
     while !p.is_empty() {
         let mut tilde = false;
         let mut do_isalpha = false;
@@ -322,7 +323,7 @@ pub fn parse_isopt(mut p: &[u8], mut chartab: Option<&mut [u64; 4]>) -> bool {
         }
 
         while c <= c2 {
-            if !do_isalpha || mb_islower(c) || mb_isupper(c) {
+            if !do_isalpha || case_map.is_lower(c) || case_map.is_upper(c) {
                 if tilde {
                     reset_chartab(tab, c);
                 } else {

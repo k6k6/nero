@@ -35,7 +35,7 @@ use crate::os::env::expand_env;
 use crate::os::fs::os_dirname;
 use crate::os::input::os_breakcheck;
 use crate::os::time::{Timestamp, os_time};
-use crate::path::{K_PATH_CMP_LITERAL, path_equal, path_shorten_fname, vim_ispathsep_nocolon};
+use crate::path::{PathCmp, path_equal, path_shorten_fname, vim_ispathsep_nocolon};
 use crate::plines::linetabsize_disp_eol;
 use crate::quickfix::qf_mark_adjust;
 use crate::strings::gettext;
@@ -75,7 +75,7 @@ pub struct Fmark {
     pub fnum: i32,
     pub timestamp: u64,
     pub view: Fmarkv,
-    pub additional_data: Option<crate::search::AdditionalData>,
+    pub additional_data: Option<Box<crate::search::AdditionalData>>,
 }
 
 impl Fmark {
@@ -111,7 +111,7 @@ pub struct FmarkCell {
     pub fnum: std::cell::Cell<i32>,
     pub timestamp: std::cell::Cell<u64>,
     pub view: std::cell::Cell<Fmarkv>,
-    additional_data: crate::globals::CloneCell<Option<crate::search::AdditionalData>>,
+    additional_data: crate::globals::CloneCell<Option<Box<crate::search::AdditionalData>>>,
 }
 
 impl FmarkCell {
@@ -942,32 +942,33 @@ fn fname2fnum(fm: &Xfmark) {
 
 /// Check all file marks for a name that matches the file name in `buf` (`fmarks_check_names`).
 pub fn fmarks_check_names(buf: &FileBuf) {
-    let Some(name) = buf.ffname_opt().as_deref().map(CStr::to_owned) else {
+    let Some(name) = buf.ffname_opt() else {
         return;
     };
+    let name = name.to_bytes();
 
-    for i in 0..NGLOBALMARKS {
-        let mut xfm = NAMEDFM.with(|m| m.borrow()[i].clone());
-        fmarks_check_one(&mut xfm, &name, buf);
-        NAMEDFM.with(|m| m.borrow_mut()[i] = xfm);
-    }
+    NAMEDFM.with(|m| {
+        for xfm in m.borrow_mut().iter_mut() {
+            fmarks_check_one(xfm, name, buf);
+        }
+    });
 
     for wp in win_iter_ptr(first_win_in_tab(&curtab())) {
         let jl_len = wp.w_jumplistlen.get() as usize;
         wp.with_jumplist_mut(|jl| {
             for fm in jl.iter_mut().take(jl_len) {
-                fmarks_check_one(fm, &name, buf);
+                fmarks_check_one(fm, name, buf);
             }
         });
     }
 }
 
-fn fmarks_check_one(fm: &mut Xfmark, name: &CStr, buf: &FileBuf) {
+fn fmarks_check_one(fm: &mut Xfmark, name: &[u8], buf: &FileBuf) {
     if fm.fmark.fnum == 0
         && fm
             .fname
             .as_ref()
-            .is_some_and(|f| path_equal(name.to_bytes(), f.as_bytes(), K_PATH_CMP_LITERAL))
+            .is_some_and(|f| path_equal(name, f.as_bytes(), PathCmp::Literal))
     {
         fm.fmark.fnum = buf.b_fnum.get();
         fm.fname = None;

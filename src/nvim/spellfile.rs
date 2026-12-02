@@ -35,8 +35,7 @@ use crate::os::input::{fast_breakcheck, line_breakcheck};
 use crate::os::stdpaths::{XDGVarType, get_xdg_home};
 use crate::os::time::{Timestamp, os_time, time_t};
 use crate::path::{
-    K_PATH_CMP_EXPAND, K_PATH_CMP_LITERAL, dir_of_file_exists, path_equal, path_tail,
-    path_tail_with_sep, vim_ispathsep,
+    PathCmp, dir_of_file_exists, path_equal, path_tail, path_tail_with_sep, vim_ispathsep,
 };
 use crate::regexp::{RE_MAGIC, RE_STRICT, RE_STRING, Regprog, vim_regexec_prog};
 use crate::runtime::{ETYPE_SPELL, estack_pop, estack_push};
@@ -793,7 +792,7 @@ pub fn suggest_load_files() {
             if !path_equal(
                 &fname_cstr.as_bytes()[prefix_len..],
                 b".spl",
-                K_PATH_CMP_LITERAL,
+                PathCmp::Literal,
             ) {
                 with_spell_ext(|ext| {
                     ext.first_lang.borrow_mut()[idx] = Some(std::rc::Rc::from(slang_box))
@@ -1591,7 +1590,14 @@ fn spell_reload_one(fname_cstr: &std::ffi::CStr, added_word: bool) {
         let matches = with_spell_ext(|ext| {
             ext.first_lang.borrow()[i].as_ref().is_some_and(|slang| {
                 slang.sl_fname.as_ref().is_some_and(|f| {
-                    path_equal(fname_cstr.to_bytes(), f.as_bytes(), K_PATH_CMP_EXPAND)
+                    path_equal(
+                        fname_cstr.to_bytes(),
+                        f.as_bytes(),
+                        PathCmp::FileId {
+                            expand_env: true,
+                            full_name: false,
+                        },
+                    )
                 })
             })
         });
@@ -4439,7 +4445,14 @@ fn spell_make_sugfile(spin: &mut Spellinfo, wfname_cstr: &std::ffi::CStr) {
             .find(|(_, s)| {
                 s.as_ref().is_some_and(|s| {
                     s.sl_fname.as_ref().is_some_and(|f| {
-                        path_equal(wfname_cstr.to_bytes(), f.as_bytes(), K_PATH_CMP_EXPAND)
+                        path_equal(
+                            wfname_cstr.to_bytes(),
+                            f.as_bytes(),
+                            PathCmp::FileId {
+                                expand_env: true,
+                                full_name: false,
+                            },
+                        )
                     })
                 })
             })

@@ -55,9 +55,8 @@ use crate::parallel;
 #[cfg(unix)]
 use crate::path::path_is_absolute;
 use crate::path::{
-    EW_FILE, EW_KEEPALL, EW_SILENT, K_PATH_CMP_FULL, K_PATH_CMP_LITERAL, after_pathsep,
-    concat_fnames, expand_wildcards_vec, fix_fname, path_equal, path_tail, same_directory,
-    shorten_dir, vim_full_name, vim_ispathsep,
+    EW_FILE, EW_KEEPALL, EW_SILENT, PathCmp, after_pathsep, concat_fnames, expand_wildcards_vec,
+    fix_fname, path_equal, path_tail, same_directory, shorten_dir, vim_full_name, vim_ispathsep,
 };
 use crate::regexp::{MatchEnv, TooExpensive};
 use crate::spell::spell_delete_wordlist;
@@ -1784,11 +1783,7 @@ pub fn ml_setname(buf: &FileBuf) {
         let renamed = {
             let mfp = &mut *buf.b_ml.mfp_mut();
             let mf_fname_cstr = mfp.mf_fname.as_deref().unwrap_or(c"");
-            if path_equal(
-                fname.to_bytes(),
-                mf_fname_cstr.to_bytes(),
-                K_PATH_CMP_LITERAL,
-            ) {
+            if path_equal(fname.to_bytes(), mf_fname_cstr.to_bytes(), PathCmp::Literal) {
                 success = true;
                 break;
             }
@@ -2814,7 +2809,16 @@ pub fn recover_names(fname: Option<&CStr>, skip_curbuf: bool, ret_list: &TvList)
         };
 
         if let Some(ref cur_p) = cur_mfp_fname {
-            files.retain(|f| !path_equal(cur_p.to_bytes(), f.as_bytes(), K_PATH_CMP_FULL));
+            files.retain(|f| {
+                !path_equal(
+                    cur_p.to_bytes(),
+                    f.as_bytes(),
+                    PathCmp::FileId {
+                        expand_env: false,
+                        full_name: true,
+                    },
+                )
+            });
         }
 
         if dirp.is_empty()
@@ -2824,7 +2828,14 @@ pub fn recover_names(fname: Option<&CStr>, skip_curbuf: bool, ret_list: &TvList)
             && let Some(swapname) = modname(Some(f_res), c".swp", true)
             && os_path_exists(&swapname)
             && cur_mfp_fname.as_deref().is_none_or(|cur_p| {
-                !path_equal(cur_p.to_bytes(), swapname.as_bytes(), K_PATH_CMP_FULL)
+                !path_equal(
+                    cur_p.to_bytes(),
+                    swapname.as_bytes(),
+                    PathCmp::FileId {
+                        expand_env: false,
+                        full_name: true,
+                    },
+                )
             })
         {
             crate::eval::typval::tv_list_append_string(ret_list, Some(swapname.as_c_str()), -1);
@@ -4874,7 +4885,7 @@ fn findswapname(
         }
 
         if let Some(old_f) = old_fname
-            && path_equal(fname_cstr.to_bytes(), old_f.to_bytes(), K_PATH_CMP_LITERAL)
+            && path_equal(fname_cstr.to_bytes(), old_f.to_bytes(), PathCmp::Literal)
         {
             break;
         }
@@ -4903,7 +4914,7 @@ fn findswapname(
                         if !path_equal(
                             path_tail(buf_ffname_opt.as_deref().map_or(b"", CStr::to_bytes)),
                             path_tail(b0_fname_cstr.to_bytes()),
-                            K_PATH_CMP_LITERAL,
+                            PathCmp::Literal,
                         ) || !same_directory(
                             Some(fname_cstr.to_bytes()),
                             buf_ffname_opt.as_deref().map(CStr::to_bytes),

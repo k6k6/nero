@@ -102,9 +102,8 @@ use crate::os::time::{os_time, time_t};
 #[cfg(windows)]
 use crate::path::path_to_slash;
 use crate::path::{
-    EW_FILE, EW_SILENT, K_PATH_CMP_LITERAL, add_pathsep, concat_fnames, fix_fname,
-    gen_expand_wildcards_vec, path_equal, path_is_absolute, path_tail, path_try_shorten_fname,
-    vim_isAbsName,
+    EW_FILE, EW_SILENT, PathCmp, add_pathsep, concat_fnames, fix_fname, gen_expand_wildcards_vec,
+    path_equal, path_is_absolute, path_tail, path_try_shorten_fname, vim_isAbsName,
 };
 use crate::search::{BACKWARD, Direction, FORWARD, do_search, last_search_pat};
 use crate::strings::{format_to_buf, format_to_buf_safelen, gettext};
@@ -2159,7 +2158,7 @@ fn qf_add_entry(
         && !path_equal(
             full.as_bytes(),
             buf.ffname_cstr().to_bytes(),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         )
         && let Some(p) = path_try_shorten_fname(Some(full.as_bytes()))
     {

@@ -491,7 +491,7 @@ const BYTES_HI: u64 = u64::from_ne_bytes([0x80; 8]);
 /// The high bit of each zero byte of `word`. A byte after a zero byte may also have it, so only
 /// the lowest one reliably marks a zero byte.
 #[inline(always)]
-const fn zero_bytes(word: u64) -> u64 {
+pub(crate) const fn zero_bytes(word: u64) -> u64 {
     word.wrapping_sub(BYTES_LO) & !word & BYTES_HI
 }
 

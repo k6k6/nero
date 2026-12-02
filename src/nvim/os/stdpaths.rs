@@ -11,7 +11,7 @@ use crate::os::fs::os_realpath_cstr;
 use crate::os::fs::{ENV_SEPCHAR, MAXPATHL, PATHSEP};
 #[cfg(windows)]
 use crate::path::path_to_slash;
-use crate::path::{K_PATH_CMP_LITERAL, concat_fnames_cstr, path_equal, path_is_absolute};
+use crate::path::{PathCmp, concat_fnames_cstr, path_equal, path_is_absolute};
 use std::ffi::{CStr, CString};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ fn xdg_remove_duplicate(ret: CString, sep: u8) -> Option<CString> {
         };
         let is_dup = token_cstrs
             .iter()
-            .any(|existing| path_equal(existing.as_bytes(), cand.as_bytes(), K_PATH_CMP_LITERAL));
+            .any(|existing| path_equal(existing.as_bytes(), cand.as_bytes(), PathCmp::Literal));
         if !is_dup {
             token_cstrs.push(cand);
         }

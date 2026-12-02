@@ -59,7 +59,7 @@ use crate::message::{
 use crate::option_vars::*;
 use crate::os::env::ExpandCtx;
 use crate::os::input::line_breakcheck;
-use crate::path::{K_PATH_CMP_LITERAL, path_equal};
+use crate::path::{PathCmp, path_equal};
 use crate::profile::{
     Funccall, Proftime, func_do_profile, func_line_end, func_line_start, prof_def_func,
     profile_add, profile_end, profile_self, profile_start, profile_sub_wait, profile_zero,
@@ -3520,7 +3520,7 @@ pub fn ex_function(eap: &mut Exarg) {
                     && path_equal(
                         p_slash.to_bytes(),
                         &sname.as_bytes()[(slen - plen) as usize..],
-                        K_PATH_CMP_LITERAL,
+                        PathCmp::Literal,
                     )
                 {
                     j = true;

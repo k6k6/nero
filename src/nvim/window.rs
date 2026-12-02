@@ -95,7 +95,7 @@ use crate::option::{
 use crate::option_vars::*;
 use crate::optionstr::Optset;
 use crate::os::fs::{os_chdir, os_dirname};
-use crate::path::{K_PATH_CMP_LITERAL, path_equal};
+use crate::path::{PathCmp, path_equal};
 use crate::plines::{plines_win, plines_win_col, plines_win_nofill, win_text_height};
 use crate::popupmenu::pum_pos_ui_flush;
 use crate::quickfix::{K_OPT_SWB_FLAG_USETAB, copy_loclist_stack, qf_free_all, qf_view_result};
@@ -6511,7 +6511,7 @@ pub fn update_cwd(cause: CdCause) {
         let dir_differs = !path_equal(
             new_dir_cstr.to_bytes(),
             crate::memory::bytes_until_nul(&cwd),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         );
         if !opt_vars().p_acd.get() && dir_differs {
             do_autocmd_dirchanged(new_dir_cstr, scope, cause, true);
@@ -6525,7 +6525,7 @@ pub fn update_cwd(cause: CdCause) {
         let dir_differs = !path_equal(
             gdir.as_bytes(),
             crate::memory::bytes_until_nul(&cwd),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         );
         if !opt_vars().p_acd.get() && dir_differs {
             do_autocmd_dirchanged(&gdir, K_CD_SCOPE_GLOBAL, cause, true);

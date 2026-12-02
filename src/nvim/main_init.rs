@@ -108,8 +108,7 @@ use crate::os::time::os_realtime;
 #[cfg(windows)]
 use crate::path::path_to_slash;
 use crate::path::{
-    K_PATH_CMP_EXPAND, concat_fnames, path_equal, path_fix_case, path_guess_exepath, path_tail,
-    vim_full_name,
+    PathCmp, concat_fnames, path_equal, path_fix_case, path_guess_exepath, path_tail, vim_full_name,
 };
 use crate::profile::{profile_dump, time_finish, time_init, time_msg, time_start};
 use crate::quickfix::{K_OPT_ERRORFILE, qf_init, qf_init_stack, qf_jump};
@@ -2307,7 +2306,14 @@ fn do_user_initialization() -> bool {
     if do_source(user_vimrc.as_c_str(), true, DOSO_VIMRC, None) {
         do_exrc = opt_vars().p_exrc.get();
         if do_exrc {
-            do_exrc = !path_equal(b".nvimrc", user_vimrc.as_bytes(), K_PATH_CMP_EXPAND);
+            do_exrc = !path_equal(
+                b".nvimrc",
+                user_vimrc.as_bytes(),
+                PathCmp::FileId {
+                    expand_env: true,
+                    full_name: false,
+                },
+            );
         }
         return do_exrc;
     }
@@ -2370,7 +2376,10 @@ fn do_user_initialization() -> bool {
                     do_exrc = !path_equal(
                         b".nvimrc",
                         crate::memory::bytes_until_nul(&init_vim),
-                        K_PATH_CMP_EXPAND,
+                        PathCmp::FileId {
+                            expand_env: true,
+                            full_name: false,
+                        },
                     );
                 }
                 return do_exrc;

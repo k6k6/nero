@@ -66,6 +66,9 @@ use crate::cursor::Linenr;
 pub const MAXMAPLEN: usize = 50;
 pub const MAX_MAPHASH: usize = 256;
 
+/// Mapping lists indexed by [`map_hash`].
+pub type MapHash = [Vec<Mapblock>; MAX_MAPHASH];
+
 pub(crate) const REMAP_YES: i32 = 0;
 pub(crate) const REMAP_NONE: i32 = -1;
 
@@ -308,7 +311,7 @@ impl MappingCopyState {
 
 struct MappingTables {
     first_abbr: Vec<Mapblock>,
-    maphash: [Vec<Mapblock>; MAX_MAPHASH],
+    maphash: MapHash,
 }
 
 impl MappingTables {
@@ -358,26 +361,30 @@ pub fn with_maphash_list<R>(state: i32, c: i32, f: impl FnOnce(&[Mapblock]) -> R
     MAP_TABLES.with(|cell| f(cell.borrow().maphash[idx].as_slice()))
 }
 
+/// Runs `f` with the mapping lists to change, or returns `None` when the
+/// buffer has no local mapping lists.
 #[inline]
 fn with_map_tables_mut<R>(
     buf: &FileBuf,
     local: bool,
     is_abbrev: bool,
     f: impl FnOnce(&mut [Vec<Mapblock>]) -> R,
-) -> R {
+) -> Option<R> {
     if is_abbrev {
         if local {
-            buf.with_first_abbr_mut(|abbr| f(std::slice::from_mut(abbr)))
+            Some(buf.with_first_abbr_mut(|abbr| f(std::slice::from_mut(abbr))))
         } else {
-            MAP_TABLES.with(|cell| f(std::slice::from_mut(&mut cell.borrow_mut().first_abbr)))
+            Some(MAP_TABLES.with(|cell| f(std::slice::from_mut(&mut cell.borrow_mut().first_abbr))))
         }
     } else if local {
-        buf.with_maphash_mut(|maphash| f(maphash))
+        buf.with_maphash_mut(|maphash| maphash.map(|maphash| f(maphash)))
     } else {
-        MAP_TABLES.with(|cell| f(&mut cell.borrow_mut().maphash))
+        Some(MAP_TABLES.with(|cell| f(&mut cell.borrow_mut().maphash)))
     }
 }
 
+/// Runs `f` with the mapping lists to scan; a buffer without local mapping
+/// lists has none.
 #[inline]
 fn with_map_buckets<R>(
     buf: Option<&FileBuf>,
@@ -391,7 +398,7 @@ fn with_map_buckets<R>(
             MAP_TABLES.with(|cell| f(std::slice::from_ref(&cell.borrow().first_abbr)))
         }
     } else if let Some(buf) = buf {
-        buf.with_maphash(|maphash| f(maphash))
+        buf.with_maphash(|maphash| f(maphash.map_or(&[], |maphash| maphash)))
     } else {
         MAP_TABLES.with(|cell| f(&cell.borrow().maphash))
     }
@@ -421,7 +428,7 @@ pub fn map_luaid_get(n: i32) -> LuaRef {
     });
     for fb in for_all_buffers_ptr() {
         if luaref.is_none() {
-            luaref = fb.with_maphash(|maphash| map_luaid_scan(maphash, n));
+            luaref = fb.with_maphash(|maphash| maphash.and_then(|m| map_luaid_scan(m, n)));
         }
         if luaref.is_none() {
             luaref = fb.with_first_abbr(|abbr| {
@@ -821,7 +828,7 @@ fn map_add(
                 mp.m_keys.to_bytes().first().copied().unwrap_or(0),
             );
             if local {
-                buf.with_maphash_mut(|maphash| maphash[n].insert(0, mp));
+                buf.with_maphash_alloc(|maphash| maphash[n].insert(0, mp));
             } else {
                 MAP_TABLES.with(|cell| cell.borrow_mut().maphash[n].insert(0, mp));
             }
@@ -1013,7 +1020,7 @@ fn buf_do_map(
                     } else {
                         (0, 256)
                     };
-                    for bucket in &buckets[hash_start..hash_end] {
+                    for bucket in buckets.get(hash_start..hash_end).unwrap_or_default() {
                         for mp in bucket {
                             if (mp.m_mode & mode) == 0 || mp.m_simplified != 0 {
                                 continue;
@@ -1160,7 +1167,8 @@ fn buf_do_map(
                     }
                 }
                 false
-            });
+            })
+            .unwrap_or(false);
             if unique_conflict {
                 retval = 5;
                 break 'outer;

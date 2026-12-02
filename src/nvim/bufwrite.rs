@@ -55,9 +55,7 @@ use crate::os::fs::{
 use crate::os::fs::{os_chown, os_fchown, os_file_settime, os_fsetperm, s_isdir, s_isreg};
 use crate::os::input::os_breakcheck;
 use crate::os::time::os_hrtime;
-use crate::path::{
-    K_PATH_CMP_LITERAL, after_pathsep, path_equal, path_tail, path_try_shorten_fname,
-};
+use crate::path::{PathCmp, after_pathsep, path_equal, path_tail, path_try_shorten_fname};
 use crate::sha256::ContextSha256;
 use crate::strings::{format_to_buf, format_to_buf_add, gettext};
 use crate::ui::{ui_busy_start, ui_busy_stop, ui_flush};
@@ -1188,7 +1186,7 @@ pub fn buf_write(
         path_equal(
             ffname.map_or(b"", CStr::to_bytes),
             bf.to_bytes(),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         )
     });
 
@@ -1253,7 +1251,7 @@ pub fn buf_write(
         path_equal(
             ffname.map_or(b"", CStr::to_bytes),
             bf.to_bytes(),
-            K_PATH_CMP_LITERAL,
+            PathCmp::Literal,
         )
     });
 
@@ -1768,7 +1766,7 @@ pub fn buf_write(
                             }
                         }
                         buf_set_file_id(buf);
-                    } else if !buf.file_id_valid.get() {
+                    } else if buf.file_id.get().is_none() {
                         buf_set_file_id(buf);
                     }
 
