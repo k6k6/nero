@@ -302,3 +302,56 @@ describe('matchaddpos()', function()
     end
   )
 end)
+
+describe('matchfuzzypos()', function()
+  local acute = '\204\129' -- U+0301 COMBINING ACUTE ACCENT
+  local e_acute = 'e' .. acute
+
+  it('counts a character and its composing characters as one character', function()
+    eq({ { e_acute .. 'x' }, { { 1 } }, { -5 } }, fn.matchfuzzypos({ e_acute .. 'x' }, 'x'))
+    -- U+1F44D THUMBS UP SIGN with U+1F3FD skin tone modifier
+    local thumbs_up = '\240\159\145\141\240\159\143\189'
+    eq({ { thumbs_up .. 'x' }, { { 1 } }, { -5 } }, fn.matchfuzzypos({ thumbs_up .. 'x' }, 'x'))
+    -- Same as precomposed U+00E9.
+    eq({ { '\195\169x' }, { { 1 } }, { -5 } }, fn.matchfuzzypos({ '\195\169x' }, 'x'))
+
+    local text = 'a' .. acute .. 'b\204\130c\204\131d'
+    eq({ { text }, { { 0, 1, 2, 3 } }, { 2147483647 } }, fn.matchfuzzypos({ text }, 'abcd'))
+  end)
+
+  it('matches pattern words that contain composing characters', function()
+    local text = e_acute .. 'te getLine'
+    eq({ { text }, { { 0 } }, { 850 } }, fn.matchfuzzypos({ text }, e_acute))
+    eq({ { text }, { { 0, 4, 7 } }, { 2295 } }, fn.matchfuzzypos({ text }, e_acute .. ' gl'))
+    local o_acute = 'o' .. acute
+    local foo = 'f' .. o_acute .. o_acute .. ' bar'
+    eq(
+      { { 'foo bar', foo }, { { 0, 1, 4, 5 }, { 0, 1, 4, 5 } }, { 3650, 3650 } },
+      fn.matchfuzzypos({ 'foo bar', foo }, 'fo ba')
+    )
+  end)
+
+  it('matches a sequence that contains composing characters', function()
+    local text = e_acute .. 'te getLine'
+    eq(
+      { { text }, { { 1, 2, 3, 4, 7 } }, { 3660 } },
+      fn.matchfuzzypos({ text }, 'te gl', { matchseq = 1 })
+    )
+    text = 'a' .. acute .. 'b\204\130c\204\131d'
+    eq(
+      { { text }, { { 1, 3 } }, { -15 } },
+      fn.matchfuzzypos({ text }, 'b\204\130d', { matchseq = 1 })
+    )
+  end)
+
+  it('counts composing characters the same way in long lists', function()
+    -- Long lists are filtered first, and the longest are matched in parallel.
+    for _, len in ipairs({ 300, 3000 }) do
+      local list, positions, scores = {}, {}, {}
+      for i = 1, len do
+        list[i], positions[i], scores[i] = e_acute .. 'x', { 1 }, -5
+      end
+      eq({ list, positions, scores }, fn.matchfuzzypos(list, 'x'))
+    end
+  end)
+end)

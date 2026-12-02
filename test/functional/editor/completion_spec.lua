@@ -1068,6 +1068,73 @@ describe('completion', function()
     eq('edit', fn.getcompletion('restart ed', 'cmdline')[1])
   end)
 
+  it('fuzzy cmdline completion counts composing characters with their base', function()
+    source([[
+      set wildoptions=fuzzy
+      func Candidates(...)
+        return "e\u0301x\nax"
+      endfunc
+      command -nargs=1 -complete=custom,Candidates Xcomplete echo
+    ]])
+    -- "x" is the second character of both candidates, so they keep their order.
+    eq({ 'e\204\129x', 'ax' }, fn.getcompletion('Xcomplete x', 'cmdline'))
+  end)
+
+  describe('fuzzy Insert-mode completion', function()
+    before_each(function()
+      source([[
+        set complete=. completeopt=menuone,fuzzy,noselect
+        inoremap <F5> <Cmd>let g:words = complete_info(['items']).items->map('v:val.word')<CR>
+      ]])
+    end)
+
+    --- Words offered after typing `keys` on a new line below `lines`.
+    local function words(lines, keys)
+      command('%delete _')
+      fn.setline(1, lines)
+      exec_lua(function(k)
+        vim.api.nvim_feedkeys(vim.keycode('Go' .. k .. '<F5><C-e><Esc>'), 'tx', false)
+      end, keys)
+      return eval('g:words')
+    end
+
+    it('finds words after a CR or NUL inside a line', function()
+      eq({ 'bar' }, words({ 'foo\rbar' }, 'ba<C-n>'))
+      eq({ 'bar' }, words({ 'foo\nbar' }, 'ba<C-n>'))
+    end)
+
+    it('completes from a dictionary with CR line endings', function()
+      local dict = 'Xcr.dict'
+      t.write_file(dict, 'alpha\rbeta\rgamma\r', true)
+      finally(function()
+        os.remove(dict)
+      end)
+      command('set dictionary=' .. dict)
+      eq({ 'beta' }, words({ '' }, 'be<C-x><C-k>'))
+    end)
+
+    it('ends words where the character class changes', function()
+      eq({ 'foo' }, words({ 'foo日本' }, 'fo<C-n>'))
+      eq({ '日本' }, words({ 'α日本β', 'foo日本' }, '日本<C-n>'))
+      eq({}, words({ 'α日本β' }, 'αβ<C-n>'))
+    end)
+
+    it('skips a composing character between words', function()
+      eq({ 'yz' }, words({ 'x-\204\129yz' }, 'yz<C-n>'))
+    end)
+
+    it('ends dictionary words where the character class changes', function()
+      local dict = 'Xclass.dict'
+      t.write_file(dict, 'α日本β\n', true)
+      finally(function()
+        os.remove(dict)
+      end)
+      command('set dictionary=' .. dict)
+      eq({ '日本' }, words({ '' }, '日本<C-x><C-k>'))
+      eq({}, words({ '' }, 'αβ<C-x><C-k>'))
+    end)
+  end)
+
   it('cmdline completion for :*cd family shows dirs only', function()
     local dir = 'Xtest-cd-compl/'
     local subdir1 = dir .. 'subdir1/'

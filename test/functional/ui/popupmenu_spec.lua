@@ -8836,6 +8836,39 @@ describe('builtin popupmenu', function()
         feed('<C-E><Esc>')
       end)
 
+      it('highlights fuzzy matches after composing characters', function()
+        exec([[
+          func Omni_test(findstart, base)
+            if a:findstart
+              return col(".")
+            endif
+            return ["re\u0301sume\u0301", "pre\u0301sume\u0301"]
+          endfunc
+
+          set omnifunc=Omni_test
+          set completeopt=menu,noinsert,fuzzy
+          hi PmenuMatchSel  guifg=Blue guibg=Grey
+          hi PmenuMatch     guifg=Blue guibg=Plum1
+        ]])
+        feed('i<C-X><C-O>')
+        screen:expect([[
+          ^                                |
+          {12:résumé         }{1:                 }|
+          {n:présumé        }{1:                 }|
+          {1:~                               }|*16
+          {5:-- }{6:match 1 of 2}                 |
+        ]])
+        feed('sm')
+        screen:expect([[
+          sm^                              |
+          {12:ré}{ms:s}{12:u}{ms:m}{12:é         }{1:                 }|
+          {n:pré}{mn:s}{n:u}{mn:m}{n:é        }{1:                 }|
+          {1:~                               }|*16
+          {5:-- }{6:match 1 of 2}                 |
+        ]])
+        feed('<C-E><Esc>')
+      end)
+
       -- oldtest: Test_pum_user_abbr_hlgroup()
       it('custom abbr_hlgroup override', function()
         exec([[

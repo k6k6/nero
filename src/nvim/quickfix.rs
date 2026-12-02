@@ -5389,16 +5389,16 @@ fn vgr_match_buflines(
             let str_cstr = ml_get_buf(buf, lnum);
             let str_bytes = str_cstr.to_bytes();
             let linelen = str_bytes.len() as Colnr;
-            let mut score: i32 = 0;
             let mut matches = [0u32; FUZZY_MATCH_MAX_LEN];
 
             while fuzzy_match(
                 &str_bytes[(col as usize).min(str_bytes.len())..],
                 spat_bytes,
                 false,
-                &mut score,
                 &mut matches,
-            ) {
+            )
+            .is_some()
+            {
                 if qf_add_entry(
                     qfl_rc,
                     None,

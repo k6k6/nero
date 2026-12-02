@@ -212,6 +212,49 @@ describe('quickfix', function()
       end)
     end
   )
+
+  it(':vimgrep /f counts a character and its composing characters as one', function()
+    command('enew! | file Xtest_vgr_composing | setlocal buftype=nofile noswapfile')
+    local function cols(pat, nlines)
+      -- U+0301 COMBINING ACUTE ACCENT after the first "e".
+      api.nvim_buf_set_lines(0, 0, -1, false, fn['repeat']({ 'e\204\129te getLine' }, nlines))
+      command('silent vimgrep ' .. pat .. 'j %')
+      local result = {}
+      for _, entry in ipairs(fn.getqflist()) do
+        result[entry.col] = (result[entry.col] or 0) + 1
+      end
+      return result
+    end
+    eq({ [5] = 1 }, cols('/gl/f', 1))
+    eq({ [2] = 1, [4] = 1, [9] = 1 }, cols('/te/fg', 1))
+    -- Large buffers are scanned in parallel.
+    eq({ [5] = 9000 }, cols('/gl/f', 9000))
+    eq({ [2] = 9000, [4] = 9000, [9] = 9000 }, cols('/te/fg', 9000))
+  end)
+
+  it(":vimgrep /f tests keyword characters with the current buffer's 'iskeyword'", function()
+    local file = file_base .. '_vgr_iskeyword'
+    finally(function()
+      os.remove(file)
+    end)
+    local function cols(nlines)
+      -- "#" after "." scores a word bonus only when it is a keyword character.
+      write_file(file, ('#.#\n'):rep(nlines))
+      command('silent vimgrep /#/fj ' .. file)
+      local result = {}
+      for _, entry in ipairs(fn.getqflist()) do
+        result[entry.col] = (result[entry.col] or 0) + 1
+      end
+      return result
+    end
+    command('setlocal iskeyword+=#')
+    eq({ [1] = 1 }, cols(1))
+    -- Large buffers are scanned in parallel.
+    eq({ [1] = 9000 }, cols(9000))
+    command('set iskeyword+=# | setlocal iskeyword-=#')
+    eq({ [3] = 1 }, cols(1))
+    eq({ [3] = 9000 }, cols(9000))
+  end)
 end)
 
 it('pure single-line :vimgrep preserves repeated matches and limits across engines', function()

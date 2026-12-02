@@ -72,9 +72,9 @@ use crate::keycodes::{
 };
 use crate::lua::executor::nlua_expand_pat;
 use crate::mbyte::{
-    mb_get_class, mb_islower, mb_isupper, mb_ptr2char_adv, mb_string2cells, mb_tolower, mb_toupper,
-    ptr2cells, utf_char2bytes, utf_char2len, utf_ptr2char, utf_ptr2len, utf_slice2char,
-    utfc_ptr2len,
+    CharClasses, mb_get_class, mb_islower, mb_isupper, mb_ptr2char_adv, mb_string2cells,
+    mb_tolower, mb_toupper, ptr2cells, utf_char2bytes, utf_char2len, utf_ptr2char, utf_ptr2len,
+    utf_slice2char, utfc_ptr2len, utfc_slice2len,
 };
 use crate::memline::{dec, ml_delete, ml_get, ml_get_len};
 use crate::message::{
@@ -2389,46 +2389,33 @@ fn ins_compl_files(
         {
             let line_bytes = crate::memory::bytes_until_nul(buf_slice);
             if cot_fuzzy() && leader_len > 0 {
-                let end_tail = find_line_end(line_bytes);
-                let mut rem_slice = &line_bytes[..line_bytes.len() - end_tail.len()];
-                while !rem_slice.is_empty() {
-                    let mut score: i32 = 0;
-                    let mut len: i32 = 0;
-                    let matched = fuzzy_match_str_in_line(
-                        &mut rem_slice,
-                        Some(leader_slice),
-                        &mut len,
-                        None,
-                        &mut score,
+                let mut off = 0;
+                while let Some(m) = fuzzy_match_str_in_line(&line_bytes[off..], leader_slice) {
+                    let start = off + m.start;
+                    let end = if ctrl_x_mode_line_or_eval() {
+                        line_bytes.len() - find_line_end(&line_bytes[start..]).len()
+                    } else {
+                        off + m.end
+                    };
+                    let add_r = ins_compl_add_infercase(
+                        &line_bytes[start..end],
+                        (end - start) as i32,
+                        opt_vars().p_ic.get(),
+                        Some(file_cstr.as_c_str()),
+                        *dir,
+                        false,
+                        m.score,
                     );
-                    if matched {
-                        let end_tail = if ctrl_x_mode_line_or_eval() {
-                            find_line_end(rem_slice)
-                        } else {
-                            find_word_end(rem_slice)
-                        };
-                        let match_len = (rem_slice.len() - end_tail.len()) as i32;
-                        let add_r = ins_compl_add_infercase(
-                            &rem_slice[..match_len as usize],
-                            match_len,
-                            opt_vars().p_ic.get(),
-                            Some(file_cstr.as_c_str()),
-                            *dir,
-                            false,
-                            score,
-                        );
-                        if add_r == Some(false) {
-                            break;
-                        }
-                        rem_slice = &rem_slice[(match_len as usize).min(rem_slice.len())..];
-                        if INSEXPAND.with(|s| s.compl_get_longest.get())
-                            && ctrl_x_mode_normal()
-                            && let Some(next_i) = compl_next_idx(0)
-                            && score == compl_meta_at(next_i).cp_score
-                        {
-                            INSEXPAND
-                                .with(|s| s.compl_num_bests.set(s.compl_num_bests.get() + (1)));
-                        }
+                    if add_r == Some(false) {
+                        break;
+                    }
+                    off = end;
+                    if INSEXPAND.with(|s| s.compl_get_longest.get())
+                        && ctrl_x_mode_normal()
+                        && let Some(next_i) = compl_next_idx(0)
+                        && m.score == compl_meta_at(next_i).cp_score
+                    {
+                        INSEXPAND.with(|s| s.compl_num_bests.set(s.compl_num_bests.get() + (1)));
                     }
                 }
             } else {
@@ -2479,28 +2466,43 @@ fn ins_compl_files(
     }
 }
 
+/// The rest of `s` from the start of its next word, or from a NUL or NL.
 pub fn find_word_start(s: &[u8]) -> &[u8] {
-    let bytes = crate::memory::bytes_until_nul(s);
-    let mut idx = 0usize;
-    while idx < bytes.len() && bytes[idx] != b'\n' && mb_get_class(&bytes[idx..]) <= 1 {
-        idx += crate::mbyte::utfc_slice2len(&bytes[idx..]).max(1);
-    }
-    &s[idx.min(s.len())..]
+    &s[word_start(&CharClasses::of_curbuf(), s)..]
 }
 
+/// The rest of `s` after the word it starts with, or all of `s` if it does
+/// not start with a word.
 pub fn find_word_end(s: &[u8]) -> &[u8] {
-    let bytes = crate::memory::bytes_until_nul(s);
-    let mut idx = 0usize;
-    let start_class = mb_get_class(bytes);
-    if start_class > 1 {
-        while idx < bytes.len() {
-            idx += crate::mbyte::utfc_slice2len(&bytes[idx..]).max(1);
-            if mb_get_class(&bytes[idx.min(bytes.len())..]) != start_class {
-                break;
-            }
-        }
+    &s[word_len(&CharClasses::of_curbuf(), s)..]
+}
+
+/// The offset of the next word in `s`, or of its first NUL or NL
+/// ([`find_word_start()`]).
+fn word_start(classes: &CharClasses, s: &[u8]) -> usize {
+    let mut idx = 0;
+    while s.get(idx) != Some(&b'\n')
+        && let Some(ch) = classes.char_at(&s[idx..])
+        && ch.class <= 1
+    {
+        idx += ch.len;
     }
-    &s[idx.min(s.len())..]
+    idx
+}
+
+/// The length of the word that `s` starts with, or 0 if it does not start
+/// with a word ([`find_word_end()`]).
+fn word_len(classes: &CharClasses, s: &[u8]) -> usize {
+    let Some(first) = classes.char_at(s).filter(|first| first.class > 1) else {
+        return 0;
+    };
+    let mut len = first.len;
+    while let Some(ch) = classes.char_at(&s[len..])
+        && ch.class == first.class
+    {
+        len += ch.len;
+    }
+    len
 }
 
 pub fn find_line_end(s: &[u8]) -> &[u8] {
@@ -4724,7 +4726,6 @@ fn ins_compl_get_next_word_or_line<'a>(
 
 fn get_next_default_completion(st: &mut InsComplNextState, start_pos: &mut CursorPos) -> bool {
     let ins_buf_ref = st.ins_buf.clone();
-    let mut matched_slice: Option<std::borrow::Cow<'_, [u8]>> = None;
     let mut len: i32 = 0;
     let in_fuzzy_collect =
         !compl_status_adding() && cot_fuzzy() && INSEXPAND.with(|s| s.compl_length.get()) > 0;
@@ -4754,19 +4755,22 @@ fn get_next_default_completion(st: &mut InsComplNextState, start_pos: &mut Curso
             .msg_silent
             .set(msg_state().msg_silent.get() + (1));
 
+        let mut fuzzy_match = None;
         if in_fuzzy_collect {
-            let mut matched_line = crate::option_vars::RcSlice::default();
-            found_new_match = search_for_fuzzy_match(
+            fuzzy_match = search_for_fuzzy_match(
                 &ins_buf_ref,
-                &mut *st.cur_match_pos_ptr(),
-                Some(leader_slice),
+                st.cur_match_pos(),
+                leader_slice,
                 INSEXPAND.with(|s| s.compl_direction.get()),
-                start_pos,
-                &mut len,
-                &mut matched_line,
-                &mut score,
+                *start_pos,
             );
-            matched_slice = Some(std::borrow::Cow::Owned(matched_line.to_vec()));
+            if let Some(m) = &fuzzy_match {
+                *st.cur_match_pos_ptr() = m.pos;
+                if let Some(word_score) = m.score {
+                    score = word_score;
+                }
+            }
+            found_new_match = fuzzy_match.is_some();
         } else if ctrl_x_mode_whole_line()
             || ctrl_x_mode_eval()
             || (INSEXPAND.with(|s| s.compl_cont_status.get()) & CONT_SOL) != 0
@@ -4836,18 +4840,22 @@ fn get_next_default_completion(st: &mut InsComplNextState, start_pos: &mut Curso
             continue;
         }
 
-        if !in_fuzzy_collect {
-            matched_slice = ins_compl_get_next_word_or_line(
+        let word_or_line;
+        let m_slice: &[u8] = if let Some(m) = &fuzzy_match {
+            len = m.text.len() as i32;
+            &m.line[m.text.start..]
+        } else {
+            let Some(found) = ins_compl_get_next_word_or_line(
                 &ins_buf_ref,
                 &mut *st.cur_match_pos_ptr(),
                 &mut len,
                 &mut cont_s_ipos,
-            );
-        }
-        let Some(ref m_slice) = matched_slice else {
-            continue;
+            ) else {
+                continue;
+            };
+            word_or_line = found;
+            &word_or_line
         };
-        let m_slice: &[u8] = m_slice.as_ref();
         if ins_compl_has_preinsert()
             && crate::memory::bytes_until_nul(m_slice) == ins_compl_leader_str().as_bytes()
         {
@@ -4906,6 +4914,22 @@ fn get_register_completion() {
             continue;
         }
 
+        // Copying a clipboard register runs its provider, which can change
+        // this state, so look it up after copying.
+        let orig_text = INSEXPAND.with(|s| s.compl_orig_text.get());
+        let orig = orig_text.as_bytes();
+        let ignore_case = opt_vars().p_ic.get();
+        let classes = CharClasses::of_curbuf();
+        let starts_with_orig = |text: &[u8]| {
+            text.get(..orig.len()).is_some_and(|prefix| {
+                if ignore_case {
+                    prefix.eq_ignore_ascii_case(orig)
+                } else {
+                    prefix == orig
+                }
+            })
+        };
+
         for str_val in reg.y_array.iter() {
             if str_val.data.is_null() {
                 continue;
@@ -4913,25 +4937,12 @@ fn get_register_completion() {
             let str_b = str_val.cstr_bytes();
 
             if adding_mode {
-                let str_len = str_b.len() as i32;
-                if str_len == 0 {
-                    continue;
-                }
-
-                let orig_str = INSEXPAND.with(|s| s.compl_orig_text.get());
-                let orig_bytes = orig_str.as_bytes();
-                let str_prefix = &str_b[..orig_bytes.len().min(str_b.len())];
-                let matches = orig_str.data.is_null()
-                    || if opt_vars().p_ic.get() {
-                        str_prefix.eq_ignore_ascii_case(orig_bytes)
-                    } else {
-                        str_prefix == orig_bytes
-                    };
-                if matches
+                if !str_b.is_empty()
+                    && starts_with_orig(str_b)
                     && ins_compl_add_infercase(
                         str_b,
-                        str_len,
-                        opt_vars().p_ic.get(),
+                        str_b.len() as i32,
+                        ignore_case,
                         None,
                         dir,
                         false,
@@ -4942,35 +4953,21 @@ fn get_register_completion() {
                 }
             } else {
                 let mut rem = str_b;
-
-                while !rem.is_empty() {
-                    let old_len = rem.len();
-                    rem = find_word_start(rem);
+                loop {
+                    rem = &rem[word_start(&classes, rem)..];
                     if rem.is_empty() {
                         break;
                     }
-
-                    let word_end_rem = find_word_end(rem);
-                    let mut len = rem.len() - word_end_rem.len();
-                    if len == 0 {
-                        len = crate::mbyte::utfc_slice2len(rem).max(1).min(rem.len());
-                    }
-
-                    let orig_str = INSEXPAND.with(|s| s.compl_orig_text.get());
-                    let orig_bytes = orig_str.as_bytes();
-                    let p_prefix = &rem[..orig_bytes.len().min(rem.len())];
-                    let matches = orig_str.data.is_null()
-                        || if opt_vars().p_ic.get() {
-                            p_prefix.eq_ignore_ascii_case(orig_bytes)
-                        } else {
-                            p_prefix == orig_bytes
-                        };
-                    if len > 0
-                        && matches
+                    // Not at a word, but at a NL: offer that character.
+                    let len = match word_len(&classes, rem) {
+                        0 => utfc_slice2len(rem).max(1),
+                        len => len,
+                    };
+                    if starts_with_orig(rem)
                         && ins_compl_add_infercase(
                             &rem[..len],
                             len as i32,
-                            opt_vars().p_ic.get(),
+                            ignore_case,
                             None,
                             dir,
                             false,
@@ -4979,12 +4976,7 @@ fn get_register_completion() {
                     {
                         dir = FORWARD;
                     }
-
                     rem = &rem[len..];
-                    if rem.len() >= old_len {
-                        let step = crate::mbyte::utfc_slice2len(rem).max(1).min(rem.len());
-                        rem = &rem[step..];
-                    }
                 }
             }
         }

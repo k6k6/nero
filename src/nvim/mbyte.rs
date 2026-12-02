@@ -33,8 +33,9 @@ use crate::utf8proc::{
     UTF8PROC_BOUNDCLASS_SPACINGMARK, UTF8PROC_CASEFOLD, UTF8PROC_CATEGORY_LU, UTF8PROC_CATEGORY_ME,
     UTF8PROC_CATEGORY_MN, UTF8PROC_CATEGORY_NO, UTF8PROC_INDIC_CONJUNCT_BREAK_CONSONANT,
     UTF8PROC_INDIC_CONJUNCT_BREAK_EXTEND, UTF8PROC_INDIC_CONJUNCT_BREAK_LINKER,
-    utf8proc_decompose_char, utf8proc_get_property, utf8proc_grapheme_break,
-    utf8proc_grapheme_break_stateful, utf8proc_property_t, utf8proc_tolower, utf8proc_toupper,
+    grapheme_break_extended, utf8proc_decompose_char, utf8proc_get_property,
+    utf8proc_grapheme_break, utf8proc_grapheme_break_stateful, utf8proc_property_t,
+    utf8proc_tolower, utf8proc_toupper,
 };
 use crate::window::WinInfoInfo;
 use std::ffi::CStr;
@@ -1113,27 +1114,30 @@ pub fn utf_cluster_cells(bytes: &[u8]) -> i32 {
     utf_cluster_info_len(ci, &mut scratch).cells
 }
 
+/// Returns the code point at the start of `bytes`: the byte itself if it is
+/// not the start of a complete multibyte sequence, or 0 if `bytes` is empty.
 #[inline]
 pub fn utf_slice2char(bytes: &[u8]) -> i32 {
-    let Some(&b0) = bytes.first() else {
-        return 0;
-    };
-    if b0 < 0x80 {
-        return i32::from(b0);
+    match bytes.first() {
+        None => 0,
+        Some(&b0) if b0 < 0x80 => i32::from(b0),
+        Some(&b0) => decode_multibyte(bytes).map_or(i32::from(b0), |(c, _)| c),
     }
-    let len = usize::from(UTF8LEN_TAB[b0 as usize]);
-    if len < 2 {
-        return i32::from(b0);
-    }
-    let Some(s) = bytes.get(..len) else {
-        return i32::from(b0);
-    };
+}
+
+/// Decodes the multibyte sequence at the start of `bytes`, returning its code
+/// point and length, or `None` if `bytes` does not start with a complete
+/// sequence of two to six bytes. Overlong sequences are decoded.
+#[inline]
+fn decode_multibyte(bytes: &[u8]) -> Option<(i32, usize)> {
+    let len = usize::from(UTF8LEN_TAB[usize::from(*bytes.first()?)]);
+    let s = bytes.get(..len).filter(|_| len >= 2)?;
     if !s[1..].iter().all(|&b| (b & 0xC0) == 0x80) {
-        return i32::from(b0);
+        return None;
     }
     let v0 = u32::from(s[0]);
     let v1 = u32::from(s[1]);
-    match len {
+    let c = match len {
         2 => ((v0 << 6) + v1 - ((0xC0 << 6) + 0x80)) as i32,
         3 => {
             let v2 = u32::from(s[2]);
@@ -1167,7 +1171,8 @@ pub fn utf_slice2char(bytes: &[u8]) -> i32 {
                 .wrapping_sub((0x80 << 24) + (0x80 << 18) + (0x80 << 12) + (0x80 << 6) + 0x80))
                 as i32
         }
-    }
+    };
+    Some((c, len))
 }
 
 #[inline]
@@ -1311,15 +1316,82 @@ pub fn mb_get_class(bytes: &[u8]) -> i32 {
 pub fn mb_get_class_tab(bytes: &[u8], chartab: &[u64; 4]) -> i32 {
     let b0 = bytes.first().copied().unwrap_or(0);
     if UTF8LEN_TAB[b0 as usize] == 1 {
-        if b0 == 0 || ascii_iswhite(i32::from(b0)) {
-            return 0;
-        }
-        if vim_iswordc_tab(i32::from(b0), chartab) {
-            return 2;
-        }
-        return 1;
+        return byte_class(b0, chartab);
     }
     utf_class_tab(utf_slice2char(bytes), chartab)
+}
+
+/// The class of a character that is a single byte.
+#[inline]
+fn byte_class(b: u8, chartab: &[u64; 4]) -> i32 {
+    if b == 0 || ascii_iswhite(i32::from(b)) {
+        0
+    } else if vim_iswordc_tab(i32::from(b), chartab) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Classifies characters like [`mb_get_class()`] and [`vim_iswordp()`] with
+/// one buffer's 'iskeyword', which is looked up only once.
+///
+/// [`vim_iswordp()`]: crate::charset::vim_iswordp
+#[derive(Clone, Copy, Debug)]
+pub struct CharClasses {
+    chartab: [u64; 4],
+}
+
+/// A character with its composing characters, classified by
+/// [`CharClasses`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassifiedChar {
+    /// The length in bytes ([`utfc_slice2len()`]).
+    pub len: usize,
+    /// The class ([`mb_get_class()`]).
+    pub class: i32,
+    /// The first code point.
+    c: i32,
+}
+
+impl CharClasses {
+    pub fn new(chartab: [u64; 4]) -> Self {
+        Self { chartab }
+    }
+
+    /// The classes for the current buffer.
+    pub fn of_curbuf() -> Self {
+        Self::new(curbuf().b_chartab.get())
+    }
+
+    /// The character at the start of `bytes`, or `None` at the end of
+    /// `bytes` or at a NUL byte. Each code point is decoded once.
+    #[inline]
+    pub fn char_at(&self, bytes: &[u8]) -> Option<ClassifiedChar> {
+        let mut chars = cluster_indices(bytes);
+        let (_, c) = chars.next()?;
+        let class = if UTF8LEN_TAB[usize::from(bytes[0])] == 1 {
+            byte_class(bytes[0], &self.chartab)
+        } else {
+            utf_class_tab(c, &self.chartab)
+        };
+        Some(ClassifiedChar {
+            len: chars.offset,
+            class,
+            c,
+        })
+    }
+
+    /// Whether `ch` is a word character.
+    #[inline]
+    pub fn is_word(&self, ch: ClassifiedChar) -> bool {
+        // Above 0xFF, a code point is a word character if its class is.
+        if ch.c >= 0x100 {
+            ch.class >= 2
+        } else {
+            vim_iswordc_tab(ch.c, &self.chartab)
+        }
+    }
 }
 
 #[inline]
@@ -1640,40 +1712,355 @@ pub fn utfc_ptr2len(bytes: impl AsMbyteSlice) -> i32 {
     })
 }
 
+/// Returns the length of the character at the start of `bytes`, including its
+/// composing characters, or 0 at the end of `bytes` or at a NUL byte.
 pub fn utfc_slice2len(bytes: &[u8]) -> usize {
-    let Some(&b0) = bytes.first() else {
-        return 0;
-    };
-    if b0 == 0 {
-        return 0;
+    match *bytes {
+        [] | [0, ..] => 0,
+        // An ASCII byte that no code point composes with.
+        [1..0x80] | [1..0x80, 0..0x80, ..] => 1,
+        _ => Cluster::decode(bytes).len,
     }
-    if b0 < 0x80 && bytes.get(1).is_none_or(|&b1| b1 < 0x80) {
-        return 1;
+}
+
+/// A decoded code point with the properties that decide whether the code
+/// point after it composes with it.
+#[derive(Clone, Copy, Debug)]
+struct CodePoint {
+    c: i32,
+    len: usize,
+    boundclass: u32,
+    indic_conjunct_break: u32,
+}
+
+impl CodePoint {
+    #[inline]
+    fn new(c: i32, len: usize) -> Self {
+        let property = utf8proc_get_property(c);
+        Self {
+            c,
+            len,
+            boundclass: property.boundclass(),
+            indic_conjunct_break: property.indic_conjunct_break(),
+        }
     }
 
-    let mut len = utf_slice2len_incomplete(bytes);
-    if (len == 1 && b0 >= 0x80) || len > bytes.len() {
-        return 1;
+    /// Decodes the multibyte sequence at the start of `bytes`, like
+    /// [`decode_multibyte`]. The two- and three-byte sequences that most
+    /// multibyte text consists of are decoded inline.
+    #[inline(always)]
+    fn decode_multibyte(bytes: &[u8]) -> Option<Self> {
+        let payload = |b: u8| i32::from(b & 0x3F);
+        let (c, len) = match *bytes {
+            [b0 @ 0xC0..0xE0, b1 @ 0x80..0xC0, ..] => {
+                ((i32::from(b0 & 0x1F) << 6) | payload(b1), 2)
+            }
+            [b0 @ 0xE0..0xF0, b1 @ 0x80..0xC0, b2 @ 0x80..0xC0, ..] => (
+                (i32::from(b0 & 0x0F) << 12) | (payload(b1) << 6) | payload(b2),
+                3,
+            ),
+            _ => decode_multibyte(bytes)?,
+        };
+        Some(Self::new(c, len))
     }
+}
 
-    let mut prevlen = 0usize;
+/// A character that starts with a multibyte sequence or with an ASCII byte
+/// followed by one.
+struct Cluster {
+    /// The first code point.
+    c: i32,
+    /// The length, including composing characters.
+    len: usize,
+}
+
+impl Cluster {
+    /// Decodes the character at the start of `bytes`, which must start with a
+    /// multibyte sequence or with an ASCII byte followed by one: callers step
+    /// over other characters themselves. Kept out of line so that the callers
+    /// stay small enough to inline and keep their state in registers.
+    #[inline(never)]
+    fn decode(bytes: &[u8]) -> Self {
+        let first = match *bytes {
+            [b0 @ 1..0x80, ..] => Some(CodePoint::new(i32::from(b0), 1)),
+            _ => CodePoint::decode_multibyte(bytes),
+        };
+        match first {
+            Some(first) => Self {
+                c: first.c,
+                len: compose(bytes, first),
+            },
+            // A byte that does not start a complete multibyte sequence is a
+            // character by itself.
+            None => Self {
+                c: i32::from(bytes[0]),
+                len: 1,
+            },
+        }
+    }
+}
+
+/// Returns the length of the character in `bytes` that starts with `first`,
+/// including the code points that compose with it.
+#[inline(always)]
+fn compose(bytes: &[u8], first: CodePoint) -> usize {
+    let mut len = first.len;
+    let mut prev = first;
     let mut state: GraphemeState = GRAPHEME_STATE_INIT;
-    while len < bytes.len() {
-        let next_bytes = &bytes[len..];
-        if next_bytes[0] < 0x80 {
+    while let Some(next) = bytes
+        .get(len..)
+        .filter(|rest| rest.first().is_some_and(|&b| b >= 0x80))
+        .and_then(CodePoint::decode_multibyte)
+    {
+        let joins = !grapheme_break_extended(
+            prev.boundclass,
+            next.boundclass,
+            prev.indic_conjunct_break,
+            next.indic_conjunct_break,
+            Some(&mut state),
+        ) || arabic_combine(prev.c, next.c);
+        if !joins {
             break;
         }
-        let len_next_char = utf_slice2len_incomplete(next_bytes);
-        if len_next_char == 1 || len_next_char > next_bytes.len() {
-            break;
-        }
-        if !utf_composinglike_slice(&bytes[prevlen..], next_bytes, Some(&mut state)) {
-            break;
-        }
-        prevlen = len;
-        len += len_next_char;
+        len += next.len;
+        prev = next;
     }
     len
+}
+
+/// Iterates over the characters of `text` the way `MB_PTR_ADV()` steps
+/// through them. A character includes its composing characters. Each item
+/// is the character's byte offset and its first code point. Iteration stops
+/// at the end of `text` or at a NUL byte.
+#[derive(Clone, Debug)]
+pub struct ClusterIndices<'a> {
+    text: &'a [u8],
+    offset: usize,
+}
+
+/// Returns an iterator over the characters of `text`; see [`ClusterIndices`].
+pub fn cluster_indices(text: &[u8]) -> ClusterIndices<'_> {
+    ClusterIndices { text, offset: 0 }
+}
+
+impl Iterator for ClusterIndices<'_> {
+    type Item = (usize, i32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.offset;
+        let rest = &self.text[start..];
+        let c = match *rest {
+            [] | [0, ..] => return None,
+            // An ASCII byte that no code point composes with.
+            [b0 @ 1..0x80] | [b0 @ 1..0x80, 0..0x80, ..] => {
+                self.offset += 1;
+                i32::from(b0)
+            }
+            _ => {
+                let cluster = Cluster::decode(rest);
+                self.offset += cluster.len;
+                cluster.c
+            }
+        };
+        Some((start, c))
+    }
+}
+
+impl std::iter::FusedIterator for ClusterIndices<'_> {}
+
+impl ClusterIndices<'_> {
+    /// Returns the next character whose first code point is `a` or `b`, like
+    /// `self.find(|&(_, c)| c == a || c == b)`.
+    ///
+    /// Only bytes where an encoding of `a` or `b` can start are decoded, eight
+    /// bytes at a time. Every ASCII byte starts a character, so other matches
+    /// are confirmed by stepping to them from the last ASCII byte before them.
+    pub fn find_char(&mut self, a: i32, b: i32) -> Option<(usize, i32)> {
+        let ascii = |c: i32| u8::try_from(c).ok().filter(u8::is_ascii);
+        match (ascii(a), ascii(b)) {
+            (Some(x), Some(y)) => match BytePattern::either(x, y) {
+                Some(both) => self.find_char_from(a, b, CharStarts([both])),
+                None => self.find_char_from(a, b, CharStarts([x, y].map(BytePattern::exact))),
+            },
+            _ => {
+                // The lead byte of the shortest encoding, and the code point
+                // itself, which a byte that is not valid UTF-8 decodes to.
+                let starts = |c: i32| {
+                    let mut buf = [0; 6];
+                    utf_char2slice(c, &mut buf);
+                    [buf[0], u8::try_from(c).unwrap_or(buf[0])].map(BytePattern::exact)
+                };
+                let ([lead_a, raw_a], [lead_b, raw_b]) = (starts(a), starts(b));
+                self.find_char_from(a, b, CharStarts([lead_a, raw_a, lead_b, raw_b]))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn find_char_from<const N: usize>(
+        &mut self,
+        a: i32,
+        b: i32,
+        starts: CharStarts<N>,
+    ) -> Option<(usize, i32)> {
+        let is_target = |c: i32| c == a || c == b;
+        let text = self.text;
+        let mut from = self.offset;
+        loop {
+            let found = starts.position(text, from, |i| match text[i] {
+                0 => true,
+                byte @ 1..0x80 => is_target(i32::from(byte)),
+                _ => is_target(utf_slice2char(&text[i..])),
+            });
+            let Some(i) = found else {
+                self.offset = text.len();
+                return None;
+            };
+            if text[i] < 0x80 {
+                // NUL ends the text; any other ASCII byte found is `a` or `b`.
+                self.offset = i;
+                return self.next();
+            }
+            if let Some(ascii) = text[self.offset..=i].iter().rposition(|&byte| byte < 0x80) {
+                self.offset += ascii;
+            }
+            while self.offset <= i {
+                let item = self.next()?;
+                if is_target(item.1) {
+                    return Some(item);
+                }
+            }
+            from = self.offset;
+        }
+    }
+}
+
+const HIGH_BITS: u64 = u64::from_le_bytes([0x80; 8]);
+
+const fn splat(byte: u8) -> u64 {
+    u64::from_le_bytes([byte; 8])
+}
+
+/// Sets the high bit of each zero byte of `word`. A borrow can also set it
+/// in bytes after a zero byte, but never before the first one.
+#[inline(always)]
+const fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(splat(1)) & !word & HIGH_BITS
+}
+
+/// A test `byte & mask == value` for each byte of a `u64`.
+#[derive(Clone, Copy, Debug)]
+struct BytePattern {
+    mask: u64,
+    value: u64,
+}
+
+impl BytePattern {
+    const fn new(mask: u8, value: u8) -> Self {
+        Self {
+            mask: splat(mask),
+            value: splat(value & mask),
+        }
+    }
+
+    const fn exact(byte: u8) -> Self {
+        Self::new(0xFF, byte)
+    }
+
+    /// Matches only `x` and `y`, if they differ in at most one bit.
+    fn either(x: u8, y: u8) -> Option<Self> {
+        let diff = x ^ y;
+        (diff & diff.wrapping_sub(1) == 0).then(|| Self::new(!diff, x))
+    }
+
+    /// Sets the high bit of the bytes of `word` that match, like [`zero_bytes`].
+    #[inline(always)]
+    const fn matches(self, word: u64) -> u64 {
+        zero_bytes((word & self.mask) ^ self.value)
+    }
+}
+
+/// Sets the high bit of the bytes of `word` that can start an overlong
+/// encoding, given the byte after `word`, like [`zero_bytes`]: C0 and C1, F8
+/// to FF, and E0 and F0 before a continuation byte too low for the shortest
+/// encoding (80 to 9F after E0, 80 to 8F after F0).
+#[inline(always)]
+const fn overlong_starts(word: u64, next: u8) -> u64 {
+    const C0_C1: BytePattern = BytePattern::new(0xFE, 0xC0);
+    const F8_TO_FF: BytePattern = BytePattern::new(0xF8, 0xF8);
+    let following = (word >> 8) | (next as u64) << 56;
+    // Bit 4 tells E0 from F0, and adds bit 4 to the continuation byte mask.
+    let e0_f0 = (word & splat(0xEF)) ^ splat(0xE0);
+    let low = (following & (splat(0xE0) | (word & splat(0x10)))) ^ splat(0x80);
+    C0_C1.matches(word) | F8_TO_FF.matches(word) | zero_bytes(e0_f0 | low)
+}
+
+/// The bytes where [`utf_slice2char`] can decode either of two code points:
+/// NUL, which ends the text, overlong encodings, and the given patterns.
+#[derive(Clone, Copy, Debug)]
+struct CharStarts<const N: usize>([BytePattern; N]);
+
+impl<const N: usize> CharStarts<N> {
+    /// Sets the high bit of the bytes of `word` that can start a code point,
+    /// given the byte after `word`, like [`zero_bytes`].
+    #[inline(always)]
+    fn candidates(&self, word: u64, next: u8) -> u64 {
+        let mut found = zero_bytes(word);
+        for pattern in self.0 {
+            found |= pattern.matches(word);
+        }
+        if word & HIGH_BITS != 0 {
+            found |= overlong_starts(word, next);
+        }
+        found
+    }
+
+    /// Returns the first index from `from` on where a code point can start
+    /// and `accept` returns true, searching eight bytes at a time.
+    #[inline(always)]
+    fn position(
+        &self,
+        text: &[u8],
+        from: usize,
+        mut accept: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let mut first_accepted = |base: usize, mut found: u64| {
+            while found != 0 {
+                let i = base + (found.trailing_zeros() / 8) as usize;
+                if accept(i) {
+                    return Some(i);
+                }
+                found &= found - 1;
+            }
+            None
+        };
+        let mut pos = from;
+        while let Some((word, &[next, ..])) = text[pos..].split_first_chunk::<8>() {
+            let found = self.candidates(u64::from_le_bytes(*word), next);
+            if found != 0
+                && let Some(i) = first_accepted(pos, found)
+            {
+                return Some(i);
+            }
+            pos += 8;
+        }
+        if pos == text.len() {
+            return None;
+        }
+        // Search the last eight bytes, or the whole text padded with NULs,
+        // ignoring the bytes before `pos` and the padding.
+        let (base, word) = match text.last_chunk::<8>() {
+            Some(last) => (text.len() - 8, *last),
+            None => {
+                let mut padded = [0; 8];
+                padded[..text.len()].copy_from_slice(text);
+                (0, padded)
+            }
+        };
+        let lanes = (!0 << (8 * (pos - base))) & (!0 >> (8 * (8 - (text.len() - base))));
+        first_accepted(base, self.candidates(u64::from_le_bytes(word), 0) & lanes)
+    }
 }
 
 pub fn mb_copy_slice_char(src: &[u8], dst: &mut [u8]) -> usize {
@@ -3769,6 +4156,300 @@ mod tests {
         assert_eq!(utf_ptr2cells(b""), 1);
         assert_eq!(utf_ptr2cells(b"\0abc"), 1);
         assert_eq!(ptr2cells(b"\0abc"), opt_vars().dy_escape_width.get());
+    }
+
+    #[test]
+    fn cluster_indices_steps_over_composing_characters() {
+        let _editor = crate::main_init::test_editor();
+        let collect = |text: &[u8]| cluster_indices(text).collect::<Vec<_>>();
+        assert_eq!(collect(b"ab"), [(0, 0x61), (1, 0x62)]);
+        assert_eq!(collect("e\u{301}x".as_bytes()), [(0, 0x65), (3, 0x78)]);
+        assert_eq!(collect("a\u{301}".as_bytes()), [(0, 0x61)]);
+        assert_eq!(
+            collect("\u{1f44d}\u{1f3fd}x".as_bytes()),
+            [(0, 0x1f44d), (8, 0x78)]
+        );
+        assert_eq!(collect(b"\xffa"), [(0, 0xff), (1, 0x61)]);
+        assert_eq!(collect(b"a\0b"), [(0, 0x61)]);
+        assert!(collect(b"").is_empty());
+    }
+
+    #[test]
+    fn char_classes_agree_with_mb_get_class_and_vim_iswordp() {
+        let _editor = crate::main_init::test_editor();
+        let pieces: &[&[u8]] = &[
+            b"a",
+            b"_",
+            b"-",
+            b" ",
+            b"\t",
+            b"\0",
+            b"\r\n",
+            b"\xa0",
+            "\u{a0}".as_bytes(),
+            "\u{e9}".as_bytes(),
+            "e\u{301}".as_bytes(),
+            "\u{301}".as_bytes(),
+            "\u{65e5}\u{672c}".as_bytes(),
+            "\u{3b1}\u{3b2}".as_bytes(),
+            "\u{3002}".as_bytes(),
+            "\u{2028}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            "\u{1f44d}\u{1f3fd}".as_bytes(),
+            "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}".as_bytes(),
+            b"\xff",
+            b"\x81",
+            b"\xc3",
+            b"\xe2\x82",
+            b"\xc0\x80",
+        ];
+        let default = curbuf().b_chartab.get();
+        assert!(crate::charset::vim_iswordc_tab(i32::from(b'a'), &default));
+        // A space and U+00A0 are words but have class 0.
+        let mut with_blanks = default;
+        for c in [b' ', 0xa0] {
+            with_blanks[usize::from(c >> 6)] |= 1 << (c & 0x3f);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for chartab in [default, with_blanks] {
+            curbuf().b_chartab.set(chartab);
+            let classes = CharClasses::of_curbuf();
+            for _ in 0..2000 {
+                let text: Vec<u8> = (0..1 + random(8))
+                    .flat_map(|_| pieces[random(pieces.len())])
+                    .copied()
+                    .collect();
+                for start in 0..=text.len() {
+                    let rest = &text[start..];
+                    let expected = (utfc_slice2len(rest) > 0).then(|| {
+                        (
+                            utfc_slice2len(rest),
+                            mb_get_class(rest),
+                            crate::charset::vim_iswordp(rest),
+                        )
+                    });
+                    let actual = classes
+                        .char_at(rest)
+                        .map(|ch| (ch.len, ch.class, classes.is_word(ch)));
+                    assert_eq!(actual, expected, "{rest:x?}");
+                }
+            }
+        }
+        curbuf().b_chartab.set(default);
+    }
+
+    #[test]
+    fn utfc_slice2len_agrees_with_composinglike_steps() {
+        let _editor = crate::main_init::test_editor();
+        // Upstream's utfc_ptr2len(): extend the character while the next code
+        // point composes with the previous one.
+        let expected_len = |bytes: &[u8]| -> usize {
+            let b0 = match bytes.first() {
+                None | Some(0) => return 0,
+                Some(&b0) => b0,
+            };
+            let mut len = utf_slice2len_incomplete(bytes);
+            if (len == 1 && b0 >= 0x80) || len > bytes.len() {
+                return 1;
+            }
+            let mut prevlen = 0;
+            let mut state = GRAPHEME_STATE_INIT;
+            while let Some(next) = bytes.get(len..).filter(|n| n.first() >= Some(&0x80)) {
+                let next_len = utf_slice2len_incomplete(next);
+                if next_len == 1
+                    || next_len > next.len()
+                    || !utf_composinglike_slice(&bytes[prevlen..], next, Some(&mut state))
+                {
+                    break;
+                }
+                prevlen = len;
+                len += next_len;
+            }
+            len
+        };
+        let expected_char = |bytes: &[u8]| -> i32 {
+            let b0 = bytes[0];
+            let len = usize::from(UTF8LEN_TAB[usize::from(b0)]);
+            match bytes.get(1..len) {
+                Some(tail) if len >= 2 && tail.iter().all(|&b| b & 0xC0 == 0x80) => {
+                    tail.iter().fold(u32::from(b0) & (0x7F >> len), |c, &b| {
+                        c << 6 | u32::from(b & 0x3F)
+                    }) as i32
+                }
+                _ => i32::from(b0),
+            }
+        };
+        let pieces: &[&[u8]] = &[
+            b"a",
+            b" ",
+            b"\0",
+            b"\r\n",
+            "\u{301}".as_bytes(),
+            "\u{938}\u{94d}\u{924}\u{947}".as_bytes(),
+            "\u{928}\u{92e}\u{93e}\u{903}".as_bytes(),
+            "\u{94d}\u{200d}".as_bytes(),
+            "\u{1100}\u{1161}\u{11a8}".as_bytes(),
+            "\u{ac00}\u{11a8}".as_bytes(),
+            "\u{644}\u{627}".as_bytes(),
+            "\u{600}".as_bytes(),
+            "\u{e01}\u{e33}".as_bytes(),
+            "\u{1f44d}\u{200d}\u{1f468}".as_bytes(),
+            "\u{1f44d}\u{1f3fd}".as_bytes(),
+            "\u{2764}\u{fe0f}".as_bytes(),
+            "\u{1f1fa}\u{1f1f8}\u{1f1ef}".as_bytes(),
+            "\u{200d}".as_bytes(),
+            b"\xc0\x80",
+            b"\xe0\x8c\x81",
+            b"\xf8\x80\x80\x81\x81",
+            b"\xfd\xbf\xbf\xbf\xbf\xbf",
+            b"\xff",
+            b"\x81",
+            b"\xe2\x82",
+            b"\xcc",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..5000 {
+            let count = 1 + random(8);
+            let text: Vec<u8> = (0..count)
+                .flat_map(|_| pieces[random(pieces.len())])
+                .copied()
+                .collect();
+            for start in 0..text.len() {
+                let rest = &text[start..];
+                assert_eq!(utfc_slice2len(rest), expected_len(rest), "{rest:x?}");
+                assert_eq!(utf_slice2char(rest), expected_char(rest), "{rest:x?}");
+            }
+            let mut expected = Vec::new();
+            let mut offset = 0;
+            while let len @ 1.. = expected_len(&text[offset..]) {
+                expected.push((offset, expected_char(&text[offset..])));
+                offset += len;
+            }
+            assert_eq!(
+                cluster_indices(&text).collect::<Vec<_>>(),
+                expected,
+                "{text:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_indices_find_char_agrees_with_find() {
+        let _editor = crate::main_init::test_editor();
+        let pieces: &[&[u8]] = &[
+            b"a",
+            b"A",
+            b" ",
+            b"\0",
+            b"\xc1\x81",
+            b"\xe0\x81\x81",
+            b"\xf0\x80\x81\x81",
+            b"\xf8\x80\x80\x81\x81",
+            b"\xfc\x80\x80\x80\x81\x81",
+            b"\xc0\x80",
+            b"\xe0\x83\xa9",
+            b"\xe0\x8e\xbb",
+            "e\u{301}".as_bytes(),
+            "\u{301}".as_bytes(),
+            "\u{e9}\u{c9}".as_bytes(),
+            "\u{3bb}\u{3b1} \u{39b}".as_bytes(),
+            "\u{600}".as_bytes(),
+            "\u{1f44d}\u{200d}\u{1f468}".as_bytes(),
+            "\u{1f44d}\u{1f3fd}".as_bytes(),
+            "\u{1f1fa}\u{1f1f8}\u{1f1ef}".as_bytes(),
+            "\u{131}I".as_bytes(),
+            b"\xff",
+            b"\x81",
+            b"\xc3",
+            b"\xe2\x82",
+            b"\xcc",
+            b"\xfd\xbf\xbf\xbf\xbf\xbf",
+            b"src/nvim/fuzzy.rs",
+            b"xxxxxxxxxxxxxxxxxXxxxxxx",
+            b"\xe0\x9f\xbf",
+            b"\xe0\xa0\x80",
+            b"\xf0\x8f\xbf\xbf",
+            b"\xf0\x90\x80\x80",
+            b"\xf8\x87\xbf\xbf\xbf",
+            b"\xf8\x88\x80\x80\x80",
+            b"\xfc\x83\xbf\xbf\xbf\xbf",
+            b"\xfc\x84\x80\x80\x80\x80",
+            "\u{905}".as_bytes(),
+            "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}".as_bytes(),
+        ];
+        let targets = [
+            (0x61, 0x41),
+            (0, 0),
+            (0xe9, 0xc9),
+            (0x3bb, 0x39b),
+            (0x301, 0x301),
+            (0x600, 0x600),
+            (0x200d, 0x200d),
+            (0x1f468, 0x1f468),
+            (0x1f3fd, 0x1f3fd),
+            (0x1f1f8, 0x1f1f8),
+            (0x131, 0x49),
+            (0xff, 0xff),
+            (0x81, 0x81),
+            (0xc3, 0xc3),
+            (0xe2, 0xe2),
+            (0x7fff_ffff, 0x7fff_ffff),
+            (-1, -200),
+            (0x78, 0x58),
+            (0x7a, 0x2f),
+            (0x7ff, 0x7ff),
+            (0x800, 0x800),
+            (0xffff, 0xffff),
+            (0x10000, 0x10000),
+            (0x1f_ffff, 0x1f_ffff),
+            (0x20_0000, 0x20_0000),
+            (0x3ff_ffff, 0x3ff_ffff),
+            (0x400_0000, 0x400_0000),
+            (0x905, 0x905),
+            (0x928, 0x92e),
+            (0x924, 0x924),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let count = 1 + random(10);
+            let text: Vec<u8> = (0..count)
+                .flat_map(|_| pieces[random(pieces.len())])
+                .copied()
+                .collect();
+            for start in 0..text.len() {
+                for (a, b) in targets {
+                    let mut fast = cluster_indices(&text[start..]);
+                    let mut slow = fast.clone();
+                    loop {
+                        let found = fast.find_char(a, b);
+                        let expected = slow.find(|&(_, c)| c == a || c == b);
+                        assert_eq!(found, expected, "{text:x?} from {start}, {a:#x} {b:#x}");
+                        assert_eq!(fast.offset, slow.offset, "{text:x?} from {start}");
+                        if found.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
