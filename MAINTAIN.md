@@ -17,6 +17,19 @@ General guidelines
 * Use automation (`cargo xtask` and GitHub Actions) to solve problems
 * Never break the RPC/plugin API
 
+Syncing the Nero fork (`fff/master`)
+------------------------------------
+
+Fetch `fff/master` and review the commits since its last merge into the current
+branch. Group consecutive commits by the behavior they change, keeping dependent
+fixes together. Merge each group's final upstream commit with
+`git merge --no-ff --no-commit <sha>` to preserve the upstream history.
+
+For each batch, review the merged code against local behavior, resolve conflicts
+and logic errors, and run the affected release tests. Compare relevant hot paths
+with the previous batch. Record the upstream range, changes, fixes and validation
+in its merge commit and report the result before starting the next batch.
+
 Syncing with Upstream (`neovim/neovim`)
 ---------------------------------------
 
