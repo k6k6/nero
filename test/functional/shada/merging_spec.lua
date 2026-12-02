@@ -854,6 +854,26 @@ describe('ShaDa marks support code', function()
     end
     eq(1, found)
   end)
+
+  it('keeps the order of files with equal timestamps', function()
+    local files, entries = {}, {}
+    for c in ('abcdefgh'):gmatch('.') do
+      local fname = mock_file_path .. c
+      files[#files + 1] = fname
+      entries[#entries + 1] = '\010\001\017\131\161l\001\161f\196\006' .. fname .. '\161na'
+    end
+    wshada(table.concat(entries))
+    command('wshada ' .. shada_fname)
+    local written = {}
+    for _, v in ipairs(read_shada_file(shada_fname)) do
+      if v.type == 10 then
+        written[#written + 1] = v.value.f
+      end
+    end
+    eq(files, written)
+    command(sdrcmd(true))
+    eq(files, api.nvim_get_vvar('oldfiles'))
+  end)
 end)
 
 describe('ShaDa registers support code', function()

@@ -1059,7 +1059,7 @@ pub fn pum_redraw() {
 
                         if grid_col - cells < col_off - width_limit {
                             loop {
-                                cells -= crate::mbyte::utf_slice2cells(&rt_bytes[rt_idx..]);
+                                cells -= crate::mbyte::utf_ptr2cells(&rt_bytes[rt_idx..]);
                                 rt_idx += crate::mbyte::utfc_slice2len(&rt_bytes[rt_idx..]).max(1);
                                 if grid_col - cells >= col_off - width_limit {
                                     break;
@@ -1099,7 +1099,7 @@ pub fn pum_redraw() {
                             let mut p_end = 0usize;
                             let mut displayed: i32 = 0;
                             while st_bytes[p_end] != 0 {
-                                let char_cells = crate::mbyte::utf_slice2cells(&st_bytes[p_end..]);
+                                let char_cells = crate::mbyte::utf_ptr2cells(&st_bytes[p_end..]);
                                 if displayed + char_cells > available_cells {
                                     break;
                                 }

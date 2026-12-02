@@ -450,6 +450,33 @@ describe('highlight', function()
     ]])
   end)
 
+  it('Visual highlight starts at its column past the end of a line', function()
+    local screen = Screen.new(45, 6)
+    command('set virtualedit=block')
+    exec([[call setline(1, ['int main(void) {', '    int a = 1;', '', '    int bb = 22;'])]])
+    feed('1G30|<C-V>3j')
+    screen:expect([[
+      int main(void) {17:{              }               |
+          int a = 1; {17:               }               |
+                     {17:               }               |
+          int bb = 22{17:;             ^ }               |
+      {1:~                                            }|
+      {5:-- VISUAL BLOCK --}                           |
+    ]])
+
+    feed('<Esc>')
+    command('set virtualedit=all')
+    feed('3G10|v4l')
+    screen:expect([[
+      int main(void) {                             |
+          int a = 1;                               |
+               {17:    ^ }                               |
+          int bb = 22;                             |
+      {1:~                                            }|
+      {5:-- VISUAL --}                                 |
+    ]])
+  end)
+
   it("is updated with H/L and 'scrolloff' #36059", function()
     local screen = Screen.new(40, 10)
     exec([[

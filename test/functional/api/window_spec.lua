@@ -4088,6 +4088,16 @@ describe('API/win', function()
         'Lua: [string "<nvim>"]:0: fooooo',
         pcall_err(exec_lua, [[vim.api.nvim_win_call(0, function() error('fooooo') end)]])
       )
+      eq(
+        { false, 'Lua: ' },
+        exec_lua(function()
+          return {
+            pcall(vim.api.nvim_win_call, 0, function()
+              error({})
+            end),
+          }
+        end)
+      )
     end)
 
     it('does not cause ml_get errors with invalid visual selection', function()

@@ -845,6 +845,10 @@ describe('API', function()
         pcall_err(api.nvim_exec_lua, 'bork()', {})
       )
       eq('did\nthe\nfail', pcall_err(api.nvim_exec_lua, 'error("did\\nthe\\nfail")', {}))
+      -- Error values that are neither strings nor numbers have no message text.
+      for _, code in ipairs({ 'error({})', 'error()', 'error(true)' }) do
+        eq({ false, { 0, 'Lua: ' } }, { n.get_session():request('nvim_exec_lua', code, {}) })
+      end
     end)
 
     it('uses native float values', function()

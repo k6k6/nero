@@ -7,7 +7,7 @@ use crate::api::private::helpers::{
     HlMessageChunk, OBJECT_NIL, TryState, api_error, api_free_array, api_set_sctx, error_set,
     try_enter, try_leave,
 };
-use crate::api::private::validate::{Array, Error, ErrorType, NvimString, Object};
+use crate::api::private::validate::{Array, Error, ErrorType, NvimString, Object, error_bytes};
 use crate::change::inserted_bytes;
 use crate::cmdexpand::Cmdidx;
 use crate::cursor::{Colnr, check_cursor};
@@ -351,6 +351,15 @@ fn nlua_get_error<'a>(lstate: *mut lua_State) -> Option<(&'a CStr, usize)> {
         lua_replace_safe(lstate, -2);
     }
     lua_tolstring_cstr_with_len(lstate, -1)
+}
+
+/// API error for the Lua error value on top of the stack.
+///
+/// Only string and number values have text; any other value leaves just the
+/// "Lua: " prefix.
+fn nlua_api_error(lstate: *mut lua_State, err_type: ErrorType) -> Error {
+    let msg = [b"Lua: ", lua_tolstring_bytes(lstate, -1)].concat();
+    error_bytes(err_type, &msg)
 }
 
 pub fn nlua_error(lstate: *mut lua_State, msg: &CStr) {
@@ -1613,14 +1622,7 @@ pub fn nlua_exec(
     };
     let str_slice = str_.as_bytes();
     if luaL_loadbuffer(lstate, str_slice, name) != 0 {
-        let (errstr, len) =
-            lua_tolstring_cstr_with_len(lstate, -1).map_or((None, 0), |(s, l)| (Some(s), l));
-        return Err(api_error!(
-            ErrorType::ErrorTypeValidation,
-            c"Lua: %.*s",
-            len as i32,
-            errstr
-        ));
+        return Err(nlua_api_error(lstate, ErrorType::ErrorTypeValidation));
     }
 
     for i in 0..args.size {
@@ -1628,14 +1630,7 @@ pub fn nlua_exec(
     }
 
     if nlua_pcall(lstate, args.size as i32, 1) != 0 {
-        let (errstr, len) =
-            lua_tolstring_cstr_with_len(lstate, -1).map_or((None, 0), |(s, l)| (Some(s), l));
-        return Err(api_error!(
-            ErrorType::ErrorTypeException,
-            c"Lua: %.*s",
-            len as i32,
-            errstr
-        ));
+        return Err(nlua_api_error(lstate, ErrorType::ErrorTypeException));
     }
 
     nlua_call_pop_retval(lstate, mode, top)
@@ -1778,14 +1773,7 @@ fn nlua_call_ref_ctx_impl(
             nlua_error(lstate, gettext(c"Lua callback: %.*s"));
             return Ok(OBJECT_NIL);
         }
-        let (errstr, len) =
-            lua_tolstring_cstr_with_len(lstate, -1).map_or((None, 0), |(s, l)| (Some(s), l));
-        return Err(api_error!(
-            ErrorType::ErrorTypeException,
-            c"Lua: %.*s",
-            len as i32,
-            errstr
-        ));
+        return Err(nlua_api_error(lstate, ErrorType::ErrorTypeException));
     }
 
     if log_err {

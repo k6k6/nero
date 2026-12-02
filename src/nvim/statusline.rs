@@ -1603,12 +1603,17 @@ pub fn build_stl_str_hl_slice(
     let empty_line = line_slice.is_empty();
 
     let len = line_slice.len() as Colnr;
-    let byteval = if wp.w_cursor.get().col > len {
+    let cursor_col = wp.w_cursor.get().col;
+    let byteval = if cursor_col > len {
         wp.w_cursor.set_col(len);
         wp.w_cursor.set_coladd(0);
         0
     } else {
-        crate::mbyte::utf_slice2char(&line_slice[wp.w_cursor.get().col as usize..])
+        // A cursor before the start of the line has no character under it.
+        usize::try_from(cursor_col)
+            .ok()
+            .and_then(|col| line_slice.get(col..))
+            .map_or(0, crate::mbyte::utf_slice2char)
     };
 
     let mut groupdepth: usize = 0;
@@ -2902,5 +2907,32 @@ mod tests {
             check(3, "abc%%abcabc", "<bc", None, None, None);
             check(1, "%%", "%", None, None, None);
         }
+    }
+
+    #[test]
+    fn build_stl_str_hl_has_no_byte_before_line_start() {
+        let _editor = crate::main_init::test_editor();
+        let _skip_emsg = msg_state().skip_emsg();
+
+        assert!(crate::memline::ml_replace(1, b"abc", true));
+        curwin().w_cursor.set_lnum(1);
+        curwin().w_cursor.set_col(-4);
+
+        let mut out_buf = [0u8; 40];
+        build_stl_str_hl_slice(
+            curwin(),
+            &mut out_buf,
+            Some(c"%b,%B"),
+            K_OPT_INVALID,
+            0,
+            schar_from_ascii(b' '),
+            40,
+            false,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(crate::memory::bytes_as_cstr(&out_buf).to_bytes(), b"0,0");
+        assert_eq!(curwin().w_cursor.get().col, -4);
     }
 }

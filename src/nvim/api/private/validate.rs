@@ -1029,11 +1029,16 @@ pub const fn object_typename(t: ObjectType) -> &'static str {
 }
 
 pub fn error_str(err_type: ErrorType, msg: &str) -> Error {
-    let bytes = msg.as_bytes();
-    let len = bytes.len().min((1024 * 1024) - 1);
+    error_bytes(err_type, msg.as_bytes())
+}
+
+/// Create an error whose message is `msg` up to its first NUL, limited to
+/// 1 MB like upstream `api_set_error`.
+pub fn error_bytes(err_type: ErrorType, msg: &[u8]) -> Error {
+    let len = msg.len().min((1024 * 1024) - 1);
     Error {
         err_type,
-        msg: Some(crate::memory::bytes_to_cstring(&bytes[..len])),
+        msg: Some(crate::memory::bytes_to_cstring(&msg[..len])),
     }
 }
 

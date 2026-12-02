@@ -25,7 +25,7 @@ use crate::input::{
 };
 use crate::input_cmdatom::{CmdSpec, Cmdarg};
 use crate::insert::{
-    MOD_MASK_CTRL, MOD_MASK_SHIFT, set_can_cindent, start_arrow, undisplay_dollar,
+    InsertEnd, MOD_MASK_CTRL, MOD_MASK_SHIFT, set_can_cindent, start_arrow, undisplay_dollar,
 };
 use crate::keycodes::{
     K_LEFTDRAG, K_LEFTMOUSE, K_LEFTMOUSE_NM, K_LEFTRELEASE, K_LEFTRELEASE_NM, K_MIDDLEDRAG,
@@ -1247,7 +1247,7 @@ pub fn ins_mouse(c: i32) {
         }
         start_arrow(
             if curwin() == old_curwin {
-                Some(tpos)
+                Some(InsertEnd::At(tpos))
             } else {
                 None
             },
@@ -1337,7 +1337,7 @@ pub fn ins_mousescroll(dir: i32) {
     workspace_state().curbuf.set(curwin().w_buffer.get());
 
     if !equalpos(curwin().w_cursor.get(), orig_cursor) {
-        start_arrow(Some(orig_cursor), true, 0);
+        start_arrow(Some(InsertEnd::At(orig_cursor)), true, 0);
         set_can_cindent(true);
     }
 }

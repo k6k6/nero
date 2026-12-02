@@ -51,6 +51,31 @@ describe('insert-mode', function()
     ]])
   end)
 
+  it("<Esc> puts '] where it leaves the cursor after removing unused autoindent", function()
+    local function op_end_after(lines, keys)
+      api.nvim_buf_set_lines(0, 0, -1, true, lines)
+      api.nvim_win_set_cursor(0, { 1, 0 })
+      feed(keys)
+      return eval([[getpos("']")]])
+    end
+    command('set autoindent')
+    local indented = { '    x', 'y' }
+    eq({ 0, 2, 1, 0 }, op_end_after(indented, 'o<Esc>'))
+    eq({ 0, 1, 1, 0 }, op_end_after(indented, 'O<Esc>'))
+    eq({ 0, 2, 1, 0 }, op_end_after(indented, 'A<CR><Esc>'))
+    eq({ 0, 1, 1, 0 }, op_end_after(indented, 'cc<Esc>'))
+    local block = { 'x', '\tif (a) {', 'y' }
+    eq({ 0, 2, 1, 0 }, op_end_after(block, 'jS<Esc>'))
+    eq({ 0, 3, 1, 0 }, op_end_after(block, 'jA<CR><C-T><Esc>'))
+    -- Typed text is kept, and '] stays after it.
+    eq({ 0, 2, 8, 0 }, op_end_after(indented, 'oabc<Esc>'))
+
+    command('set virtualedit=all')
+    op_end_after(indented, 'o<Esc>')
+    feed('`]iZ<Esc>')
+    eq({ '    x', 'Z', 'y' }, api.nvim_buf_get_lines(0, 0, -1, true))
+  end)
+
   it('indents only once after "!" keys #12894', function()
     command('let counter = []')
     command('set indentexpr=len(add(counter,0))')

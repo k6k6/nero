@@ -1110,7 +1110,7 @@ pub fn setcursor_mayforce(wp: &WinInfoInfo, force: bool) {
         if wp.w_onebuf_opt.wo_rl.get() {
             let cur_slice = &crate::memline::ml_get_buf_slice(&wp.buf(), wp.w_cursor.get().lnum)
                 [wp.w_cursor.get().col as usize..];
-            let wide = crate::mbyte::utf_slice2cells(cur_slice) == 2
+            let wide = crate::mbyte::utf_ptr2cells(cur_slice) == 2
                 && vim_isprintc(crate::mbyte::utf_slice2char(cur_slice));
             col = wp.w_view_width.get() - wp.w_wcol.get() - if wide { 2 } else { 1 };
         }

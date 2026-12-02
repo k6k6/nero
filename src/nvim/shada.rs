@@ -82,7 +82,6 @@ use crate::search::{
     set_search_pattern, set_substitute_pattern,
 };
 use crate::strings::{gettext, vim_strchr};
-use std::cmp::Ordering;
 use std::ffi::CStr;
 use std::ptr;
 
@@ -510,6 +509,43 @@ impl Drop for FileMarks {
     }
 }
 
+/// Marks to write for each file, kept in the order the files were added.
+#[derive(Default)]
+struct FileMarksMap {
+    indices: std::collections::HashMap<Vec<u8>, usize>,
+    file_marks: Vec<FileMarks>,
+}
+
+impl FileMarksMap {
+    /// Returns the marks of file `fname`, adding the file if it is new.
+    fn get_or_insert(&mut self, fname: &[u8]) -> &mut FileMarks {
+        let i = match self.indices.get(fname) {
+            Some(&i) => i,
+            None => {
+                self.file_marks.push(FileMarks::new());
+                let i = self.file_marks.len() - 1;
+                self.indices.insert(fname.to_vec(), i);
+                i
+            }
+        };
+        &mut self.file_marks[i]
+    }
+
+    /// Returns the marks of every file, most recently used file first. Files
+    /// used at the same time keep the order they were added in, as the stable
+    /// glibc qsort() keeps them upstream.
+    fn by_recency(&mut self) -> Vec<&mut FileMarks> {
+        let mut all: Vec<&mut FileMarks> = self.file_marks.iter_mut().collect();
+        all.sort_by_key(|fm| std::cmp::Reverse(fm.greatest_timestamp));
+        all
+    }
+
+    fn clear(&mut self) {
+        self.indices.clear();
+        self.file_marks.clear();
+    }
+}
+
 struct WriteMergerState {
     hms: [HistoryMergerState; HIST_COUNT],
     global_marks: [ShadaEntry; NMARKS],
@@ -521,7 +557,7 @@ struct WriteMergerState {
     sub_search_pattern: ShadaEntry,
     replacement: ShadaEntry,
     dumped_variables: std::collections::HashSet<Vec<u8>>,
-    file_marks: std::collections::HashMap<Vec<u8>, FileMarks>,
+    file_marks: FileMarksMap,
 }
 
 impl WriteMergerState {
@@ -553,7 +589,7 @@ impl WriteMergerState {
             sub_search_pattern: MISSING_ENTRY,
             replacement: MISSING_ENTRY,
             dumped_variables: std::collections::HashSet::new(),
-            file_marks: std::collections::HashMap::new(),
+            file_marks: FileMarksMap::default(),
         })
     }
 }
@@ -2171,16 +2207,7 @@ fn shada_read_when_writing(
                     shada_free_shada_entry(&mut entry);
                     continue;
                 }
-                let fname_bytes = entry
-                    .data
-                    .filemark()
-                    .fname
-                    .as_ref()
-                    .map_or_else(Vec::new, |s| s.to_bytes().to_vec());
-                let filemarks = wms
-                    .file_marks
-                    .entry(fname_bytes)
-                    .or_insert_with(FileMarks::new);
+                let filemarks = wms.file_marks.get_or_insert(fname_cstr.to_bytes());
                 if entry.timestamp > filemarks.greatest_timestamp {
                     filemarks.greatest_timestamp = entry.timestamp;
                 }
@@ -2786,11 +2813,7 @@ fn shada_write(
                 if !ignore_buf(Some(&buf), &removable_bufs) {
                     let mut local_marks_iter: Option<u8> = None;
                     let fname_cstr = buf.ffname_cstr().to_owned();
-                    let fname_bytes = fname_cstr.to_bytes().to_vec();
-                    let filemarks = wms
-                        .file_marks
-                        .entry(fname_bytes)
-                        .or_insert_with(FileMarks::new);
+                    let filemarks = wms.file_marks.get_or_insert(fname_cstr.to_bytes());
                     loop {
                         let mut fm = Fmark::new();
                         let mut name: u8 = 0;
@@ -2918,20 +2941,12 @@ fn shada_write(
             }
         }
 
-        let mut all_file_markss: Vec<&mut FileMarks> = wms.file_marks.values_mut().collect();
-        all_file_markss.sort_by(|a, b| {
-            let ta = a.greatest_timestamp;
-            let tb = b.greatest_timestamp;
-            if ta == tb {
-                Ordering::Equal
-            } else if ta > tb {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        });
-        let file_markss_to_dump = num_marked_files.min(all_file_markss.len());
-        for fm in &mut all_file_markss[..file_markss_to_dump] {
+        for fm in wms
+            .file_marks
+            .by_recency()
+            .into_iter()
+            .take(num_marked_files)
+        {
             for entry in &mut fm.marks {
                 let entry = std::mem::replace(entry, MISSING_ENTRY);
                 if entry.entry_type != ShadaEntryType::SDItemMissing

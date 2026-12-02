@@ -191,6 +191,19 @@ describe('vim.diagnostic', function()
     }, fn.getcompletion('Diagnostic', 'highlight'))
   end)
 
+  it('underlines each severity in its default color', function()
+    local fg, sp = {}, {}
+    for _, bg in ipairs({ 'dark', 'light' }) do
+      command('set background=' .. bg)
+      for _, severity in ipairs({ 'Error', 'Warn', 'Info', 'Hint', 'Ok' }) do
+        local key = bg .. ' ' .. severity
+        fg[key] = api.nvim_get_hl(0, { name = 'Diagnostic' .. severity }).fg
+        sp[key] = api.nvim_get_hl(0, { name = 'DiagnosticUnderline' .. severity }).sp
+      end
+    end
+    eq(fg, sp)
+  end)
+
   it('retrieves diagnostics from all buffers and namespaces', function()
     local result = exec_lua(function()
       local other_bufnr = vim.api.nvim_create_buf(true, false)

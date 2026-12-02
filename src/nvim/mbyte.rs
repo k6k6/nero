@@ -1371,14 +1371,6 @@ pub fn slice2cells(s: &[u8]) -> i32 {
 }
 
 #[inline]
-pub fn utf_slice2cells(s: &[u8]) -> i32 {
-    if s.first().is_some_and(|&b| b < 0x80 && b != 0) {
-        return 1;
-    }
-    slice2cells(s)
-}
-
-#[inline]
 pub fn mb_slice2char_adv(s: &mut &[u8]) -> i32 {
     let c = utf_slice2char(s);
     let len = utfc_slice2len(s).max(1).min(s.len());
@@ -1408,13 +1400,16 @@ pub fn ptr2cells(bytes: impl AsMbyteSlice) -> i32 {
     })
 }
 
+/// Return the number of display cells the character at the start of `bytes` occupies.
+///
+/// Every ASCII byte is one cell wide, including the NUL that ends a line; an empty slice is
+/// that end of the line. Use [`ptr2cells`] for 'display' style widths of unprintable ASCII.
 pub fn utf_ptr2cells(bytes: impl AsMbyteSlice) -> i32 {
     bytes.with_cluster_bytes(|bytes| {
-        if bytes.first().is_some_and(|&b| b < 0x80 && b != 0) {
+        if bytes.first().is_none_or(|&b| b < 0x80) {
             return 1;
         }
-        let max_cluster = bytes.len().min(64);
-        slice2cells(crate::memory::bytes_until_nul(&bytes[..max_cluster]))
+        utf_cluster_cells(bytes)
     })
 }
 
@@ -3037,13 +3032,17 @@ fn enc_alias_search(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Find the canonical name for encoding `enc`.
+///
+/// Unknown names are returned lower-cased with `_` replaced by `-`, keeping
+/// any "8bit-" or "2byte-" prefix.
 pub fn enc_canonize(enc: &[u8]) -> std::ffi::CString {
     let enc_bytes = crate::memory::bytes_until_nul(enc);
     if enc_bytes == b"default" {
         return exc_state().fenc_default.get().clone().unwrap_or_default();
     }
 
-    let mut r_vec: Vec<u8> = enc_bytes
+    let lowered: Vec<u8> = enc_bytes
         .iter()
         .map(|&b| {
             if b == b'_' {
@@ -3053,37 +3052,32 @@ pub fn enc_canonize(enc: &[u8]) -> std::ffi::CString {
             }
         })
         .collect();
+    let (prefix, name) = lowered.split_at(lowered.len() - enc_skip(&lowered).len());
 
-    if r_vec.starts_with(b"2byte-") {
-        r_vec.drain(..6);
-    } else if r_vec.starts_with(b"8bit-") {
-        r_vec.drain(..5);
+    let mut name = name.to_vec();
+    if name.starts_with(b"microsoft-cp") {
+        name.drain(..10);
     }
 
-    if r_vec.starts_with(b"microsoft-cp") {
-        r_vec.drain(..10);
+    if name.starts_with(b"iso8859") {
+        name.insert(3, b'-');
     }
 
-    if r_vec.starts_with(b"iso8859") {
-        r_vec.insert(3, b'-');
+    if name.starts_with(b"iso-8859") && name.get(8).is_some_and(u8::is_ascii_digit) {
+        name.insert(8, b'-');
     }
 
-    if r_vec.starts_with(b"iso-8859") && r_vec.get(8).is_some_and(u8::is_ascii_digit) {
-        r_vec.insert(8, b'-');
+    if name.starts_with(b"latin-") {
+        name.remove(5);
     }
 
-    if r_vec.starts_with(b"latin-") {
-        r_vec.remove(5);
+    if enc_canon_search(&name).is_some() {
+        return crate::memory::vec_to_cstring(name);
     }
-
-    let r_cstr = crate::memory::bytes_to_cstring(&r_vec);
-    if enc_canon_search(r_cstr.as_bytes()).is_some() {
-        return r_cstr;
-    }
-    if let Some(i) = enc_alias_search(r_cstr.as_bytes()) {
+    if let Some(i) = enc_alias_search(&name) {
         return ENC_CANON_TABLE[i].name.to_owned();
     }
-    r_cstr
+    crate::memory::vec_to_cstring([prefix, &name].concat())
 }
 
 pub fn enc_locale() -> Option<std::ffi::CString> {
@@ -3701,7 +3695,6 @@ mod tests {
                 (c"漢", 2),
             ] {
                 assert_eq!(utf_ptr2cells(s.to_bytes()), exp_cells);
-                assert_eq!(utf_slice2cells(s.to_bytes()), exp_cells);
                 assert_eq!(mb_string2cells_len(s.to_bytes()), exp_cells);
             }
             assert_eq!(utf_ptr2cells(b"\xff"), 4);
@@ -3768,6 +3761,14 @@ mod tests {
             assert_eq!(mb_string2cells(text), width);
             assert_eq!(mb_string2cells_len(text), width);
         }
+    }
+
+    #[test]
+    fn utf_ptr2cells_counts_the_end_of_a_line_as_one_cell() {
+        let _editor = crate::main_init::test_editor();
+        assert_eq!(utf_ptr2cells(b""), 1);
+        assert_eq!(utf_ptr2cells(b"\0abc"), 1);
+        assert_eq!(ptr2cells(b"\0abc"), opt_vars().dy_escape_width.get());
     }
 
     #[test]

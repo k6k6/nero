@@ -62,7 +62,7 @@ use crate::input::{
     vungetc,
 };
 use crate::insert::{
-    BS_START, CTRL_S_CONST, CTRL_X_CONST, backspace_until_column, get_can_cindent,
+    BS_START, CTRL_S_CONST, CTRL_X_CONST, InsertEnd, backspace_until_column, get_can_cindent,
     ins_apply_autocmds, ins_eol, ins_redraw, insertchar, start_arrow, stop_arrow,
 };
 use crate::keycodes::{
@@ -7049,7 +7049,7 @@ fn spell_back_to_badword() {
             .set(spell_move_to(&curwin(), BACKWARD, SMT_ALL, true, None))
     });
     if curwin().w_cursor.get().col != tpos.col {
-        start_arrow(Some(tpos), true, NUL as i32);
+        start_arrow(Some(InsertEnd::At(tpos)), true, NUL as i32);
     }
 }
 

@@ -2099,10 +2099,35 @@ fn redo_literal(c: i32) {
     }
 }
 
+/// Where an insert ended, for setting `']` and removing unused autoindent.
+pub enum InsertEnd {
+    /// At the cursor of the window, wherever formatting and removing unused
+    /// autoindent leave it.
+    Cursor(WinPtr),
+    /// At a position the cursor has already left.
+    At(CursorPos),
+}
+
+impl InsertEnd {
+    /// The cursor of the current window.
+    pub fn cursor() -> Self {
+        Self::Cursor(curwin())
+    }
+
+    fn pos(&self) -> CursorPos {
+        match self {
+            Self::Cursor(win) => win.w_cursor.get(),
+            Self::At(pos) => *pos,
+        }
+    }
+}
+
 /// Called when the cursor moves in insert-mode without editing text.
-pub fn start_arrow(end_insert_pos: Option<CursorPos>, end_change: bool, move_key: i32) {
+/// `end_insert_pos` is `None` when the cursor already jumped to another window
+/// or buffer.
+pub fn start_arrow(end_insert_pos: Option<InsertEnd>, end_change: bool, move_key: i32) {
     if edit_state().ins_global.moved.get() == K_INS_NONE && end_change {
-        stop_insert(end_insert_pos, 0, 0);
+        stop_insert(end_insert_pos, false, false);
     }
     if edit_state().ins_global.moved.get() != K_INS_JUMP {
         if move_key == NUL as i32 {
@@ -2121,7 +2146,7 @@ pub fn start_arrow(end_insert_pos: Option<CursorPos>, end_change: bool, move_key
     check_spell_redraw();
 }
 
-fn start_arrow_with_change(end_insert_pos: CursorPos, end_change: bool, move_key: i32) {
+fn start_arrow_with_change(end_insert_pos: InsertEnd, end_change: bool, move_key: i32) {
     if !end_change && edit_state().ins_global.moved.get() != K_INS_JUMP {
         redo_append_char(CTRL_G);
         redo_append_char(b'U' as i32);
@@ -2197,7 +2222,9 @@ pub fn stop_arrow() -> bool {
     !(edit_state().ins_global.moved.get() != K_INS_NONE || edit_state().ins_global.need_undo.get())
 }
 
-fn stop_insert(end_insert_pos: Option<CursorPos>, esc: i32, nomove: i32) {
+/// Does a few things to stop inserting. `esc` is set by `ins_esc()`, and
+/// `nomove` for `<C-\><C-O>`, which keeps the cursor where it is.
+fn stop_insert(end_insert_pos: Option<InsertEnd>, esc: bool, nomove: bool) {
     stop_redo_ins();
     ins_st(|st| *st.replace_stack.borrow_mut() = Vec::new());
 
@@ -2219,7 +2246,7 @@ fn stop_insert(end_insert_pos: Option<CursorPos>, esc: i32, nomove: i32) {
     }
 
     if edit_state().ins_global.moved.get() == K_INS_NONE
-        && let Some(end_pos) = end_insert_pos
+        && let Some(end) = &end_insert_pos
     {
         let mut cc: i32;
         if !edit_state().ins_global.need_undo.get() && has_format_option(K_FO_AUTO) {
@@ -2250,18 +2277,18 @@ fn stop_insert(end_insert_pos: Option<CursorPos>, esc: i32, nomove: i32) {
 
         check_auto_format(true);
 
-        if nomove == 0
+        if !nomove
             && edit_state().ins_global.did_ai.get()
             && !mc_ins_replaying()
-            && (esc != 0
+            && (esc
                 || (!crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_INDENT)
-                    && curwin().w_cursor.get().lnum != end_pos.lnum))
-            && end_pos.lnum <= curbuf().b_ml.ml_line_count.get()
+                    && curwin().w_cursor.get().lnum != end.pos().lnum))
+            && end.pos().lnum <= curbuf().b_ml.ml_line_count.get()
         {
             let mut tpos = curwin().w_cursor.get();
-            let prev_col = end_pos.col;
+            let prev_col = end.pos().col;
 
-            curwin().w_cursor.set(end_pos);
+            curwin().w_cursor.set(end.pos());
             check_cursor_col(&curwin());
 
             let mut strip_col = curwin().w_cursor.get().col;
@@ -2310,12 +2337,12 @@ fn stop_insert(end_insert_pos: Option<CursorPos>, esc: i32, nomove: i32) {
     edit_state().ins_global.can_si.set(false);
     edit_state().ins_global.can_si_back.set(false);
 
-    if let Some(end_pos) = end_insert_pos {
+    if let Some(end) = end_insert_pos {
         curbuf().b_op_start.set(edit_state().ins_global.start.get());
         curbuf()
             .b_op_start_orig
             .set(edit_state().ins_global.start_orig.get());
-        curbuf().b_op_end.set(end_pos);
+        curbuf().b_op_end.set(end.pos());
     }
 }
 
@@ -2911,7 +2938,7 @@ fn ins_esc(count: &mut i32, cmdchar: i32, nomove: bool) -> bool {
             ins_st(|st| st.ins_esc_disabled_redraw.set(true));
             return false;
         }
-        stop_insert(Some(curwin().w_cursor.get()), 1, i32::from(nomove));
+        stop_insert(Some(InsertEnd::cursor()), true, nomove);
         undisplay_dollar();
     } else if edit_state().ins_global.moved.get() == K_INS_ARROW
         && cmdchar != b'r' as i32
@@ -3484,7 +3511,7 @@ fn ins_left() {
     undisplay_dollar();
     let tpos = curwin().w_cursor.get();
     if oneleft() {
-        start_arrow_with_change(tpos, end_change, K_LEFT);
+        start_arrow_with_change(InsertEnd::At(tpos), end_change, K_LEFT);
         if edit_state().ins_global.revins_scol.get() != -1
             && curwin().w_cursor.get().col >= edit_state().ins_global.revins_scol.get()
         {
@@ -3500,7 +3527,7 @@ fn ins_left() {
     } else if crate::strings::vim_haschr(&opt_vars().p_ww.as_cstr(), b'[' as i32)
         && curwin().w_cursor.get().lnum > 1
     {
-        start_arrow(Some(tpos), true, K_LEFT);
+        start_arrow(Some(InsertEnd::At(tpos)), true, K_LEFT);
         curwin().w_cursor.sub_lnum(1);
         coladvance(&curwin(), MAXCOL);
         curwin().w_set_curswant.set(true);
@@ -3523,7 +3550,7 @@ fn ins_home(c: i32) {
     curwin().w_cursor.set_coladd(0);
     curwin().w_curswant.set(0);
     start_arrow(
-        Some(tpos),
+        Some(InsertEnd::At(tpos)),
         true,
         if c == K_C_HOME { NUL as i32 } else { K_HOME },
     );
@@ -3543,7 +3570,7 @@ fn ins_end(c: i32) {
     coladvance(&curwin(), MAXCOL);
     curwin().w_curswant.set(MAXCOL);
     start_arrow(
-        Some(tpos),
+        Some(InsertEnd::At(tpos)),
         true,
         if c == K_C_END { NUL as i32 } else { K_END },
     );
@@ -3556,7 +3583,7 @@ fn ins_s_left() {
     }
     undisplay_dollar();
     if curwin().w_cursor.get().lnum > 1 || curwin().w_cursor.get().col > 0 {
-        start_arrow_with_change(curwin().w_cursor.get(), end_change, K_S_LEFT);
+        start_arrow_with_change(InsertEnd::cursor(), end_change, K_S_LEFT);
         bck_word(1, false, false);
         curwin().w_set_curswant.set(true);
     } else {
@@ -3572,7 +3599,7 @@ fn ins_right() {
     }
     undisplay_dollar();
     if gchar_cursor() != NUL as i32 || virtual_active(&curwin()) {
-        start_arrow_with_change(curwin().w_cursor.get(), end_change, K_RIGHT);
+        start_arrow_with_change(InsertEnd::cursor(), end_change, K_RIGHT);
         curwin().w_set_curswant.set(true);
         if virtual_active(&curwin()) {
             oneright();
@@ -3595,7 +3622,7 @@ fn ins_right() {
     } else if crate::strings::vim_haschr(&opt_vars().p_ww.as_cstr(), b']' as i32)
         && curwin().w_cursor.get().lnum < curbuf().b_ml.ml_line_count.get()
     {
-        start_arrow(Some(curwin().w_cursor.get()), true, K_RIGHT);
+        start_arrow(Some(InsertEnd::cursor()), true, K_RIGHT);
         curwin().w_set_curswant.set(true);
         curwin().w_cursor.add_lnum(1);
         curwin().w_cursor.set_col(0);
@@ -3614,7 +3641,7 @@ fn ins_s_right() {
     if curwin().w_cursor.get().lnum < curbuf().b_ml.ml_line_count.get()
         || gchar_cursor() != NUL as i32
     {
-        start_arrow_with_change(curwin().w_cursor.get(), end_change, K_S_RIGHT);
+        start_arrow_with_change(InsertEnd::cursor(), end_change, K_S_RIGHT);
         fwd_word(1, false, false);
         curwin().w_set_curswant.set(true);
     } else {
@@ -3637,7 +3664,11 @@ fn ins_up(startcol: bool) {
         if old_topline != curwin().w_topline.get() || old_topfill != curwin().w_topfill.get() {
             redraw_later(Some(&crate::globals::curwin()), UPD_VALID);
         }
-        start_arrow(Some(tpos), true, if startcol { b'k' as i32 } else { K_UP });
+        start_arrow(
+            Some(InsertEnd::At(tpos)),
+            true,
+            if startcol { b'k' as i32 } else { K_UP },
+        );
         edit_state().ins_global.can_cindent.set(true);
     } else {
         vim_beep(K_OPT_BO_FLAG_CURSOR);
@@ -3649,7 +3680,7 @@ fn ins_pageup() {
 
     if (input_state().mod_mask.get() & MOD_MASK_CTRL) != 0 {
         if !crate::globals::first_tabpage().tp_next.get().is_null() {
-            start_arrow(Some(curwin().w_cursor.get()), true, NUL as i32);
+            start_arrow(Some(InsertEnd::cursor()), true, NUL as i32);
             goto_tabpage(-1);
         }
         return;
@@ -3657,7 +3688,7 @@ fn ins_pageup() {
 
     let tpos = curwin().w_cursor.get();
     if pagescroll(BACKWARD, 1, false) {
-        start_arrow(Some(tpos), true, NUL as i32);
+        start_arrow(Some(InsertEnd::At(tpos)), true, NUL as i32);
         edit_state().ins_global.can_cindent.set(true);
     } else {
         vim_beep(K_OPT_BO_FLAG_CURSOR);
@@ -3679,7 +3710,7 @@ fn ins_down(startcol: bool) {
             redraw_later(Some(&crate::globals::curwin()), UPD_VALID);
         }
         start_arrow(
-            Some(tpos),
+            Some(InsertEnd::At(tpos)),
             true,
             if startcol { b'j' as i32 } else { K_DOWN },
         );
@@ -3694,7 +3725,7 @@ fn ins_pagedown() {
 
     if (input_state().mod_mask.get() & MOD_MASK_CTRL) != 0 {
         if !crate::globals::first_tabpage().tp_next.get().is_null() {
-            start_arrow(Some(curwin().w_cursor.get()), true, NUL as i32);
+            start_arrow(Some(InsertEnd::cursor()), true, NUL as i32);
             goto_tabpage(0);
         }
         return;
@@ -3702,7 +3733,7 @@ fn ins_pagedown() {
 
     let tpos = curwin().w_cursor.get();
     if pagescroll(FORWARD, 1, false) {
-        start_arrow(Some(tpos), true, NUL as i32);
+        start_arrow(Some(InsertEnd::At(tpos)), true, NUL as i32);
         edit_state().ins_global.can_cindent.set(true);
     } else {
         vim_beep(K_OPT_BO_FLAG_CURSOR);

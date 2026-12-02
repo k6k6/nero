@@ -38,3 +38,28 @@ describe('&encoding', function()
     eq('', eval('v:errmsg'))
   end)
 end)
+
+describe("'fileencoding'", function()
+  before_each(clear)
+
+  it('keeps the 8bit-/2byte- prefix unless the name is known', function()
+    local expected = {
+      ['8bit-latin1'] = 'latin1',
+      ['8BIT_Latin_1'] = 'latin1',
+      ['8bit-ansi'] = 'latin1',
+      ['8bit-cp437'] = 'cp437',
+      ['2byte-cp932'] = 'cp932',
+      ['8bit-cp1252'] = '8bit-cp1252',
+      ['8bit-microsoft-cp1252'] = '8bit-cp1252',
+      ['8bit-iso8859-16'] = '8bit-iso-8859-16',
+      ['2byte-big5hkscs'] = '2byte-big5hkscs',
+      ['8BIT_Foo'] = '8bit-foo',
+    }
+    local actual = {}
+    for name in pairs(expected) do
+      n.command('setlocal fileencoding=' .. name)
+      actual[name] = eval('&fileencoding')
+    end
+    eq(expected, actual)
+  end)
+end)

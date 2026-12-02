@@ -2755,7 +2755,7 @@ pub fn msg_prt_line(s: &[u8], mut list: bool) {
             let rem = &bytes[idx.min(bytes.len())..];
             let l = crate::mbyte::utfc_slice2len(rem);
             if l > 1 {
-                col += crate::mbyte::utf_slice2cells(rem);
+                col += crate::mbyte::utf_ptr2cells(rem);
                 let mut buf = [0u8; MB_MAXBYTES + 1];
                 if l >= MB_MAXBYTES {
                     crate::memory::copy_bytes_to_c_buf(&mut buf, b"?");

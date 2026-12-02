@@ -685,7 +685,7 @@ const HIGHLIGHT_INIT_DARK: [&CStr; 70] = [
     c"DiagnosticUnderlineWarn  guisp=NvimLightYellow gui=underline     cterm=underline",
     c"DiagnosticUnderlineInfo  guisp=NvimLightCyan   gui=underline     cterm=underline",
     c"DiagnosticUnderlineHint  guisp=NvimLightBlue   gui=underline     cterm=underline",
-    c"DiagnosticUnderlineOk    guisp=NvimDarkGreen   gui=underline     cterm=underline",
+    c"DiagnosticUnderlineOk    guisp=NvimLightGreen  gui=underline     cterm=underline",
     c"DiagnosticDeprecated     guisp=NvimLightRed    gui=strikethrough cterm=strikethrough",
     // Treesitter standard groups
     c"@variable guifg=NvimLightGrey2",

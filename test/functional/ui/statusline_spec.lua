@@ -683,6 +683,23 @@ describe('statusline', function()
     assert_alive()
   end)
 
+  for _, opts in ipairs({ 'laststatus=2', 'laststatus=0 ruler' }) do
+    it(('does not crash with the cursor before column 1 (%s)'):format(opts), function()
+      command('set ' .. opts)
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'alpha beta gamma alpha', 'alpha again' })
+      feed(':%s/alpha/X/gc<CR>')
+      -- Scrolling the :s///c prompt moves the cursor left after a replacement.
+      -- Wait for each key so that the prompt redraws in between.
+      for _, key in ipairs({ 'y', '<C-E>', '<C-E>', '<C-E>', '<C-E>', '<C-E>', '<C-E>' }) do
+        n.poke_eventloop()
+        feed(key)
+      end
+      feed('nq')
+      eq({ 'X beta gamma alpha', 'alpha again' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      assert_alive()
+    end)
+  end
+
   it('is redrawn with :resize from <Cmd> mapping #19629', function()
     exec([[
       set laststatus=2
