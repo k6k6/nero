@@ -51,6 +51,7 @@ use crate::os::input::{line_breakcheck, os_char_avail};
 use crate::os::proc::os_proc_running;
 use crate::os::time::{Timestamp, os_ctime_r, os_time, time_t};
 use crate::os::users::os_get_username;
+use crate::parallel;
 #[cfg(unix)]
 use crate::path::path_is_absolute;
 use crate::path::{
@@ -58,6 +59,7 @@ use crate::path::{
     concat_fnames, expand_wildcards_vec, fix_fname, path_equal, path_tail, same_directory,
     shorten_dir, vim_full_name, vim_ispathsep,
 };
+use crate::regexp::{MatchEnv, TooExpensive};
 use crate::spell::spell_delete_wordlist;
 use crate::statusline::get_trans_bufname;
 use crate::strings::{gettext, tr};
@@ -4231,7 +4233,7 @@ pub fn ml_try_mark_global_lines(
     }
     let rmm_ic = regmatch.rmm_ic;
     let rmm_maxcol = regmatch.rmm_maxcol;
-    let chartab = buf.b_chartab.get();
+    let env = MatchEnv::new(buf.b_chartab.get());
 
     crate::regexp::with_pure_nfa_prog(&regmatch.regprog, |nfa| {
         let mut chunks = buf.b_ml.ml_chunks.borrow_mut();
@@ -4240,29 +4242,55 @@ pub fn ml_try_mark_global_lines(
         };
         let total_lines = (line2 - line1 + 1) as usize;
 
-        let scan_slice = |slice: &mut [(Linenr, &mut LineChunk)]| -> Result<(i32, Linenr), ()> {
-            let mut ndone: i32 = 0;
-            let mut lowest: Linenr = 0;
-            if rmm_maxcol == 0
-                && let Some((regstart, mt, reg_ic)) = nfa.fast_literal_params(rmm_ic)
-            {
+        let scan_slice =
+            |slice: &mut [(Linenr, &mut LineChunk)]| -> Result<(i32, Linenr), TooExpensive> {
+                let mut ndone: i32 = 0;
+                let mut lowest: Linenr = 0;
+                if rmm_maxcol == 0
+                    && let Some((regstart, mt, reg_ic)) = nfa.fast_literal_params(rmm_ic)
+                {
+                    for (first_lnum, ch) in slice {
+                        for (lnum, entry) in (*first_lnum..).zip(ch.lines_mut()) {
+                            if lnum < line1 || lnum > line2 {
+                                continue;
+                            }
+                            let line_bytes = entry.text().to_bytes();
+                            let matched = if let Some(off) =
+                                crate::regexp::cstrchr_ic(line_bytes, regstart, reg_ic)
+                            {
+                                let mut mcol = off as Colnr;
+                                crate::regexp::find_match_text_in_bytes(
+                                    line_bytes, &mut mcol, regstart, mt, reg_ic,
+                                )
+                                .is_some()
+                            } else {
+                                false
+                            };
+                            if matched != invert {
+                                entry.marked = true;
+                                ndone += 1;
+                                if lowest == 0 {
+                                    lowest = lnum;
+                                }
+                            }
+                        }
+                    }
+                    return Ok((ndone, lowest));
+                }
                 for (first_lnum, ch) in slice {
                     for (lnum, entry) in (*first_lnum..).zip(ch.lines_mut()) {
                         if lnum < line1 || lnum > line2 {
                             continue;
                         }
-                        let line_bytes = entry.text().to_bytes();
-                        let matched = if let Some(off) =
-                            crate::regexp::cstrchr_ic(line_bytes, regstart, reg_ic)
-                        {
-                            let mut mcol = off as Colnr;
-                            crate::regexp::find_match_text_in_bytes(
-                                line_bytes, &mut mcol, regstart, mt, reg_ic,
-                            )
-                            .is_some()
-                        } else {
-                            false
-                        };
+                        let matched = crate::regexp::nfa_match_line_slice(
+                            nfa,
+                            entry.text().to_bytes(),
+                            0,
+                            rmm_ic,
+                            rmm_maxcol,
+                            &env,
+                        )?
+                        .is_some();
                         if matched != invert {
                             entry.marked = true;
                             ndone += 1;
@@ -4272,33 +4300,8 @@ pub fn ml_try_mark_global_lines(
                         }
                     }
                 }
-                return Ok((ndone, lowest));
-            }
-            for (first_lnum, ch) in slice {
-                for (lnum, entry) in (*first_lnum..).zip(ch.lines_mut()) {
-                    if lnum < line1 || lnum > line2 {
-                        continue;
-                    }
-                    let matched = crate::regexp::nfa_match_line_slice(
-                        nfa,
-                        entry.text().to_bytes(),
-                        0,
-                        rmm_ic,
-                        rmm_maxcol,
-                        chartab,
-                    )?
-                    .is_some();
-                    if matched != invert {
-                        entry.marked = true;
-                        ndone += 1;
-                        if lowest == 0 {
-                            lowest = lnum;
-                        }
-                    }
-                }
-            }
-            Ok((ndone, lowest))
-        };
+                Ok((ndone, lowest))
+            };
 
         let use_parallel = active_chunks.len() >= 4
             && if rmm_maxcol == 0 && nfa.fast_literal_params(rmm_ic).is_some() {
@@ -4308,40 +4311,17 @@ pub fn ml_try_mark_global_lines(
             };
 
         let res = if use_parallel {
-            let (isf_chartab, isi_chartab) = crate::charset::get_global_chartabs();
-            let p_mmp = opt_vars().p_mmp.get();
-            let nthreads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get().min(8))
-                .min(active_chunks.len());
-            let group_len = active_chunks.len().div_ceil(nthreads).max(1);
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(nthreads);
-                for worker_slice in active_chunks.chunks_mut(group_len) {
-                    handles.push(s.spawn(move || {
-                        crate::regexp::init_worker_regex_env(isf_chartab, isi_chartab, p_mmp);
-                        scan_slice(worker_slice)
-                    }));
-                }
-                let mut total_ndone = 0i32;
-                let mut min_lowest = 0;
-                let mut any_err = false;
-                for h in handles {
-                    match h.join() {
-                        Ok(Ok((n, l))) => {
-                            total_ndone += n;
-                            if l != 0 && (min_lowest == 0 || l < min_lowest) {
-                                min_lowest = l;
-                            }
-                        }
-                        _ => any_err = true,
-                    }
-                }
-                if any_err {
-                    Err(())
-                } else {
-                    Ok((total_ndone, min_lowest))
-                }
-            })
+            parallel::map_chunks_mut(&mut active_chunks, scan_slice)
+                .into_iter()
+                .try_fold((0i32, 0), |(total_ndone, min_lowest), part| {
+                    let (n, l) = part?;
+                    let lowest = if l != 0 && (min_lowest == 0 || l < min_lowest) {
+                        l
+                    } else {
+                        min_lowest
+                    };
+                    Ok((total_ndone + n, lowest))
+                })
         } else {
             scan_slice(&mut active_chunks)
         };
@@ -4358,7 +4338,7 @@ pub fn ml_try_mark_global_lines(
                 }
                 Some(ndone)
             }
-            Err(()) => {
+            Err(_) => {
                 for (_, ch) in active_chunks {
                     for entry in ch.lines_mut() {
                         entry.marked = false;
@@ -4404,7 +4384,7 @@ pub fn ml_try_vimgrep_lines(
     if is_fuzzy {
         // Fuzzy matching tests keyword characters with the current buffer's 'iskeyword', as
         // matchfuzzy() does, whichever buffer is searched.
-        let chartab = curbuf().b_chartab.get();
+        let env = crate::fuzzy::FuzzyEnv::current();
         let ml_chunks = buf.b_ml.ml_chunks.borrow();
         let chunks: Vec<(Linenr, &LineChunk)> = ml_chunks.iter().collect();
         let pat_len = spat_bytes.len().min(crate::fuzzy::FUZZY_MATCH_MAX_LEN);
@@ -4419,13 +4399,14 @@ pub fn ml_try_vimgrep_lines(
                     let str_bytes = entry.text().to_bytes();
                     let linelen = str_bytes.len() as Colnr;
                     let mut col: Colnr = 0;
-                    while crate::fuzzy::fuzzy_match(
-                        &str_bytes[(col as usize).min(str_bytes.len())..],
-                        spat_bytes,
-                        false,
-                        &mut matches,
-                    )
-                    .is_some()
+                    while env
+                        .fuzzy_match(
+                            &str_bytes[(col as usize).min(str_bytes.len())..],
+                            spat_bytes,
+                            false,
+                            &mut matches,
+                        )
+                        .is_some()
                     {
                         out.push(VgrFastMatch {
                             lnum,
@@ -4451,114 +4432,59 @@ pub fn ml_try_vimgrep_lines(
         };
 
         if chunks.len() >= 4 && total_lines >= 4096 && tomatch >= 512 {
-            let nthreads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get().min(8))
-                .min(chunks.len());
-            let group_len = chunks.len().div_ceil(nthreads).max(1);
-            let mut all = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(nthreads);
-                for worker_slice in chunks.chunks(group_len) {
-                    handles.push(s.spawn(move || {
-                        crate::fuzzy::init_worker_fuzzy_chartab(chartab);
-                        scan_fuzzy(worker_slice, tomatch)
-                    }));
-                }
-                let mut combined = Vec::new();
-                for h in handles {
-                    if let Ok(mut part) = h.join() {
-                        let rem = tomatch.saturating_sub(combined.len());
-                        if part.len() > rem {
-                            part.truncate(rem);
-                        }
-                        combined.append(&mut part);
-                        if combined.len() >= tomatch {
-                            break;
-                        }
-                    }
-                }
-                combined
-            });
-            all.truncate(tomatch);
-            return Some(all);
+            let mut combined = Vec::new();
+            for mut part in parallel::map_chunks(&chunks, |group| scan_fuzzy(group, tomatch)) {
+                part.truncate(tomatch.saturating_sub(combined.len()));
+                combined.append(&mut part);
+            }
+            return Some(combined);
         }
-        crate::fuzzy::init_worker_fuzzy_chartab(chartab);
-        let res = scan_fuzzy(&chunks, tomatch);
-        crate::fuzzy::clear_worker_fuzzy_chartab();
-        return Some(res);
+        return Some(scan_fuzzy(&chunks, tomatch));
     }
 
-    let b_chartab = buf.b_chartab.get();
+    let env = MatchEnv::new(buf.b_chartab.get());
     let rmm_ic = regmatch.rmm_ic;
     let rmm_maxcol = regmatch.rmm_maxcol;
 
     crate::regexp::with_pure_nfa_prog(&regmatch.regprog, |nfa| {
         let ml_chunks = buf.b_ml.ml_chunks.borrow();
         let chunks: Vec<(Linenr, &LineChunk)> = ml_chunks.iter().collect();
-        let scan_nfa =
-            |slice: &[(Linenr, &LineChunk)], limit: usize| -> Result<Vec<VgrFastMatch>, ()> {
-                let mut out = Vec::new();
-                if rmm_maxcol == 0
-                    && let Some((regstart, mt, reg_ic)) = nfa.fast_literal_params(rmm_ic)
-                {
-                    'outer_lit: for &(first_lnum, ch) in slice {
-                        for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
-                            let line_bytes = entry.text().to_bytes();
-                            let linelen = line_bytes.len() as Colnr;
-                            let mut col: Colnr = 0;
-                            loop {
-                                let start_off = (col as usize).min(line_bytes.len());
-                                let Some(off) = crate::regexp::cstrchr_ic(
-                                    &line_bytes[start_off..],
-                                    regstart,
-                                    reg_ic,
-                                ) else {
-                                    break;
-                                };
-                                let mut mcol = col + off as Colnr;
-                                let Some(e_col) = crate::regexp::find_match_text_in_bytes(
-                                    line_bytes, &mut mcol, regstart, mt, reg_ic,
-                                ) else {
-                                    break;
-                                };
-                                out.push(VgrFastMatch {
-                                    lnum,
-                                    end_lnum: lnum,
-                                    col: mcol + 1,
-                                    end_col: e_col + 1,
-                                    text: entry.text().clone(),
-                                });
-                                if out.len() >= limit {
-                                    break 'outer_lit;
-                                }
-                                if !is_global {
-                                    break;
-                                }
-                                col = e_col + Colnr::from(col == e_col);
-                                if col > linelen {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    return Ok(out);
-                }
-                'outer: for &(first_lnum, ch) in slice {
+        let scan_nfa = |slice: &[(Linenr, &LineChunk)],
+                        limit: usize|
+         -> Result<Vec<VgrFastMatch>, TooExpensive> {
+            let mut out = Vec::new();
+            if rmm_maxcol == 0
+                && let Some((regstart, mt, reg_ic)) = nfa.fast_literal_params(rmm_ic)
+            {
+                'outer_lit: for &(first_lnum, ch) in slice {
                     for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
-                        let str_bytes = entry.text().to_bytes();
-                        let linelen = str_bytes.len() as Colnr;
+                        let line_bytes = entry.text().to_bytes();
+                        let linelen = line_bytes.len() as Colnr;
                         let mut col: Colnr = 0;
-                        while let Some((s_col, e_col)) = crate::regexp::nfa_match_line_slice(
-                            nfa, str_bytes, col, rmm_ic, rmm_maxcol, b_chartab,
-                        )? {
+                        loop {
+                            let start_off = (col as usize).min(line_bytes.len());
+                            let Some(off) = crate::regexp::cstrchr_ic(
+                                &line_bytes[start_off..],
+                                regstart,
+                                reg_ic,
+                            ) else {
+                                break;
+                            };
+                            let mut mcol = col + off as Colnr;
+                            let Some(e_col) = crate::regexp::find_match_text_in_bytes(
+                                line_bytes, &mut mcol, regstart, mt, reg_ic,
+                            ) else {
+                                break;
+                            };
                             out.push(VgrFastMatch {
                                 lnum,
                                 end_lnum: lnum,
-                                col: s_col + 1,
+                                col: mcol + 1,
                                 end_col: e_col + 1,
                                 text: entry.text().clone(),
                             });
                             if out.len() >= limit {
-                                break 'outer;
+                                break 'outer_lit;
                             }
                             if !is_global {
                                 break;
@@ -4570,8 +4496,38 @@ pub fn ml_try_vimgrep_lines(
                         }
                     }
                 }
-                Ok(out)
-            };
+                return Ok(out);
+            }
+            'outer: for &(first_lnum, ch) in slice {
+                for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
+                    let str_bytes = entry.text().to_bytes();
+                    let linelen = str_bytes.len() as Colnr;
+                    let mut col: Colnr = 0;
+                    while let Some((s_col, e_col)) = crate::regexp::nfa_match_line_slice(
+                        nfa, str_bytes, col, rmm_ic, rmm_maxcol, &env,
+                    )? {
+                        out.push(VgrFastMatch {
+                            lnum,
+                            end_lnum: lnum,
+                            col: s_col + 1,
+                            end_col: e_col + 1,
+                            text: entry.text().clone(),
+                        });
+                        if out.len() >= limit {
+                            break 'outer;
+                        }
+                        if !is_global {
+                            break;
+                        }
+                        col = e_col + Colnr::from(col == e_col);
+                        if col > linelen {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        };
 
         let use_parallel = chunks.len() >= 4
             && tomatch >= 512
@@ -4582,41 +4538,13 @@ pub fn ml_try_vimgrep_lines(
             };
 
         if use_parallel {
-            let (isf_chartab, isi_chartab) = crate::charset::get_global_chartabs();
-            let p_mmp = opt_vars().p_mmp.get();
-            let nthreads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get().min(8))
-                .min(chunks.len());
-            let group_len = chunks.len().div_ceil(nthreads).max(1);
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(nthreads);
-                for worker_slice in chunks.chunks(group_len) {
-                    handles.push(s.spawn(move || {
-                        crate::regexp::init_worker_regex_env(isf_chartab, isi_chartab, p_mmp);
-                        scan_nfa(worker_slice, tomatch)
-                    }));
-                }
-                let mut combined = Vec::new();
-                let mut any_err = false;
-                for h in handles {
-                    match h.join() {
-                        Ok(Ok(mut part)) => {
-                            let rem = tomatch.saturating_sub(combined.len());
-                            if part.len() > rem {
-                                part.truncate(rem);
-                            }
-                            combined.append(&mut part);
-                        }
-                        _ => any_err = true,
-                    }
-                }
-                if any_err {
-                    None
-                } else {
-                    combined.truncate(tomatch);
-                    Some(combined)
-                }
-            })
+            let mut combined = Vec::new();
+            for part in parallel::map_chunks(&chunks, |group| scan_nfa(group, tomatch)) {
+                let mut part = part.ok()?;
+                part.truncate(tomatch.saturating_sub(combined.len()));
+                combined.append(&mut part);
+            }
+            Some(combined)
         } else {
             scan_nfa(&chunks, tomatch).ok()
         }
@@ -5998,7 +5926,7 @@ mod tests {
         }
         rmm.free_prog();
 
-        // 4. Test parallel ml_sync_swap_blocks (dirty_count = 23 chunks >= 8)
+        // Sync the pointer tree for all dirty chunks.
         assert!(buf.b_ml.ml_chunks.borrow().len() >= 8);
         ml_sync_swap_blocks(&buf);
         assert!(!buf.b_ml.ml_swap_dirty.get());

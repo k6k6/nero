@@ -183,20 +183,13 @@ std::thread_local! {
 
 #[inline]
 fn charset_st<R>(f: impl FnOnce(&CharsetModuleState) -> R) -> R {
+    crate::parallel::debug_assert_editor_thread();
     CHARSET_STATE.with(f)
 }
 
 #[inline]
 pub(crate) fn get_global_chartabs() -> ([u64; 4], [u64; 4]) {
     charset_st(|st| (st.isf_chartab.get(), st.isi_chartab.get()))
-}
-
-#[inline]
-pub(crate) fn set_global_chartabs(isf: [u64; 4], isi: [u64; 4]) {
-    charset_st(|st| {
-        st.isf_chartab.set(isf);
-        st.isi_chartab.set(isi);
-    });
 }
 
 #[inline]
@@ -658,7 +651,13 @@ pub fn char2cells(c: i32) -> i32 {
 }
 
 pub fn vim_is_idc(c: i32) -> bool {
-    c > 0 && c < 0x100 && get_chartab(&charset_st(|st| st.isi_chartab.get()), c) != 0
+    vim_is_idc_tab(c, &charset_st(|st| st.isi_chartab.get()))
+}
+
+/// Whether `c` is an identifier character in the 'isident' table `isident`.
+#[inline]
+pub fn vim_is_idc_tab(c: i32, isident: &[u64; 4]) -> bool {
+    c > 0 && c < 0x100 && get_chartab(isident, c) != 0
 }
 
 pub fn vim_iswordc(c: i32) -> bool {
@@ -692,7 +691,13 @@ pub fn vim_iswordp_buf(bytes: &[u8], buf: &FileBuf) -> bool {
 }
 
 pub fn vim_isfilec(c: i32) -> bool {
-    c >= 0x100 || (c > 0 && get_chartab(&charset_st(|st| st.isf_chartab.get()), c) != 0)
+    vim_isfilec_tab(c, &charset_st(|st| st.isf_chartab.get()))
+}
+
+/// Whether `c` is a file name character in the 'isfname' table `isfname`.
+#[inline]
+pub fn vim_isfilec_tab(c: i32, isfname: &[u64; 4]) -> bool {
+    c >= 0x100 || (c > 0 && get_chartab(isfname, c) != 0)
 }
 
 pub fn vim_is_fname_char(c: i32) -> bool {

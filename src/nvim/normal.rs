@@ -214,8 +214,10 @@ impl EditGlobalState {
 }
 
 thread_local! {
-    static EDIT_GLOBAL_STATE: &'static EditGlobalState =
-        Box::leak(Box::new(EditGlobalState::new()));
+    static EDIT_GLOBAL_STATE: &'static EditGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(EditGlobalState::new()))
+    };
 }
 
 #[inline(always)]

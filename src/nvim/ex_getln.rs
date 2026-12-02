@@ -214,8 +214,10 @@ impl CmdlineGlobalState {
 }
 
 thread_local! {
-    static CMDLINE_GLOBAL_STATE: &'static CmdlineGlobalState =
-        Box::leak(Box::new(CmdlineGlobalState::new()));
+    static CMDLINE_GLOBAL_STATE: &'static CmdlineGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(CmdlineGlobalState::new()))
+    };
 }
 
 #[inline(always)]

@@ -215,9 +215,10 @@ describe('quickfix', function()
 
   it(':vimgrep /f counts a character and its composing characters as one', function()
     command('enew! | file Xtest_vgr_composing | setlocal buftype=nofile noswapfile')
-    local function cols(pat, nlines)
+    local function cols(pat, nlines, line)
       -- U+0301 COMBINING ACUTE ACCENT after the first "e".
-      api.nvim_buf_set_lines(0, 0, -1, false, fn['repeat']({ 'e\204\129te getLine' }, nlines))
+      line = line or 'e\204\129te getLine'
+      api.nvim_buf_set_lines(0, 0, -1, false, fn['repeat']({ line }, nlines))
       command('silent vimgrep ' .. pat .. 'j %')
       local result = {}
       for _, entry in ipairs(fn.getqflist()) do
@@ -230,6 +231,14 @@ describe('quickfix', function()
     -- Large buffers are scanned in parallel.
     eq({ [5] = 9000 }, cols('/gl/f', 9000))
     eq({ [2] = 9000, [4] = 9000, [9] = 9000 }, cols('/te/fg', 9000))
+    -- U+0644 ARABIC LETTER LAM and U+0627 ARABIC LETTER ALEF combine with 'arabicshape'.
+    local lam_alef_x = '\217\132\216\167x'
+    for _, nlines in ipairs({ 1, 9000 }) do
+      command('set arabicshape')
+      eq({ [2] = nlines }, cols('/x/f', nlines, lam_alef_x))
+      command('set noarabicshape')
+      eq({ [3] = nlines }, cols('/x/f', nlines, lam_alef_x))
+    end
   end)
 
   it(":vimgrep /f tests keyword characters with the current buffer's 'iskeyword'", function()
@@ -254,6 +263,30 @@ describe('quickfix', function()
     command('set iskeyword+=# | setlocal iskeyword-=#')
     eq({ [3] = 1 }, cols(1))
     eq({ [3] = 9000 }, cols(9000))
+  end)
+
+  it(':vimgrep /f folds case outside ASCII the same way in large buffers', function()
+    -- The C locale does not change case mapping, which uses built-in tables.
+    clear({ env = { LANG = 'C', LC_ALL = 'C' } })
+    command('enew! | file Xtest_vgr_case | setlocal buftype=nofile noswapfile')
+    local function texts(pat, len)
+      local lines = {}
+      for _ = 1, len do
+        vim.list_extend(lines, { 'éa', 'Éa', '𐐀a', '𐐨a' })
+      end
+      api.nvim_buf_set_lines(0, 0, -1, false, lines)
+      command('silent vimgrep /' .. pat .. '/fj %')
+      local result = {}
+      for _, entry in ipairs(fn.getqflist()) do
+        result[entry.text] = (result[entry.text] or 0) + 1
+      end
+      return result
+    end
+    -- Large buffers are scanned in parallel.
+    for _, len in ipairs({ 1, 2250 }) do
+      eq({ ['éa'] = len, ['Éa'] = len }, texts('éa', len))
+      eq({ ['𐐀a'] = len, ['𐐨a'] = len }, texts('𐐨a', len))
+    end
   end)
 end)
 

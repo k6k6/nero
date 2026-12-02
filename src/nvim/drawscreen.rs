@@ -291,8 +291,10 @@ impl ScreenGlobalState {
 }
 
 thread_local! {
-    static SCREEN_GLOBAL_STATE: &'static ScreenGlobalState =
-        Box::leak(Box::new(ScreenGlobalState::new()));
+    static SCREEN_GLOBAL_STATE: &'static ScreenGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(ScreenGlobalState::new()))
+    };
 }
 
 #[inline(always)]

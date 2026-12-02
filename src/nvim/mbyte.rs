@@ -2642,38 +2642,74 @@ pub fn utf_fold(a: i32) -> i32 {
     if res == 1 { result[0] } else { a }
 }
 
+/// How 'casemap' changes the case of a character. A value captured on the main thread changes
+/// case on a worker thread as the main thread does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaseMap {
+    /// "internal": use the builtin case tables instead of the C library.
+    internal: bool,
+    /// "keepascii": change the case of ASCII characters with ASCII rules only.
+    keepascii: bool,
+}
+
+impl CaseMap {
+    /// The current value of 'casemap'.
+    #[inline]
+    pub fn current() -> Self {
+        let flags = opt_vars().cmp_flags.get();
+        Self {
+            internal: (flags & K_OPT_CMP_FLAG_INTERNAL) != 0,
+            keepascii: (flags & K_OPT_CMP_FLAG_KEEPASCII) != 0,
+        }
+    }
+
+    pub fn to_upper(self, a: i32) -> i32 {
+        if a < 128 && self.keepascii {
+            toupper_asc(a)
+        } else if !self.internal {
+            os_towupper(a)
+        } else if a < 128 {
+            toupper_asc(a)
+        } else {
+            utf8proc_toupper(a)
+        }
+    }
+
+    pub fn to_lower(self, a: i32) -> i32 {
+        if a < 128 && self.keepascii {
+            tolower_asc(a)
+        } else if !self.internal {
+            os_towlower(a)
+        } else if a < 128 {
+            tolower_asc(a)
+        } else {
+            utf8proc_tolower(a)
+        }
+    }
+
+    pub fn is_lower(self, a: i32) -> bool {
+        self.to_upper(a) != a
+    }
+
+    pub fn is_upper(self, a: i32) -> bool {
+        self.to_lower(a) != a
+    }
+}
+
 pub fn mb_toupper(a: i32) -> i32 {
-    if a < 128 && (opt_vars().cmp_flags.get() & K_OPT_CMP_FLAG_KEEPASCII) != 0 {
-        return toupper_asc(a);
-    }
-    if (opt_vars().cmp_flags.get() & K_OPT_CMP_FLAG_INTERNAL) == 0 {
-        return os_towupper(a);
-    }
-    if a < 128 {
-        return toupper_asc(a);
-    }
-    utf8proc_toupper(a)
+    CaseMap::current().to_upper(a)
 }
 
 pub fn mb_islower(a: i32) -> bool {
-    mb_toupper(a) != a
+    CaseMap::current().is_lower(a)
 }
 
 pub fn mb_tolower(a: i32) -> i32 {
-    if a < 128 && (opt_vars().cmp_flags.get() & K_OPT_CMP_FLAG_KEEPASCII) != 0 {
-        return tolower_asc(a);
-    }
-    if (opt_vars().cmp_flags.get() & K_OPT_CMP_FLAG_INTERNAL) == 0 {
-        return os_towlower(a);
-    }
-    if a < 128 {
-        return tolower_asc(a);
-    }
-    utf8proc_tolower(a)
+    CaseMap::current().to_lower(a)
 }
 
 pub fn mb_isupper(a: i32) -> bool {
-    mb_tolower(a) != a
+    CaseMap::current().is_upper(a)
 }
 
 #[cfg(unix)]

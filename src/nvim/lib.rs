@@ -87,6 +87,7 @@ pub(crate) mod option;
 pub(crate) mod option_vars;
 pub(crate) mod optionstr;
 pub(crate) mod os;
+pub(crate) mod parallel;
 pub(crate) mod path;
 pub(crate) mod plines;
 pub(crate) mod popupmenu;

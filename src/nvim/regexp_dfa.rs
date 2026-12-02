@@ -137,14 +137,16 @@ impl DfaCache {
     }
 
     /// Matches `prog`, which is [`DfaCache::enabled`], in `text` from byte `col`, with `reg_ic`
-    /// for 'ignorecase' and the 'iskeyword' table `chartab`.
+    /// for 'ignorecase', the 'iskeyword' table `iskeyword` and the current options. Only the
+    /// main thread has a DFA, so it reads the options as the match is made instead of
+    /// capturing them in a [`MatchEnv`], which costs more than the search of a short line.
     pub(crate) fn run(
         &self,
         prog: &NfaRegprog,
         text: &[u8],
         col: usize,
         reg_ic: bool,
-        chartab: &[u64; 4],
+        iskeyword: &[u64; 4],
     ) -> DfaRun {
         let mut slot = self.dfa.borrow_mut();
         let Some(dfa) = slot.as_deref_mut() else {
@@ -155,9 +157,9 @@ impl DfaCache {
         if dfa.mmp_bound_kb >= opt_vars().p_mmp.get() {
             return DfaRun::Declined;
         }
-        let key = Key::new(reg_ic, chartab);
+        let key = Key::current(reg_ic, iskeyword);
         if dfa.key != Some(key) {
-            dfa.set_tables(&prog.state, key, chartab);
+            dfa.set_tables(&prog.state, key, iskeyword);
         }
         match dfa.search(&prog.state, text, col, reg_ic) {
             Ok(run) => run,
@@ -176,20 +178,23 @@ impl DfaCache {
     }
 }
 
-/// What the tables of a DFA depend on: 'ignorecase', and the ASCII half of the 'iskeyword',
-/// 'isfname' and 'isident' tables.
+/// What the tables of a DFA depend on: 'ignorecase', 'casemap', and the ASCII half of the
+/// 'iskeyword', 'isfname' and 'isident' tables.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     reg_ic: bool,
+    casemap: CaseMap,
     tables: [u64; 6],
 }
 
 impl Key {
-    fn new(reg_ic: bool, chartab: &[u64; 4]) -> Self {
+    /// The key of the current options, with `iskeyword` for 'iskeyword'.
+    fn current(reg_ic: bool, iskeyword: &[u64; 4]) -> Self {
         let (isf, isi) = crate::charset::get_global_chartabs();
         Self {
             reg_ic,
-            tables: [chartab[0], chartab[1], isf[0], isf[1], isi[0], isi[1]],
+            casemap: CaseMap::current(),
+            tables: [iskeyword[0], iskeyword[1], isf[0], isf[1], isi[0], isi[1]],
         }
     }
 }
@@ -343,8 +348,11 @@ impl Dfa {
         })
     }
 
-    /// Builds the byte classes for the character tables in `key` and forgets the states.
-    fn set_tables(&mut self, states: &[NfaState], key: Key, chartab: &[u64; 4]) {
+    /// Builds the byte classes for the current options, with `key` their key and `iskeyword`
+    /// for 'iskeyword', and forgets the states.
+    #[cold]
+    fn set_tables(&mut self, states: &[NfaState], key: Key, iskeyword: &[u64; 4]) {
+        let env = &MatchEnv::new(*iskeyword);
         let mut class_masks: Vec<(i32, u128)> = Vec::new();
         let masks: Vec<u128> = self
             .readers
@@ -352,17 +360,17 @@ impl Dfa {
             .map(|r| {
                 let c = states[r.state].c;
                 if !(NFA_IDENT..=NFA_NUPPER_IC).contains(&c) {
-                    return accepted(states, r.state, key.reg_ic, chartab);
+                    return accepted(states, r.state, key.reg_ic, env);
                 }
                 if let Some(&(_, m)) = class_masks.iter().find(|&&(k, _)| k == c) {
                     return m;
                 }
-                let m = accepted(states, r.state, key.reg_ic, chartab);
+                let m = accepted(states, r.state, key.reg_ic, env);
                 class_masks.push((c, m));
                 m
             })
             .collect();
-        let word: [u8; 128] = std::array::from_fn(|b| mb_get_class_tab(&[b as u8], chartab) as u8);
+        let word: [u8; 128] = std::array::from_fn(|b| env.class_of(&[b as u8]) as u8);
 
         // ASCII characters are in one class when `\<`, `\>` and every reader treat them alike.
         let mut class = [0u8; 128];
@@ -449,6 +457,10 @@ impl Dfa {
     }
 
     /// Finds the match in `text` from byte `col`.
+    ///
+    /// Kept out of line: inlined into [`DfaCache::run`], its loop competes with the caller's
+    /// live values for registers and spills the current state to the stack.
+    #[inline(never)]
     fn search(
         &mut self,
         states: &[NfaState],
@@ -678,7 +690,7 @@ fn refine(class: &mut [u8; 128], labels: usize, label: impl Fn(usize) -> usize) 
 }
 
 /// The ASCII characters NFA state `x`, which reads a character, accepts, as bits.
-fn accepted(states: &[NfaState], x: usize, reg_ic: bool, chartab: &[u64; 4]) -> u128 {
+fn accepted(states: &[NfaState], x: usize, reg_ic: bool, env: &MatchEnv) -> u128 {
     let c = states[x].c;
     if c > 0 {
         // `char_matches()` for each ASCII character, without folding `c` each time.
@@ -694,7 +706,7 @@ fn accepted(states: &[NfaState], x: usize, reg_ic: bool, chartab: &[u64; 4]) -> 
         return m;
     }
     (1..128)
-        .filter(|&b| reads(states, x, b, reg_ic, chartab))
+        .filter(|&b| reads(states, x, b, reg_ic, env))
         .fold(0, |m, b| m | (1 << b))
 }
 
@@ -774,14 +786,14 @@ fn has_empty_loop(states: &[NfaState], seen: &[bool]) -> bool {
 
 /// Whether NFA state `x`, which reads a character, accepts character `c`, as the NFA engine
 /// tests it.
-fn reads(states: &[NfaState], x: usize, c: i32, reg_ic: bool, chartab: &[u64; 4]) -> bool {
+fn reads(states: &[NfaState], x: usize, c: i32, reg_ic: bool, env: &MatchEnv) -> bool {
     let st = &states[x];
     match st.c {
         NFA_ANY => c > 0,
         NFA_START_COLL | NFA_START_NEG_COLL => {
-            c != NUL as i32 && collection_matches(states, st, c, reg_ic, chartab) == Some(true)
+            c != NUL as i32 && collection_matches(states, st, c, reg_ic, env) == Some(true)
         }
-        class @ NFA_IDENT..=NFA_NUPPER_IC => class_test(class, c, reg_ic, chartab),
+        class @ NFA_IDENT..=NFA_NUPPER_IC => class_test(class, c, reg_ic, env),
         sc => char_matches(sc, c, reg_ic),
     }
 }

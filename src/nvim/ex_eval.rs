@@ -201,8 +201,10 @@ impl ExceptionGlobalState {
 }
 
 thread_local! {
-    static EXC_GLOBAL_STATE: &'static ExceptionGlobalState =
-        Box::leak(Box::new(ExceptionGlobalState::new()));
+    static EXC_GLOBAL_STATE: &'static ExceptionGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(ExceptionGlobalState::new()))
+    };
 }
 
 #[inline(always)]

@@ -184,8 +184,10 @@ impl InputGlobalState {
 }
 
 thread_local! {
-    static INPUT_GLOBAL_STATE: &'static InputGlobalState =
-        Box::leak(Box::new(InputGlobalState::new()));
+    static INPUT_GLOBAL_STATE: &'static InputGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(InputGlobalState::new()))
+    };
 }
 
 #[inline(always)]

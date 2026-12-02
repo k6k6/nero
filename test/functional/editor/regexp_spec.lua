@@ -154,6 +154,77 @@ describe('regexp engine', function()
     )
   end)
 
+  it('maps case outside ASCII the same way on parallel :global and :vimgrep', function()
+    -- The C locale does not change case mapping, which uses built-in tables.
+    n.clear({ env = { LANG = 'C', LC_ALL = 'C' } })
+    -- More than 8192 lines selects the parallel :global and :vimgrep scan.
+    for _, len in ipairs({ 1, 2250 }) do
+      eq(
+        {
+          global_lower = { ['éa'] = len, ['𐐨a'] = len },
+          global_upper = { ['Éa'] = len, ['𐐀a'] = len },
+          vimgrep_lower = { ['éa'] = len, ['𐐨a'] = len },
+          vimgrep_upper = { ['Éa'] = len, ['𐐀a'] = len },
+        },
+        n.exec_lua(function()
+          local lines = {}
+          for i = 1, len do
+            vim.list_extend(lines, { 'éa', 'Éa', '𐐀a', '𐐨a' })
+          end
+          vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+          vim.api.nvim_buf_set_name(0, 'Xregexp_parallel_case')
+          local function tally(texts)
+            local r = {}
+            for _, text in ipairs(texts) do
+              r[text] = (r[text] or 0) + 1
+            end
+            return r
+          end
+          local r = {}
+          for _, class in ipairs({ 'lower', 'upper' }) do
+            local pat = '^[[:' .. class .. ':]]a$'
+            vim.g.m = {}
+            vim.cmd('silent g/' .. pat .. '/let g:m += [getline(".")]')
+            r['global_' .. class] = tally(vim.g.m)
+            vim.cmd('silent vimgrep /' .. pat .. '/j %')
+            r['vimgrep_' .. class] = tally(vim.tbl_map(function(e)
+              return e.text
+            end, vim.fn.getqflist()))
+          end
+          return r
+        end)
+      )
+    end
+  end)
+
+  it('combines Lam and Alef the same way on parallel :global and :vimgrep', function()
+    for _, len in ipairs({ 1, 9000 }) do
+      eq(
+        {
+          arabicshape = { global = len, vimgrep = len },
+          noarabicshape = { global = 0, vimgrep = 0 },
+        },
+        n.exec_lua(function()
+          -- More than 8192 lines selects the parallel :global and :vimgrep scan.
+          -- U+0644 ARABIC LETTER LAM and U+0627 ARABIC LETTER ALEF are one character with
+          -- 'arabicshape', which "." matches.
+          vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.fn['repeat']({ 'لاx' }, len))
+          vim.api.nvim_buf_set_name(0, 'Xregexp_parallel_arabic')
+          local r = {}
+          for _, opt in ipairs({ 'arabicshape', 'noarabicshape' }) do
+            vim.cmd('set ' .. opt)
+            vim.g.n = 0
+            vim.cmd('silent! g/^.x$/let g:n += 1')
+            vim.fn.setqflist({}, 'f')
+            vim.cmd('silent! vimgrep /^.x$/j %')
+            r[opt] = { global = vim.g.n, vimgrep = #vim.fn.getqflist() }
+          end
+          return r
+        end)
+      )
+    end
+  end)
+
   it('ends empty loops after zero-width NFA states', function()
     eq(
       {
@@ -180,6 +251,25 @@ describe('regexp engine', function()
         return ok and 'no error' or tostring(err):match('E%d+')
       end)
     )
+  end)
+
+  it('reports E363 from a parallel :global as from a serial one', function()
+    for _, engine in ipairs({ 0, 2 }) do
+      -- More than 8192 lines selects the parallel scan; a small 'maxmempattern' gives up sooner.
+      local p = n.spawn_wait(
+        '-c',
+        'set maxmempattern=1 regexpengine='
+          .. engine
+          .. [[ | call setline(1, repeat([',n'], 10000))]],
+        '-c',
+        [[let g:n = 0 | silent! global/\v((n||<)+);/let g:n += 1]],
+        '-c',
+        'echo g:n v:errmsg',
+        '+qa!'
+      )
+      eq("0 E363: Pattern uses more memory than 'maxmempattern'", p.stderr)
+      eq(0, p.status)
+    end
   end)
 
   it('stops a loop pass at a zero-width state it passed at the same position', function()

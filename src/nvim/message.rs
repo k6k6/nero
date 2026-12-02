@@ -253,8 +253,10 @@ impl MessageGlobalState {
 }
 
 thread_local! {
-    static MSG_GLOBAL_STATE: &'static MessageGlobalState =
-        Box::leak(Box::new(MessageGlobalState::new()));
+    static MSG_GLOBAL_STATE: &'static MessageGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(MessageGlobalState::new()))
+    };
 }
 
 #[inline(always)]

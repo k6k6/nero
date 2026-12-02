@@ -106,8 +106,10 @@ impl SearchGlobalState {
 }
 
 thread_local! {
-    static SEARCH_GLOBAL_STATE: &'static SearchGlobalState =
-        Box::leak(Box::new(SearchGlobalState::new()));
+    static SEARCH_GLOBAL_STATE: &'static SearchGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(SearchGlobalState::new()))
+    };
 }
 
 #[inline(always)]

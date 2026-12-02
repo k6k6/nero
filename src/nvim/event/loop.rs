@@ -166,7 +166,10 @@ impl Loop {
 }
 
 thread_local! {
-    static MAIN_LOOP: &'static Loop = Box::leak(Box::new(Loop::new()));
+    static MAIN_LOOP: &'static Loop = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(Loop::new()))
+    };
 }
 
 pub fn main_loop() -> &'static Loop {

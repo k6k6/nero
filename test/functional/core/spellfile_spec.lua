@@ -136,6 +136,32 @@ describe('spellfile', function()
     end
   end)
 
+  it('suggests sound-alike words in the case of the bad word', function()
+    -- The C locale does not change case mapping, which uses built-in tables.
+    clear({ env = { LANG = 'C', LC_ALL = 'C', XDG_DATA_HOME = testdir .. '/xdg_data' } })
+    api.nvim_set_option_value('runtimepath', testdir, {})
+    for _, case in ipairs({ { 'xx', 'é', 'É' }, { 'yy', '𐐨', '𐐀' } }) do
+      local lang, lower, upper = case[1], case[2], case[3]
+      -- More than 64 words that sound the same are scored in parallel.
+      local words, expected = {}, {}
+      for c = ('a'):byte(), ('z'):byte() do
+        for _, last in ipairs({ 'a', 'b', 'c' }) do
+          table.insert(words, lower .. 'b' .. string.char(c) .. last)
+          table.insert(expected, upper .. 'b' .. string.char(c) .. last)
+        end
+      end
+      local base = testdir .. '/' .. lang
+      write_file(base .. '.aff', 'SET UTF-8\nSOFOFROM b\nSOFOTO b\n')
+      write_file(base .. '.dic', #words .. '\n' .. table.concat(words, '\n') .. '\n')
+      n.command('silent mkspell! ' .. testdir .. '/spell/' .. lang .. ' ' .. base)
+      api.nvim_set_option_value('spelllang', lang, {})
+      api.nvim_set_option_value('spell', true, {})
+      local suggestions = fn.spellsuggest(upper .. 'bqqq', 300)
+      table.sort(suggestions)
+      eq(expected, suggestions)
+    end
+  end)
+
   describe('default location', function()
     it("is stdpath('data')/site/spell/en.utf-8.add", function()
       n.command('set spell')

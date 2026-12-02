@@ -345,13 +345,40 @@ describe('matchfuzzypos()', function()
   end)
 
   it('counts composing characters the same way in long lists', function()
-    -- Long lists are filtered first, and the longest are matched in parallel.
-    for _, len in ipairs({ 300, 3000 }) do
-      local list, positions, scores = {}, {}, {}
-      for i = 1, len do
-        list[i], positions[i], scores[i] = e_acute .. 'x', { 1 }, -5
+    -- U+0644 ARABIC LETTER LAM and U+0627 ARABIC LETTER ALEF combine with 'arabicshape'.
+    local lam_alef = '\217\132\216\167'
+    local function check(char, pos)
+      -- Long lists are filtered first, and the longest are matched in parallel.
+      for _, len in ipairs({ 300, 3000 }) do
+        local list, positions, scores = {}, {}, {}
+        for i = 1, len do
+          list[i], positions[i], scores[i] = char .. 'x', { pos }, -5 * pos
+        end
+        eq({ list, positions, scores }, fn.matchfuzzypos(list, 'x'))
       end
-      eq({ list, positions, scores }, fn.matchfuzzypos(list, 'x'))
+    end
+    check(e_acute, 1)
+    check(lam_alef, 1)
+    command('set noarabicshape')
+    check(lam_alef, 2)
+  end)
+
+  it('folds case outside ASCII the same way in long lists', function()
+    -- The C locale does not change case mapping, which uses built-in tables.
+    clear({ env = { LANG = 'C', LC_ALL = 'C' } })
+    -- Long lists are filtered first, and the longest are matched in parallel.
+    for _, len in ipairs({ 1, 1500 }) do
+      local list = fn['repeat']({ 'xÉ', 'x𐐀', 'xé', 'x𐐨' }, len)
+      for _, case in ipairs({ { 'é', 'É' }, { '𐐨', '𐐀' } }) do
+        local lower, upper = case[1], case[2]
+        local texts, positions, scores = {}, {}, {}
+        for i = 1, len do
+          -- Upper case after lower case starts a word.
+          texts[i], positions[i], scores[i] = 'x' .. upper, { 1 }, 695
+          texts[len + i], positions[len + i], scores[len + i] = 'x' .. lower, { 1 }, -5
+        end
+        eq({ texts, positions, scores }, fn.matchfuzzypos(list, lower))
+      end
     end
   end)
 end)

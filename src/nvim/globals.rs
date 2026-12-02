@@ -340,8 +340,10 @@ impl WorkspaceState {
 }
 
 thread_local! {
-    static WORKSPACE_STATE: &'static WorkspaceState =
-        Box::leak(Box::new(WorkspaceState::new()));
+    static WORKSPACE_STATE: &'static WorkspaceState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(WorkspaceState::new()))
+    };
 }
 
 #[inline(always)]

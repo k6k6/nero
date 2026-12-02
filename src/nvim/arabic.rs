@@ -2,10 +2,27 @@
 #![forbid(unsafe_code)]
 
 use crate::option_vars::*;
+use std::cell::Cell;
 
+thread_local! {
+    /// On a parallel worker, [`arshape_enabled`] as the editor thread read it when it started
+    /// the worker. Options are thread-local, so a worker cannot read them.
+    static WORKER_ARSHAPE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether Arabic characters are shaped and combined: 'arabicshape' is set and 'termbidi' is
+/// not.
 #[inline]
-fn arshape_enabled() -> bool {
-    opt_vars().p_arshape.get() && !opt_vars().p_tbidi.get()
+pub(crate) fn arshape_enabled() -> bool {
+    WORKER_ARSHAPE
+        .get()
+        .unwrap_or_else(|| opt_vars().p_arshape.get() && !opt_vars().p_tbidi.get())
+}
+
+/// Makes the calling parallel worker combine Arabic characters as the editor thread does,
+/// where [`arshape_enabled`] returned `enabled`.
+pub(crate) fn set_worker_arshape(enabled: bool) {
+    WORKER_ARSHAPE.set(Some(enabled));
 }
 
 const A_HAMZA: u32 = 0x0621;

@@ -2600,9 +2600,13 @@ fn addstate(
     pim: Option<&mut NfaPim>,
     off_arg: i32,
     depth: i32,
-) -> bool {
+) -> Result<(), TooExpensive> {
     let Some(state_idx) = state else {
-        return depth < 5000;
+        return if depth < 5000 {
+            Ok(())
+        } else {
+            Err(TooExpensive::Recursion)
+        };
     };
     addstate_idx(
         rex, states, lastlist, l, state_idx, subs, pim, off_arg, depth,
@@ -2621,9 +2625,9 @@ fn addstate_idx(
     mut pim: Option<&mut NfaPim>,
     off_arg: i32,
     depth: i32,
-) -> bool {
+) -> Result<(), TooExpensive> {
     if depth >= 5000 {
-        return false;
+        return Err(TooExpensive::Recursion);
     }
 
     let st_c = states_slice[state_idx].c;
@@ -2654,7 +2658,7 @@ fn addstate_idx(
                     || !rex.reg_multi()
                     || rex.lnum == rex.nfa_endp.unwrap().se_u.pos().lnum)
             {
-                return true;
+                return Ok(());
             }
 
             let ll_idx = rex.nfa_ll_index;
@@ -2672,7 +2676,7 @@ fn addstate_idx(
                         l.t[..limit].iter().any(|t| t.state == Some(state_idx))
                     });
                     if here.is_none() || found {
-                        return true;
+                        return Ok(());
                     }
                 }
 
@@ -2681,16 +2685,17 @@ fn addstate_idx(
                 // the state there must not stop the insertion.
                 let queued = here.map_or(0..0, |listindex| listindex + 1..l.queued_end);
                 if has_state_with_pos(rex, l, state_idx, subs, pim.as_deref(), queued) {
-                    return true;
+                    return Ok(());
                 }
             }
 
             if l.n as usize == l.len {
                 let newlen = l.len * 3 / 2 + 50;
-                let newsize = newlen * size_of::<NfaThread>();
-                if ((newsize >> 10) as i64) >= opt_vars().p_mmp.get() {
-                    emsg(tr(E_PATTERN_USES_MORE_MEMORY_THAN_MAXMEMPATTERN));
-                    return false;
+                if rex
+                    .env
+                    .exceeds_maxmempattern(newlen * size_of::<NfaThread>())
+                {
+                    return Err(TooExpensive::MaxMemPattern);
                 }
                 if let Some(h) = l.expanding.take() {
                     l.t[h].subs = *subs;
@@ -2741,7 +2746,7 @@ fn addstate_idx(
                     depth,
                 );
             }
-            true
+            Ok(())
         }
     }
 }
@@ -2758,7 +2763,7 @@ fn addstate_eps(
     mut pim: Option<&mut NfaPim>,
     off_arg: i32,
     depth: i32,
-) -> bool {
+) -> Result<(), TooExpensive> {
     let off = if off_arg <= -ADDSTATE_HERE_OFFSET {
         0
     } else {
@@ -2769,8 +2774,8 @@ fn addstate_eps(
     match st_c {
         NFA_MATCH => {}
         NFA_SPLIT => {
-            if let Some(o) = st_out
-                && !addstate_idx(
+            if let Some(o) = st_out {
+                addstate_idx(
                     rex,
                     states_slice,
                     lastlist,
@@ -2780,12 +2785,10 @@ fn addstate_eps(
                     pim.as_deref_mut(),
                     off_arg,
                     depth + 1,
-                )
-            {
-                return false;
+                )?;
             }
-            if let Some(o1) = st_out1
-                && !addstate_idx(
+            if let Some(o1) = st_out1 {
+                addstate_idx(
                     rex,
                     states_slice,
                     lastlist,
@@ -2795,9 +2798,7 @@ fn addstate_eps(
                     pim,
                     off_arg,
                     depth + 1,
-                )
-            {
-                return false;
+                )?;
             }
         }
         NFA_EMPTY | NFA_NOPEN | NFA_NCLOSE => {
@@ -2862,7 +2863,7 @@ fn addstate_eps(
                 }
             }
 
-            let ok = if let Some(o) = st_out {
+            if let Some(o) = st_out {
                 addstate_idx(
                     rex,
                     states_slice,
@@ -2873,23 +2874,18 @@ fn addstate_eps(
                     pim,
                     off_arg,
                     depth + 1,
-                )
-            } else {
-                true
-            };
-            if ok {
-                let sub = if (NFA_ZOPEN..=NFA_ZOPEN9).contains(&st_c) {
-                    &mut subs.synt
-                } else {
-                    &mut subs.norm
-                };
-                if save_in_use == -1 {
-                    sub.list[subidx] = save_multipos;
-                } else {
-                    sub.in_use = save_in_use;
-                }
+                )?;
             }
-            return ok;
+            let sub = if (NFA_ZOPEN..=NFA_ZOPEN9).contains(&st_c) {
+                &mut subs.synt
+            } else {
+                &mut subs.norm
+            };
+            if save_in_use == -1 {
+                sub.list[subidx] = save_multipos;
+            } else {
+                sub.in_use = save_in_use;
+            }
         }
         c @ (NFA_MCLOSE..=NFA_MCLOSE9 | NFA_ZCLOSE..=NFA_ZCLOSE9 | NFA_ZEND) => {
             if c == NFA_MCLOSE && rex.nfa_has_zend && subs.norm.list[0].end_lnum >= 0 {
@@ -2943,7 +2939,7 @@ fn addstate_eps(
                     }
                 }
 
-                let ok = if let Some(o) = st_out {
+                if let Some(o) = st_out {
                     addstate_idx(
                         rex,
                         states_slice,
@@ -2954,25 +2950,20 @@ fn addstate_eps(
                         pim,
                         off_arg,
                         depth + 1,
-                    )
-                } else {
-                    true
-                };
-                if ok {
-                    let sub = if (NFA_ZCLOSE..=NFA_ZCLOSE9).contains(&st_c) {
-                        &mut subs.synt
-                    } else {
-                        &mut subs.norm
-                    };
-                    sub.list[subidx] = save_multipos;
-                    sub.in_use = save_in_use;
+                    )?;
                 }
-                return ok;
+                let sub = if (NFA_ZCLOSE..=NFA_ZCLOSE9).contains(&st_c) {
+                    &mut subs.synt
+                } else {
+                    &mut subs.norm
+                };
+                sub.list[subidx] = save_multipos;
+                sub.in_use = save_in_use;
             }
         }
         _ => {}
     }
-    true
+    Ok(())
 }
 
 #[inline(always)]
@@ -3000,7 +2991,7 @@ fn addstate_here(
     pim: Option<&mut NfaPim>,
     temp_subs: &mut Regsubs,
     ip: &mut i32,
-) -> bool {
+) -> Result<(), TooExpensive> {
     let tlen = l.n;
     let listidx = *ip;
     copy_sub(
@@ -3032,15 +3023,13 @@ fn addstate_here(
     );
     l.queued_end = 0;
     l.expanding = None;
-    if !added {
-        return false;
-    }
+    added?;
     if listidx + 1 == tlen {
-        return true;
+        return Ok(());
     }
     let count = l.n - tlen;
     if count == 0 {
-        return true;
+        return Ok(());
     }
     if count == 1 {
         let src_idx = (l.n - 1) as usize;
@@ -3053,10 +3042,11 @@ fn addstate_here(
         let needed = (l.n + count - 1) as usize;
         if needed >= l.len {
             let newlen = l.len * 3 / 2 + 50;
-            let newsize = newlen * size_of::<NfaThread>();
-            if ((newsize >> 10) as i64) >= opt_vars().p_mmp.get() {
-                emsg(tr(E_PATTERN_USES_MORE_MEMORY_THAN_MAXMEMPATTERN));
-                return false;
+            if rex
+                .env
+                .exceeds_maxmempattern(newlen * size_of::<NfaThread>())
+            {
+                return Err(TooExpensive::MaxMemPattern);
             }
             l.len = newlen;
         }
@@ -3074,7 +3064,7 @@ fn addstate_here(
     }
     l.n -= 1;
     *ip = listidx - 1;
-    true
+    Ok(())
 }
 
 /// Returns whether character `curc` matches the character `c` of a pattern, with `reg_ic` for
@@ -3085,15 +3075,15 @@ fn char_matches(c: i32, curc: i32, reg_ic: bool) -> bool {
 }
 
 /// Returns whether the collection `coll`, a `[]` or `[^]`, matches character `curc`, which is
-/// not NUL, with `reg_ic` for 'ignorecase' and the 'iskeyword' table `chartab`; `None` when it
-/// reaches a composing character before an item that matches.
+/// not NUL, with `reg_ic` for 'ignorecase' and the options in `env`; `None` when it reaches a
+/// composing character before an item that matches.
 #[inline(always)]
 fn collection_matches(
     states: &[NfaState],
     coll: &NfaState,
     curc: i32,
     reg_ic: bool,
-    chartab: &[u64; 4],
+    env: &MatchEnv,
 ) -> Option<bool> {
     let result_if_matched = coll.c == NFA_START_COLL;
     let mut state = coll.out;
@@ -3125,7 +3115,7 @@ fn collection_matches(
             continue;
         }
         let listed = if st.c < 0 {
-            check_char_class(st.c, curc, chartab)
+            check_char_class(st.c, curc, env)
         } else {
             char_matches(st.c, curc, reg_ic)
         };
@@ -3143,21 +3133,20 @@ fn collection_matches(
 // character pays for every test, used by the pattern or not.
 #[inline(never)]
 fn class_matches(rex: &Regexec<'_>, c: i32, curc: i32) -> bool {
-    class_test(c, curc, rex.reg_ic, &rex.reg_chartab)
+    class_test(c, curc, rex.reg_ic, &rex.env)
 }
 
-/// The test of [`class_matches`], with `reg_ic` for 'ignorecase' and the 'iskeyword' table
-/// `chartab`.
+/// The test of [`class_matches`], with `reg_ic` for 'ignorecase' and the options in `env`.
 #[inline(always)]
-fn class_test(c: i32, curc: i32, reg_ic: bool, chartab: &[u64; 4]) -> bool {
+fn class_test(c: i32, curc: i32, reg_ic: bool, env: &MatchEnv) -> bool {
     let nul = NUL as i32;
     match c {
-        NFA_IDENT => vim_is_idc(curc),
-        NFA_SIDENT => !ascii_isdigit(curc) && vim_is_idc(curc),
-        NFA_KWORD => crate::charset::vim_iswordc_tab(curc, chartab),
-        NFA_SKWORD => !ascii_isdigit(curc) && crate::charset::vim_iswordc_tab(curc, chartab),
-        NFA_FNAME => vim_isfilec(curc),
-        NFA_SFNAME => !ascii_isdigit(curc) && vim_isfilec(curc),
+        NFA_IDENT => env.is_idc(curc),
+        NFA_SIDENT => !ascii_isdigit(curc) && env.is_idc(curc),
+        NFA_KWORD => env.iswordc(curc),
+        NFA_SKWORD => !ascii_isdigit(curc) && env.iswordc(curc),
+        NFA_FNAME => env.isfilec(curc),
+        NFA_SFNAME => !ascii_isdigit(curc) && env.isfilec(curc),
         NFA_PRINT => vim_isprintc(curc),
         NFA_SPRINT => !ascii_isdigit(curc) && vim_isprintc(curc),
         NFA_WHITE => ascii_iswhite(curc),
@@ -3187,10 +3176,10 @@ fn class_test(c: i32, curc: i32, reg_ic: bool, chartab: &[u64; 4]) -> bool {
 }
 
 /// Returns whether character `c` is in the `[:name:]` class `cls` of a collection, with the
-/// 'iskeyword' table `chartab`.
+/// options in `env`.
 // Not inlined, like class_matches().
 #[inline(never)]
-fn check_char_class(cls: i32, c: i32, chartab: &[u64; 4]) -> bool {
+fn check_char_class(cls: i32, c: i32, env: &MatchEnv) -> bool {
     match cls {
         NFA_CLASS_ALNUM => {
             if (1..128).contains(&c) && (c as u8).is_ascii_alphanumeric() {
@@ -3223,7 +3212,7 @@ fn check_char_class(cls: i32, c: i32, chartab: &[u64; 4]) -> bool {
             }
         }
         NFA_CLASS_LOWER => {
-            if mb_islower(c) && c != 170 && c != 186 {
+            if env.casemap().is_lower(c) && c != 170 && c != 186 {
                 return true;
             }
         }
@@ -3243,7 +3232,7 @@ fn check_char_class(cls: i32, c: i32, chartab: &[u64; 4]) -> bool {
             }
         }
         NFA_CLASS_UPPER => {
-            if mb_isupper(c) {
+            if env.casemap().is_upper(c) {
                 return true;
             }
         }
@@ -3273,17 +3262,17 @@ fn check_char_class(cls: i32, c: i32, chartab: &[u64; 4]) -> bool {
             }
         }
         NFA_CLASS_IDENT => {
-            if vim_is_idc(c) {
+            if env.is_idc(c) {
                 return true;
             }
         }
         NFA_CLASS_KEYWORD => {
-            if crate::charset::vim_iswordc_tab(c, chartab) {
+            if env.iswordc(c) {
                 return true;
             }
         }
         NFA_CLASS_FNAME => {
-            if vim_isfilec(c) {
+            if env.isfilec(c) {
                 return true;
             }
         }
@@ -3393,7 +3382,7 @@ fn recursive_regmatch(
     m: &mut Regsubs,
     m_end: Option<&mut Lpos>,
     listids: &mut Vec<i32>,
-) -> i32 {
+) -> Result<bool, TooExpensive> {
     let save_reginput = rex.input;
     let save_reglnum = rex.lnum;
     let save_regline = rex.line.clone();
@@ -3500,7 +3489,7 @@ fn recursive_regmatch(
     rex.lnum = save_reglnum;
     rex.line = save_regline;
     rex.input = save_reginput;
-    if result != NFA_TOO_EXPENSIVE {
+    if result.is_ok() {
         rex.nfa_match = save_nfa_match;
         rex.nfa_listid = save_nfa_listid;
     }
@@ -3718,6 +3707,16 @@ fn nfa_did_time_out(rex: &mut Regexec<'_>) -> bool {
     false
 }
 
+impl Regexec<'_> {
+    /// Stops the NFA match, for the reason `why`.
+    fn nfa_give_up(&mut self, why: TooExpensive) {
+        if why == TooExpensive::MaxMemPattern {
+            self.nfa_e363 += 1;
+        }
+        self.nfa_match = Err(why);
+    }
+}
+
 fn nfa_regmatch(
     rex: &mut Regexec<'_>,
     prog: &NfaRegprog,
@@ -3725,7 +3724,7 @@ fn nfa_regmatch(
     start: Option<usize>,
     submatch: &mut Regsubs,
     m: &mut Regsubs,
-) -> i32 {
+) -> Result<bool, TooExpensive> {
     NFA_STATE.with(|nfa_s| nfa_regmatch_ctx(rex, nfa_s, prog, lastlist, start, submatch, m, None))
 }
 
@@ -3742,9 +3741,9 @@ fn nfa_regmatch_ctx(
     submatch: &mut Regsubs,
     m: &mut Regsubs,
     mut m_end: Option<&mut Lpos>,
-) -> i32 {
+) -> Result<bool, TooExpensive> {
     let Some(start_idx) = start else {
-        return 0;
+        return Ok(false);
     };
     let mut flag: usize = 0;
     let mut go_to_nextline = false;
@@ -3752,16 +3751,14 @@ fn nfa_regmatch_ctx(
     let mut listids: Vec<i32> = Vec::new();
     let toplevel = (&prog.state)[start_idx].c == NFA_MOPEN;
 
-    let gst = &input_state();
-    let reg_nobreak = rex.reg_nobreak;
-    if toplevel && !reg_nobreak {
-        fast_breakcheck();
+    if toplevel {
+        rex.breakcheck();
     }
-    if gst.got_int.get() || nfa_did_time_out(rex) {
-        return 0;
+    if rex.got_int() || nfa_did_time_out(rex) {
+        return Ok(false);
     }
 
-    rex.nfa_match = 0;
+    rex.nfa_match = Ok(false);
 
     let init_len = prog.nstate as usize + 1;
     let (mut t0, mut t1) = if let Some([b0, b1]) = nfa_s.rec_listbuf.borrow_mut().pop() {
@@ -3827,8 +3824,8 @@ fn nfa_regmatch_ctx(
             0,
         )
     };
-    if !r {
-        rex.nfa_match = NFA_TOO_EXPENSIVE;
+    if let Err(why) = r {
+        rex.nfa_give_up(why);
         return finish_nfa_regmatch(rex, nfa_s, &mut list);
     }
 
@@ -3849,7 +3846,7 @@ fn nfa_regmatch_ctx(
         flag ^= 1;
         rex.nfa_listid += 1;
         if prog.re_engine == AUTOMATIC_ENGINE as u32 && rex.nfa_listid >= NFA_MAX_STATES {
-            rex.nfa_match = NFA_TOO_EXPENSIVE;
+            rex.nfa_give_up(TooExpensive::TooManyStates);
             return finish_nfa_regmatch(rex, nfa_s, &mut list);
         }
 
@@ -3869,10 +3866,10 @@ fn nfa_regmatch_ctx(
         let mut listidx: i32 = 0;
         while listidx < thislist.n {
             loop_count = loop_count.wrapping_add(1);
-            if (loop_count & 63) == 0 && !reg_nobreak {
-                fast_breakcheck();
+            if (loop_count & 63) == 0 {
+                rex.breakcheck();
             }
-            if gst.got_int.get() {
+            if rex.got_int() {
                 break;
             }
             let check_timeout = {
@@ -3907,7 +3904,7 @@ fn nfa_regmatch_ctx(
                         listidx += 1;
                         continue;
                     }
-                    rex.nfa_match = 1;
+                    rex.nfa_match = Ok(true);
                     copy_sub(rex, &mut submatch.norm, &mut thislist.t[t_idx].subs.norm);
                     if rex.nfa_has_zsubexpr {
                         copy_sub(rex, &mut submatch.synt, &mut thislist.t[t_idx].subs.synt);
@@ -3943,7 +3940,7 @@ fn nfa_regmatch_ctx(
                             };
                         }
                     }
-                    rex.nfa_match = 1;
+                    rex.nfa_match = Ok(true);
                     if nextlist.n == 0 {
                         clen = 0;
                     }
@@ -3969,7 +3966,7 @@ fn nfa_regmatch_ctx(
                         // Match on a copy of this thread's submatches: a buffer shared between
                         // threads leaks the groups one look-around sets into the next.
                         let mut sub_m = thislist.t[t_idx].subs;
-                        let res = recursive_regmatch(
+                        let res = match recursive_regmatch(
                             rex,
                             nfa_s,
                             t_state_idx,
@@ -3980,16 +3977,18 @@ fn nfa_regmatch_ctx(
                             &mut sub_m,
                             None,
                             &mut listids,
-                        );
-                        if res == NFA_TOO_EXPENSIVE {
-                            rex.nfa_match = res;
-                            return finish_nfa_regmatch(rex, nfa_s, &mut list);
-                        }
+                        ) {
+                            Ok(res) => res,
+                            Err(why) => {
+                                rex.nfa_match = Err(why);
+                                return finish_nfa_regmatch(rex, nfa_s, &mut list);
+                            }
+                        };
                         let is_neg = st_c == NFA_START_INVISIBLE_NEG
                             || st_c == NFA_START_INVISIBLE_NEG_FIRST
                             || st_c == NFA_START_INVISIBLE_BEFORE_NEG
                             || st_c == NFA_START_INVISIBLE_BEFORE_NEG_FIRST;
-                        if (res != 0) != is_neg {
+                        if res != is_neg {
                             if !is_neg {
                                 // Continue with what the look-around matched, \zs and \ze too.
                                 thislist.t[t_idx].subs = sub_m;
@@ -4009,7 +4008,7 @@ fn nfa_regmatch_ctx(
                         } else {
                             scratch_pim.end.ptr = Some(rex.input);
                         }
-                        if !addstate_here(
+                        if let Err(why) = addstate_here(
                             rex,
                             &prog.state,
                             lastlist,
@@ -4019,7 +4018,7 @@ fn nfa_regmatch_ctx(
                             &mut temp_subs,
                             &mut listidx,
                         ) {
-                            rex.nfa_match = NFA_TOO_EXPENSIVE;
+                            rex.nfa_give_up(why);
                             return finish_nfa_regmatch(rex, nfa_s, &mut list);
                         }
                     }
@@ -4030,7 +4029,7 @@ fn nfa_regmatch_ctx(
                     // As for a look-around, match on a copy of this thread's submatches.
                     let mut sub_m = thislist.t[t_idx].subs;
                     let mut atom_end = Lpos::default();
-                    let res = recursive_regmatch(
+                    let res = match recursive_regmatch(
                         rex,
                         nfa_s,
                         t_state_idx,
@@ -4041,12 +4040,14 @@ fn nfa_regmatch_ctx(
                         &mut sub_m,
                         Some(&mut atom_end),
                         &mut listids,
-                    );
-                    if res == NFA_TOO_EXPENSIVE {
-                        rex.nfa_match = res;
-                        return finish_nfa_regmatch(rex, nfa_s, &mut list);
-                    }
-                    if res != 0 {
+                    ) {
+                        Ok(res) => res,
+                        Err(why) => {
+                            rex.nfa_match = Err(why);
+                            return finish_nfa_regmatch(rex, nfa_s, &mut list);
+                        }
+                    };
+                    if res {
                         thislist.t[t_idx].subs = sub_m;
                         let bytelen = skip_len(rex, atom_end);
                         if bytelen == 0 {
@@ -4086,7 +4087,7 @@ fn nfa_regmatch_ctx(
                 }
                 NFA_BOW => {
                     if curc != NUL as i32 {
-                        let this_class = mb_get_class_tab(rex.rest(), &rex.reg_chartab);
+                        let this_class = rex.env.class_of(rex.rest());
                         if this_class > 1 && rex.prev_class() != this_class {
                             add_here = true;
                             add_state = t_st.out;
@@ -4095,7 +4096,7 @@ fn nfa_regmatch_ctx(
                 }
                 NFA_EOW => {
                     if rex.input != 0 {
-                        let this_class = mb_get_class_tab(rex.rest(), &rex.reg_chartab);
+                        let this_class = rex.env.class_of(rex.rest());
                         let prev_class = rex.prev_class();
                         if this_class != prev_class && prev_class != 0 && prev_class != 1 {
                             add_here = true;
@@ -4140,28 +4141,24 @@ fn nfa_regmatch_ctx(
                 }
                 NFA_START_COLL | NFA_START_NEG_COLL => {
                     if curc != NUL as i32 {
-                        let matched = match collection_matches(
-                            &prog.state,
-                            t_st,
-                            curc,
-                            rex.reg_ic,
-                            &rex.reg_chartab,
-                        ) {
-                            Some(matched) => matched,
-                            None => {
-                                let t_out_st = (&prog.state)[t_st.out.unwrap()];
-                                let matched =
-                                    match_composing(rex, &prog.state, t_out_st.out, curc, clen);
-                                if matched
-                                    && let Some(end_idx) = t_out_st.out1
-                                    && (&prog.state)[end_idx].c == NFA_END_COMPOSING
-                                {
-                                    add_state = (&prog.state)[end_idx].out;
-                                    add_off = clen;
+                        let matched =
+                            match collection_matches(&prog.state, t_st, curc, rex.reg_ic, &rex.env)
+                            {
+                                Some(matched) => matched,
+                                None => {
+                                    let t_out_st = (&prog.state)[t_st.out.unwrap()];
+                                    let matched =
+                                        match_composing(rex, &prog.state, t_out_st.out, curc, clen);
+                                    if matched
+                                        && let Some(end_idx) = t_out_st.out1
+                                        && (&prog.state)[end_idx].c == NFA_END_COMPOSING
+                                    {
+                                        add_state = (&prog.state)[end_idx].out;
+                                        add_off = clen;
+                                    }
+                                    matched
                                 }
-                                matched
-                            }
-                        };
+                            };
                         if matched {
                             add_state = t_st.out1.and_then(|o1| (&prog.state)[o1].out);
                             add_off = clen;
@@ -4392,14 +4389,18 @@ fn nfa_regmatch_ctx(
                             None,
                             &mut listids,
                         );
+                        // A postponed look-around that gives up counts as matching, while
+                        // `rex.nfa_match` keeps why it gave up: the match fails unless a thread
+                        // reaches the end of the pattern after it.
+                        let matched = r != Ok(false);
 
-                        thislist.t[t_idx].pim.result = if r != 0 {
+                        thislist.t[t_idx].pim.result = if matched {
                             NFA_PIM_MATCH
                         } else {
                             NFA_PIM_NOMATCH
                         };
 
-                        if (r != 0) != is_neg {
+                        if matched != is_neg {
                             copy_sub_off(
                                 rex,
                                 &mut thislist.t[t_idx].pim.subs.norm,
@@ -4414,7 +4415,7 @@ fn nfa_regmatch_ctx(
                                 );
                             }
                         }
-                        r != 0
+                        matched
                     } else {
                         thislist.t[t_idx].pim.result == NFA_PIM_MATCH
                     };
@@ -4466,14 +4467,14 @@ fn nfa_regmatch_ctx(
                         add_off,
                         0,
                     );
-                    if add_count > 0 && r {
+                    if add_count > 0 && r.is_ok() {
                         let last_idx = (nextlist.n - 1) as usize;
                         (&mut nextlist.t)[last_idx].count = add_count;
                     }
                     r
                 };
-                if !r {
-                    rex.nfa_match = NFA_TOO_EXPENSIVE;
+                if let Err(why) = r {
+                    rex.nfa_give_up(why);
                     return finish_nfa_regmatch(rex, nfa_s, &mut list);
                 }
             }
@@ -4482,7 +4483,7 @@ fn nfa_regmatch_ctx(
         }
 
         if !goto_nextchar
-            && rex.nfa_match == 0
+            && rex.nfa_match == Ok(false)
             && ((toplevel
                 && rex.lnum == 0
                 && clen != 0
@@ -4524,7 +4525,7 @@ fn nfa_regmatch_ctx(
                     m.norm.list[0].start_col = start_col;
                     m.norm.orig_start_col = start_col;
                     let start_out = (&prog.state)[start_idx].out;
-                    if !addstate(
+                    if let Err(why) = addstate(
                         rex,
                         &prog.state,
                         lastlist,
@@ -4535,7 +4536,7 @@ fn nfa_regmatch_ctx(
                         clen,
                         0,
                     ) {
-                        rex.nfa_match = NFA_TOO_EXPENSIVE;
+                        rex.nfa_give_up(why);
                         return finish_nfa_regmatch(rex, nfa_s, &mut list);
                     }
                 }
@@ -4577,8 +4578,8 @@ fn nfa_regmatch_ctx(
                     rex.lnum = lnum;
                 }
 
-                if !r {
-                    rex.nfa_match = NFA_TOO_EXPENSIVE;
+                if let Err(why) = r {
+                    rex.nfa_give_up(why);
                     return finish_nfa_regmatch(rex, nfa_s, &mut list);
                 }
             }
@@ -4598,10 +4599,10 @@ fn nfa_regmatch_ctx(
         }
 
         loop_count = loop_count.wrapping_add(1);
-        if (loop_count & 63) == 0 && !reg_nobreak {
-            fast_breakcheck();
+        if (loop_count & 63) == 0 {
+            rex.breakcheck();
         }
-        if gst.got_int.get() {
+        if rex.got_int() {
             break;
         }
         let check_timeout = {
@@ -4626,7 +4627,11 @@ fn nfa_regmatch_ctx(
     finish_nfa_regmatch(rex, nfa_s, &mut list)
 }
 
-fn finish_nfa_regmatch(rex: &Regexec<'_>, nfa_s: &RegexpNfaState, list: &mut [NfaList; 2]) -> i32 {
+fn finish_nfa_regmatch(
+    rex: &Regexec<'_>,
+    nfa_s: &RegexpNfaState,
+    list: &mut [NfaList; 2],
+) -> Result<bool, TooExpensive> {
     if list[0].t.capacity() > 0 && list[1].t.capacity() > 0 {
         let mut rec = nfa_s.rec_listbuf.borrow_mut();
         if rec.len() < 16 {
@@ -4649,7 +4654,7 @@ fn nfa_regtry(
     col: Colnr,
     tm: Option<Proftime>,
     timed_out: Option<&mut i32>,
-) -> i32 {
+) -> Result<i32, TooExpensive> {
     let mut subs = Regsubs::new();
     let mut m = Regsubs::new();
 
@@ -4671,10 +4676,8 @@ fn nfa_regtry(
     {
         *timed_out = 1;
     }
-    if result == 0 {
-        return 0;
-    } else if result == NFA_TOO_EXPENSIVE {
-        return result;
+    if !result? {
+        return Ok(0);
     }
 
     rex.cleanup_subexpr();
@@ -4744,17 +4747,18 @@ fn nfa_regtry(
         RE_STATE.with(|s| s.re_extmatch_out.set(Some(std::rc::Rc::new(extmatch))));
     }
 
-    1 + rex.lnum
+    Ok(1 + rex.lnum)
 }
 
-/// Matches `prog` from column `startcol` of the line or string `rex` matches.
+/// Matches `prog` from column `startcol` of the line or string `rex` matches. `Err` means the
+/// match gave up, and the automatic engine has to fall back to backtracking.
 pub(super) fn nfa_regexec_both(
     prog: &NfaRegprog,
     rex: &mut Regexec<'_>,
     startcol: Colnr,
     tm: Option<Proftime>,
     timed_out: Option<&mut i32>,
-) -> i32 {
+) -> Result<i32, TooExpensive> {
     let mut retval: i32 = 0;
     let mut col = startcol;
 
@@ -4772,7 +4776,7 @@ pub(super) fn nfa_regexec_both(
 
     // A pattern anchored at the start of the line can't match further on.
     if prog.reganch && col > 0 {
-        return 0;
+        return Ok(0);
     }
 
     rex.lnum = 0;
@@ -4788,7 +4792,7 @@ pub(super) fn nfa_regexec_both(
     if rex.reg_multi() {
         let Some(line) = rex.getline(0) else {
             iemsg(tr(E_NULL));
-            return finish_nfa_regexec(rex, retval, col);
+            return Ok(finish_nfa_regexec(rex, retval, col));
         };
         rex.line = line;
     }
@@ -4796,7 +4800,7 @@ pub(super) fn nfa_regexec_both(
     // If the match must start with a known character, skip to it.
     if prog.regstart != NUL as i32 {
         if !skip_to_start(rex, prog.regstart, &mut col) {
-            return 0;
+            return Ok(0);
         }
         // With match_text the pattern is just that text: look for it, no need to run the NFA.
         if let Some(ref mt) = prog.match_text
@@ -4809,13 +4813,13 @@ pub(super) fn nfa_regexec_both(
             } else {
                 rex.rm_matchcol = col;
             }
-            return retval;
+            return Ok(retval);
         }
     }
 
     // If the start column is past the maximum column: no need to try.
     if rex.reg_maxcol > 0 && col >= rex.reg_maxcol {
-        return finish_nfa_regexec(rex, retval, col);
+        return Ok(finish_nfa_regexec(rex, retval, col));
     }
 
     let nstate_len = prog.nstate as usize;
@@ -4825,14 +4829,17 @@ pub(super) fn nfa_regexec_both(
     }
     lastlist[..nstate_len].fill([0; 2]);
 
-    retval = nfa_regtry(rex, prog, &mut lastlist[..nstate_len], col, tm, timed_out);
+    let result = nfa_regtry(rex, prog, &mut lastlist[..nstate_len], col, tm, timed_out);
     nfa_st(|st| {
         let mut b = st.lastlist_buf.borrow_mut();
         if b.capacity() < lastlist.capacity() {
             *b = lastlist;
         }
     });
-    finish_nfa_regexec(rex, retval, col)
+    for _ in 0..std::mem::take(&mut rex.nfa_e363) {
+        emsg(tr(E_PATTERN_USES_MORE_MEMORY_THAN_MAXMEMPATTERN));
+    }
+    Ok(finish_nfa_regexec(rex, result?, col))
 }
 
 fn finish_nfa_regexec(rex: &mut Regexec<'_>, retval: i32, col: Colnr) -> i32 {
@@ -4941,16 +4948,17 @@ impl NfaRegprog {
 }
 
 /// Matches `prog`, a pure single-line program, in `line` from column `col`, as in a line of a
-/// buffer whose keyword characters are `chartab`; returns the columns of the match. `Err` means
-/// the automatic engine has to fall back to backtracking.
+/// buffer, with the options in `env`; returns the columns of the match. It runs on worker
+/// threads: `Err` means the match gave up, and the line has to be matched on the main thread,
+/// which gives the errors and falls back to backtracking as a match there does.
 pub(crate) fn nfa_match_line_slice(
     prog: &NfaRegprog,
     line: &[u8],
     mut col: Colnr,
     default_ic: bool,
     maxcol: Colnr,
-    chartab: [u64; 4],
-) -> Result<Option<(Colnr, Colnr)>, ()> {
+    env: &MatchEnv,
+) -> Result<Option<(Colnr, Colnr)>, TooExpensive> {
     if prog.reganch && col > 0 {
         return Ok(None);
     }
@@ -4988,9 +4996,7 @@ pub(crate) fn nfa_match_line_slice(
         return Ok(None);
     }
 
-    let mut rex = Regexec::new(Target::Lines, RegLine::Str(line));
-    rex.reg_chartab = chartab;
-    rex.reg_nobreak = true;
+    let mut rex = Regexec::new(Target::Lines, RegLine::Str(line), *env, Interrupt::Never);
     rex.reg_maxcol = maxcol;
     rex.reg_ic = reg_ic;
     rex.reg_icombine = reg_icombine;
@@ -5031,10 +5037,10 @@ pub(crate) fn nfa_match_line_slice(
                 *b = lastlist;
             }
         }
-        if result == NFA_TOO_EXPENSIVE && prog.re_engine == AUTOMATIC_ENGINE as u32 {
-            return Err(());
+        if rex.nfa_e363 > 0 {
+            return Err(TooExpensive::MaxMemPattern);
         }
-        if result <= 0 {
+        if !result? {
             return Ok(None);
         }
 

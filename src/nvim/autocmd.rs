@@ -130,8 +130,10 @@ impl AutocmdGlobalState {
 }
 
 thread_local! {
-    static AUTOCMD_GLOBAL_STATE: &'static AutocmdGlobalState =
-        Box::leak(Box::new(AutocmdGlobalState::new()));
+    static AUTOCMD_GLOBAL_STATE: &'static AutocmdGlobalState = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(AutocmdGlobalState::new()))
+    };
 }
 
 #[inline(always)]

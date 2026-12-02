@@ -24,8 +24,9 @@ use crate::globals::*;
 use crate::insexpand::{ins_compl_add_infercase, ins_compl_check_keys, ins_compl_interrupted};
 use crate::log::logmsg;
 use crate::mbyte::{
-    mb_charlen, mb_cptr2char_adv, mb_get_class, mb_islower, mb_isupper, mb_stricmp, mb_strnicmp,
-    mb_toupper, utf_char2bytes, utf_class, utf_fold, utf_ptr2char, utfc_ptr2len, utfc_slice2len,
+    CaseMap, mb_charlen, mb_cptr2char_adv, mb_get_class, mb_islower, mb_isupper, mb_stricmp,
+    mb_strnicmp, mb_toupper, utf_char2bytes, utf_class, utf_fold, utf_ptr2char, utfc_ptr2len,
+    utfc_slice2len,
 };
 use crate::memline::{
     ml_append, ml_close, ml_delete, ml_get_buf, ml_get_buf_len, ml_open, ml_open_file, ml_replace,
@@ -224,42 +225,121 @@ thread_local! {
 
 #[inline]
 pub(crate) fn with_spell_priv<R>(f: impl FnOnce(&SpellPrivateState) -> R) -> R {
+    crate::parallel::debug_assert_editor_thread();
     SPELL_PRIV_STATE.with(f)
 }
 
 #[inline]
 pub(crate) fn with_spell_ext<R>(f: impl FnOnce(&SpellExtState) -> R) -> R {
+    crate::parallel::debug_assert_editor_thread();
     SPELL_EXT_STATE.with(f)
 }
-#[inline]
-pub fn spell_isupper(c: i32) -> bool {
-    if c >= 128 {
-        mb_isupper(c)
-    } else if c >= 0 {
-        SPELL_PRIV_STATE.with(|s| s.spelltab.get()).st_isu[c as usize]
-    } else {
-        false
+
+/// How spelling changes the case of a character: with the spell files' tables below 128 and
+/// with 'casemap' above. A value captured on the main thread changes case on a worker thread as
+/// the main thread does.
+pub(crate) struct SpellCase {
+    tab: Spelltab,
+    casemap: CaseMap,
+}
+
+impl SpellCase {
+    /// The current spell tables and 'casemap'.
+    pub(crate) fn current() -> Self {
+        Self {
+            tab: with_spell_priv(|s| s.spelltab.get()),
+            casemap: CaseMap::current(),
+        }
+    }
+
+    pub(crate) fn is_upper(&self, c: i32) -> bool {
+        if c >= 128 {
+            self.casemap.is_upper(c)
+        } else if c >= 0 {
+            self.tab.st_isu[c as usize]
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn to_fold(&self, c: i32) -> i32 {
+        if c >= 128 {
+            utf_fold(c)
+        } else if c >= 0 {
+            i32::from(self.tab.st_fold[c as usize])
+        } else {
+            c
+        }
+    }
+
+    pub(crate) fn to_upper(&self, c: i32) -> i32 {
+        if c >= 128 {
+            self.casemap.to_upper(c)
+        } else if c >= 0 {
+            i32::from(self.tab.st_upper[c as usize])
+        } else {
+            c
+        }
+    }
+
+    /// Copies `word` to `wcopy` with its first character upper-cased or case-folded.
+    pub(crate) fn onecap_copy(&self, word: &[u8], wcopy: &mut [u8], upper: bool) {
+        let mut rem = crate::memory::bytes_until_nul(word);
+        let mut c = mb_cptr2char_adv(&mut rem);
+        c = if upper {
+            self.to_upper(c)
+        } else {
+            self.to_fold(c)
+        };
+        let l = utf_char2bytes(c, wcopy) as usize;
+        let cap = wcopy.len().min(MAXWLEN);
+        crate::memory::copy_bytes_to_c_buf(&mut wcopy[l..cap], rem);
+    }
+
+    /// Copies `word` to `out` in upper case.
+    pub(crate) fn allcap_copy(&self, word: &[u8], out: &mut [u8]) {
+        let max_len = out.len().min(MAXWLEN);
+        let mut pos: usize = 0;
+        let mut rem = crate::memory::bytes_until_nul(word);
+        while !rem.is_empty() {
+            let mut c = mb_cptr2char_adv(&mut rem);
+            if c == 0xdf {
+                c = b'S' as i32;
+                if pos >= max_len - 1 {
+                    break;
+                }
+                out[pos] = c as u8;
+                pos += 1;
+            } else {
+                c = self.to_upper(c);
+            }
+            if pos + MB_MAXBYTES > max_len {
+                break;
+            }
+            pos += utf_char2bytes(c, &mut out[pos..]) as usize;
+        }
+        out[pos] = 0;
+    }
+
+    /// Copies case-folded `fword` to `cword` in the case `flags` gives.
+    pub(crate) fn make_case_word(&self, fword: &[u8], cword: &mut [u8], flags: i32) {
+        if (flags & WF_ALLCAP) != 0 {
+            self.allcap_copy(fword, cword);
+        } else if (flags & WF_ONECAP) != 0 {
+            self.onecap_copy(fword, cword, true);
+        } else {
+            crate::memory::copy_bytes_to_c_buf(cword, fword);
+        }
     }
 }
+
 #[inline]
-pub fn spell_tofold(c: i32) -> i32 {
-    if c >= 128 {
-        utf_fold(c)
-    } else if c >= 0 {
-        SPELL_PRIV_STATE.with(|s| s.spelltab.get()).st_fold[c as usize] as i32
-    } else {
-        c
-    }
+pub fn spell_isupper(c: i32) -> bool {
+    SpellCase::current().is_upper(c)
 }
 #[inline]
 pub fn spell_toupper(c: i32) -> i32 {
-    if c >= 128 {
-        mb_toupper(c)
-    } else if c >= 0 {
-        SPELL_PRIV_STATE.with(|s| s.spelltab.get()).st_upper[c as usize] as i32
-    } else {
-        c
-    }
+    SpellCase::current().to_upper(c)
 }
 /// Main spell-checking function.
 pub fn spell_check(
@@ -413,11 +493,11 @@ pub fn spell_check(
     }
     mi.mi_end
 }
-fn get_char_type(c: i32) -> i32 {
+fn get_char_type(case: &SpellCase, c: i32) -> i32 {
     if ascii_isdigit(c) {
         return CHAR_DIGIT;
     }
-    if spell_isupper(c) {
+    if case.is_upper(c) {
         return CHAR_UPPER;
     }
     CHAR_OTHER
@@ -428,14 +508,15 @@ fn advance_camelcase_word(str_bytes: &[u8], wp: &WinInfoInfo, is_camel_case: &mu
     if bytes.is_empty() {
         return 0;
     }
+    let case = SpellCase::current();
     let mut end = 0;
     let mut c = crate::mbyte::utf_slice2char(&bytes[end..]);
     end += utfc_slice2len(&bytes[end..]).max(1).min(bytes.len() - end);
     let mut last_last_type: i32 = -1;
-    let mut last_type = get_char_type(c);
+    let mut last_type = get_char_type(&case, c);
     while end < bytes.len() && spell_iswordp(&bytes[end..], wp) {
         c = crate::mbyte::utf_slice2char(&bytes[end..]);
-        let this_type = get_char_type(c);
+        let this_type = get_char_type(&case, c);
         if last_last_type == CHAR_UPPER && last_type == CHAR_UPPER && this_type == CHAR_OTHER {
             *is_camel_case = true;
             crate::mbyte::mb_idx_back(bytes, &mut end);
@@ -1586,10 +1667,10 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
         br_buf_free_count: 0,
     };
     set_bufref(&mut bufref, wp.w_buffer.get().opt());
-    if SPELL_PRIV_STATE.with(|s| s.parse_spelllang_recursive.get()) {
+    if with_spell_priv(|s| s.parse_spelllang_recursive.get()) {
         return None;
     }
-    SPELL_PRIV_STATE.with(|s| s.parse_spelllang_recursive.set(true));
+    with_spell_priv(|s| s.parse_spelllang_recursive.set(true));
     let mut ga: Vec<Langp> = Vec::with_capacity(2);
     clear_midword(wp);
     let w_s = wp.w_s_ptr();
@@ -1892,7 +1973,7 @@ pub fn parse_spelllang(wp: &WinInfoInfo) -> Option<&'static std::ffi::CStr> {
         *w_s.b_langp.borrow_mut() = ga;
         redraw_later(Some(wp), UPD_NOT_VALID);
     }
-    SPELL_PRIV_STATE.with(|s| s.parse_spelllang_recursive.set(false));
+    with_spell_priv(|s| s.parse_spelllang_recursive.set(false));
     ret_msg
 }
 fn clear_midword(wp: &WinInfoInfo) {
@@ -1949,14 +2030,15 @@ pub fn captype(word: &[u8]) -> i32 {
     if rem.is_empty() {
         return 0;
     }
+    let case = SpellCase::current();
     let mut c = mb_cptr2char_adv(&mut rem);
-    let mut allcap = spell_isupper(c);
+    let mut allcap = case.is_upper(c);
     let firstcap = allcap;
     let mut past_second = false;
     while !rem.is_empty() {
         if spell_iswordp_nmw_slice(rem, &curwin()) {
             c = crate::mbyte::utf_slice2char(rem);
-            if !spell_isupper(c) {
+            if !case.is_upper(c) {
                 if past_second && allcap {
                     return WF_KEEPCAP;
                 }
@@ -2050,7 +2132,7 @@ pub fn clear_spell_chartab(sp: &mut Spelltab) {
     }
 }
 pub fn init_spell_chartab() {
-    SPELL_PRIV_STATE.with(|st| {
+    with_spell_priv(|st| {
         st.did_set_spelltab.set(false);
         let mut tab = st.spelltab.get();
         clear_spell_chartab(&mut tab);
@@ -2101,7 +2183,7 @@ pub fn spell_iswordp_slice(bytes: &[u8], wp: &WinInfoInfo) -> bool {
     if c > 255 {
         return spell_mb_isword_class(mb_get_class(s_bytes), wp);
     }
-    c >= 0 && SPELL_PRIV_STATE.with(|s| s.spelltab.get()).st_isw[c as usize]
+    c >= 0 && with_spell_priv(|s| s.spelltab.get()).st_isw[c as usize]
 }
 pub fn spell_iswordp_nmw(bytes: &[u8], wp: &WinInfoInfo) -> bool {
     spell_iswordp_nmw_slice(bytes, wp)
@@ -2115,7 +2197,7 @@ pub fn spell_iswordp_nmw_slice(bytes: &[u8], wp: &WinInfoInfo) -> bool {
     if c > 255 {
         return spell_mb_isword_class(mb_get_class(p_bytes), wp);
     }
-    c >= 0 && SPELL_PRIV_STATE.with(|s| s.spelltab.get()).st_isw[c as usize]
+    c >= 0 && with_spell_priv(|s| s.spelltab.get()).st_isw[c as usize]
 }
 fn spell_mb_isword_class(cl: i32, wp: &WinInfoInfo) -> bool {
     let w_s = wp.w_s_ptr();
@@ -2139,7 +2221,7 @@ fn spell_iswordp_w(p: &[i32], wp: &WinInfoInfo) -> bool {
     if cs > 255 {
         return spell_mb_isword_class(utf_class(cs), wp);
     }
-    cs >= 0 && SPELL_PRIV_STATE.with(|s| s.spelltab.get()).st_isw[cs as usize]
+    cs >= 0 && with_spell_priv(|s| s.spelltab.get()).st_isw[cs as usize]
 }
 pub fn spell_casefold(wp: &WinInfoInfo, str_: &[u8], out: &mut [u8]) -> bool {
     let slice = crate::memory::bytes_until_nul(str_);
@@ -2150,6 +2232,7 @@ pub fn spell_casefold(wp: &WinInfoInfo, str_: &[u8], out: &mut [u8]) -> bool {
         }
         return false;
     }
+    let case = SpellCase::current();
     let mut outi: usize = 0;
     let mut rem = slice;
     while !rem.is_empty() {
@@ -2165,7 +2248,7 @@ pub fn spell_casefold(wp: &WinInfoInfo, str_: &[u8], out: &mut [u8]) -> bool {
                 c = 0x03c3;
             }
         } else {
-            c = spell_tofold(c);
+            c = case.to_fold(c);
         }
         outi += utf_char2bytes(c, &mut out[outi..]) as usize;
     }
@@ -2312,39 +2395,7 @@ pub fn ex_spellrepall(_eap: &mut Exarg) {
     }
 }
 pub fn onecap_copy(word: &[u8], wcopy: &mut [u8], upper: bool) {
-    let mut rem = crate::memory::bytes_until_nul(word);
-    let mut c = mb_cptr2char_adv(&mut rem);
-    c = if upper {
-        spell_toupper(c)
-    } else {
-        spell_tofold(c)
-    };
-    let l = utf_char2bytes(c, wcopy) as usize;
-    let cap = wcopy.len().min(MAXWLEN);
-    crate::memory::copy_bytes_to_c_buf(&mut wcopy[l..cap], rem);
-}
-pub fn allcap_copy(word: &[u8], out: &mut [u8]) {
-    let max_len = out.len().min(MAXWLEN);
-    let mut pos: usize = 0;
-    let mut rem = crate::memory::bytes_until_nul(word);
-    while !rem.is_empty() {
-        let mut c = mb_cptr2char_adv(&mut rem);
-        if c == 0xdf {
-            c = b'S' as i32;
-            if pos >= max_len - 1 {
-                break;
-            }
-            out[pos] = c as u8;
-            pos += 1;
-        } else {
-            c = spell_toupper(c);
-        }
-        if pos + MB_MAXBYTES > max_len {
-            break;
-        }
-        pos += utf_char2bytes(c, &mut out[pos..]) as usize;
-    }
-    out[pos] = 0;
+    SpellCase::current().onecap_copy(word, wcopy, upper);
 }
 pub fn nofold_len(fword: &[u8], flen: i32, word: &[u8]) -> i32 {
     let fword_bytes = crate::memory::bytes_until_nul(fword);
@@ -2366,13 +2417,7 @@ pub fn nofold_len(fword: &[u8], flen: i32, word: &[u8]) -> i32 {
     (word_bytes.len() - w_rem.len()) as i32
 }
 pub fn make_case_word(fword: &[u8], cword: &mut [u8], flags: i32) {
-    if (flags & WF_ALLCAP) != 0 {
-        allcap_copy(fword, cword);
-    } else if (flags & WF_ONECAP) != 0 {
-        onecap_copy(fword, cword, true);
-    } else {
-        crate::memory::copy_bytes_to_c_buf(cword, fword);
-    }
+    SpellCase::current().make_case_word(fword, cword, flags);
 }
 pub fn eval_soundfold(word: &std::ffi::CStr) -> std::ffi::CString {
     let w_s = curwin().w_s_ptr();
@@ -3112,7 +3157,7 @@ pub fn spell_word_start(startcol: i32) -> i32 {
     col
 }
 pub fn spell_expand_check_cap(col: Colnr) {
-    SPELL_PRIV_STATE.with(|s| {
+    with_spell_priv(|s| {
         s.spell_expand_need_cap
             .set(check_need_cap(&curwin(), curwin().w_cursor.get().lnum, col))
     });
@@ -3121,7 +3166,7 @@ pub fn expand_spelling(_lnum: Linenr, pat: &std::ffi::CStr, matches: &mut Vec<st
     *matches = spell_suggest_list(
         pat,
         100,
-        SPELL_PRIV_STATE.with(|s| s.spell_expand_need_cap.get()),
+        with_spell_priv(|s| s.spell_expand_need_cap.get()),
         true,
     );
 }

@@ -2,6 +2,8 @@
 
 //! Backtracking regular expression engine (`src/nvim/regexp.c`).
 
+use crate::charset::{vim_is_idc, vim_isfilec};
+use crate::mbyte::{mb_islower, mb_isupper};
 use crate::message::semsg;
 use std::mem::size_of;
 
@@ -410,30 +412,31 @@ fn star_next_literal(rex: &Regexec<'_>, prog: &[u8], next: Option<usize>) -> (i3
         return (NUL as i32, NUL as i32, 0);
     };
     let nb = i32::from(prog[operand_idx(next_idx)]);
+    let casemap = rex.env.casemap();
     if !rex.reg_ic {
         (nb, nb, 0)
     } else if nb < 0x80 {
-        let other = if mb_isupper(nb) {
-            mb_tolower(nb)
+        let other = if casemap.is_upper(nb) {
+            casemap.to_lower(nb)
         } else {
-            mb_toupper(nb)
+            casemap.to_upper(nb)
         };
         (nb, other, utf_fold(nb))
     } else {
-        star_next_multibyte(&prog[operand_idx(next_idx)..])
+        star_next_multibyte(&prog[operand_idx(next_idx)..], casemap)
     }
 }
 
 /// [`star_next_literal`] for a literal that starts with a multibyte character, with 'ignorecase'.
 #[inline(never)]
-fn star_next_multibyte(opnd: &[u8]) -> (i32, i32, i32) {
+fn star_next_multibyte(opnd: &[u8], casemap: CaseMap) -> (i32, i32, i32) {
     let fold = utf_fold(crate::mbyte::utf_slice2char(opnd));
     // The character matches an ASCII one only by folding to it; -1 matches no byte.
     if fold < 0x80 {
-        let other = if mb_isupper(fold) {
-            mb_tolower(fold)
+        let other = if casemap.is_upper(fold) {
+            casemap.to_lower(fold)
         } else {
-            mb_toupper(fold)
+            casemap.to_upper(fold)
         };
         (fold, other, fold)
     } else {
@@ -2697,13 +2700,7 @@ fn folded_letter_len(rex: &Regexec<'_>, letter: u8, rest: &[u8]) -> Option<usize
 /// Matches the simple item at `p` at most `maxcount` times from the current position, and
 /// moves the position past what it matched; returns how many times it matched.
 #[inline(always)]
-fn regrepeat(
-    rex: &mut Regexec<'_>,
-    gst: &crate::input::InputGlobalState,
-    prog: &[u8],
-    p: usize,
-    maxcount: i64,
-) -> i32 {
+fn regrepeat(rex: &mut Regexec<'_>, prog: &[u8], p: usize, maxcount: i64) -> i32 {
     let mut count: i64 = 0;
     let mut scan = rex.input;
     let op = op_fn(prog, Some(p));
@@ -2719,7 +2716,7 @@ fn regrepeat(
                 }
                 rex.nextline();
                 scan = rex.input;
-                if gst.got_int.get() {
+                if rex.got_int() {
                     break;
                 }
                 count += 1;
@@ -2762,7 +2759,7 @@ fn regrepeat(
                 count += 1;
                 rex.nextline();
                 scan = rex.input;
-                if gst.got_int.get() {
+                if rex.got_int() {
                     break;
                 }
             }
@@ -2774,9 +2771,9 @@ fn regrepeat(
                 let b0 = rest.first().copied().unwrap_or(NUL);
                 let c = utf_ptr2char(rest);
                 let in_class = match base_op {
-                    IDENT | SIDENT => vim_is_idc(c),
+                    IDENT | SIDENT => rex.env.is_idc(c),
                     KWORD | SKWORD => rex.iswordc(c),
-                    _ => vim_isfilec(c),
+                    _ => rex.env.isfilec(c),
                 };
                 if in_class && (testval || !ascii_isdigit(i32::from(b0))) {
                     scan += utfc_ptr2len(rest) as usize;
@@ -2786,7 +2783,7 @@ fn regrepeat(
                     }
                     rex.nextline();
                     scan = rex.input;
-                    if gst.got_int.get() {
+                    if rex.got_int() {
                         break;
                     }
                 } else if rex.reg_line_lbr && b0 == b'\n' && with_nl(op) {
@@ -2807,7 +2804,7 @@ fn regrepeat(
                     }
                     rex.nextline();
                     scan = rex.input;
-                    if gst.got_int.get() {
+                    if rex.got_int() {
                         break;
                     }
                     count += 1;
@@ -2827,8 +2824,9 @@ fn regrepeat(
             // A multi-byte character uses MULTIBYTECODE, so this is one byte.
             let line = rex.line();
             if rex.reg_ic {
-                let cu = mb_toupper(i32::from(opnd[0]));
-                let cl = mb_tolower(i32::from(opnd[0]));
+                let casemap = rex.env.casemap();
+                let cu = casemap.to_upper(i32::from(opnd[0]));
+                let cl = casemap.to_lower(i32::from(opnd[0]));
                 while count < maxcount {
                     match line.get(scan) {
                         Some(&b) if i32::from(b) == cu || i32::from(b) == cl => scan += 1,
@@ -2872,7 +2870,7 @@ fn regrepeat(
                     }
                     rex.nextline();
                     scan = rex.input;
-                    if gst.got_int.get() {
+                    if rex.got_int() {
                         break;
                     }
                     count += 1;
@@ -2913,7 +2911,7 @@ fn regrepeat(
                     rex.nextline();
                 }
                 scan = rex.input;
-                if gst.got_int.get() {
+                if rex.got_int() {
                     break;
                 }
             }
@@ -3277,8 +3275,6 @@ fn regmatch_inner(
     regstack: &mut BtRegStack,
 ) -> bool {
     {
-        let gst = &input_state();
-        let reg_nobreak = rex.reg_nobreak;
         let mut scan = *scan_ref;
         let mut status: RegAction;
         let mut tm_count: i32 = 0;
@@ -3288,8 +3284,8 @@ fn regmatch_inner(
 
         loop {
             break_tick = break_tick.wrapping_add(1);
-            if (break_tick & 63) == 0 && !reg_nobreak {
-                fast_breakcheck();
+            if (break_tick & 63) == 0 {
+                rex.breakcheck();
             }
 
             loop {
@@ -3297,7 +3293,7 @@ fn regmatch_inner(
                     status = RegAction::Fail;
                     break;
                 };
-                if gst.got_int.get() {
+                if rex.got_int() {
                     status = RegAction::Fail;
                     break;
                 }
@@ -3462,7 +3458,7 @@ fn regmatch_inner(
                             if c == NUL as i32 {
                                 status = RegAction::NoMatch;
                             } else {
-                                let this_class = mb_get_class_tab(rex.rest(), &rex.reg_chartab);
+                                let this_class = rex.env.class_of(rex.rest());
                                 if this_class <= 1 || rex.prev_class() == this_class {
                                     status = RegAction::NoMatch;
                                 }
@@ -3472,7 +3468,7 @@ fn regmatch_inner(
                             if rex.input == 0 {
                                 status = RegAction::NoMatch;
                             } else {
-                                let this_class = mb_get_class_tab(rex.rest(), &rex.reg_chartab);
+                                let this_class = rex.env.class_of(rex.rest());
                                 let prev_class = rex.prev_class();
                                 if this_class == prev_class || prev_class == 0 || prev_class == 1 {
                                     status = RegAction::NoMatch;
@@ -3487,44 +3483,42 @@ fn regmatch_inner(
                             }
                         }
                         IDENT => {
-                            if !vim_is_idc(c) {
+                            if !rex.env.is_idc(c) {
                                 status = RegAction::NoMatch;
                             } else {
                                 advance_reginput(rex);
                             }
                         }
                         SIDENT => {
-                            if ascii_isdigit(b0 as i32) || !vim_is_idc(c) {
+                            if ascii_isdigit(b0 as i32) || !rex.env.is_idc(c) {
                                 status = RegAction::NoMatch;
                             } else {
                                 advance_reginput(rex);
                             }
                         }
                         KWORD => {
-                            if !crate::charset::vim_iswordc_tab(c, &rex.reg_chartab) {
+                            if !rex.iswordc(c) {
                                 status = RegAction::NoMatch;
                             } else {
                                 advance_reginput(rex);
                             }
                         }
                         SKWORD => {
-                            if ascii_isdigit(b0 as i32)
-                                || !crate::charset::vim_iswordc_tab(c, &rex.reg_chartab)
-                            {
+                            if ascii_isdigit(b0 as i32) || !rex.iswordc(c) {
                                 status = RegAction::NoMatch;
                             } else {
                                 advance_reginput(rex);
                             }
                         }
                         FNAME => {
-                            if !vim_isfilec(c) {
+                            if !rex.env.isfilec(c) {
                                 status = RegAction::NoMatch;
                             } else {
                                 advance_reginput(rex);
                             }
                         }
                         SFNAME => {
-                            if ascii_isdigit(b0 as i32) || !vim_isfilec(c) {
+                            if ascii_isdigit(b0 as i32) || !rex.env.isfilec(c) {
                                 status = RegAction::NoMatch;
                             } else {
                                 advance_reginput(rex);
@@ -3909,8 +3903,8 @@ fn regmatch_inner(
                             };
 
                             let count =
-                                i64::from(regrepeat(rex, gst, prog, operand_idx(scan_idx), maxval));
-                            if gst.got_int.get() {
+                                i64::from(regrepeat(rex, prog, operand_idx(scan_idx), maxval));
+                            if rex.got_int() {
                                 status = RegAction::Fail;
                                 break;
                             }
@@ -4208,7 +4202,6 @@ fn regmatch_inner(
                                         if rst.count == rst.minval
                                             || regrepeat(
                                                 rex,
-                                                gst,
                                                 prog,
                                                 operand_idx(rs_scan.unwrap()),
                                                 1,
@@ -4218,7 +4211,7 @@ fn regmatch_inner(
                                         }
                                         rst.count += 1;
                                     }
-                                    if gst.got_int.get() {
+                                    if rex.got_int() {
                                         break;
                                     }
                                 } else {
@@ -4418,25 +4411,25 @@ pub(super) fn bt_regexec_both(
     let mut regstack = BT_REGSTACK
         .with(|c| c.borrow_mut().take())
         .unwrap_or_else(|| Box::new(BtRegStack::new()));
-    regstack.max_bytes = (opt_vars().p_mmp.get().max(1) as usize) << 10;
+    regstack.max_bytes = (rex.env.maxmempattern().max(1) as usize) << 10;
 
     if prog.reganch != 0 {
         // An anchored match needs to be tried only once.
         let c = utf_ptr2char(rex.line_from(col as usize));
+        let casemap = rex.env.casemap();
         if prog.regstart == NUL as i32
             || prog.regstart == c
             || (rex.reg_ic
                 && (utf_fold(prog.regstart) == utf_fold(c)
                     || (c < 255
                         && prog.regstart < 255
-                        && mb_tolower(prog.regstart) == mb_tolower(c))))
+                        && casemap.to_lower(prog.regstart) == casemap.to_lower(c))))
         {
             retval = regtry(rex, prog, col, tm, timed_out.as_deref_mut(), &mut regstack);
         }
     } else {
-        let gst = &input_state();
         let mut tm_count: i32 = 0;
-        while !gst.got_int.get() {
+        while !rex.got_int() {
             if prog.regstart != NUL as i32 {
                 // Skip to the character the match must start with.
                 let Some(found_off) = rex.cstrchr(rex.line_from(col as usize), prog.regstart)
@@ -4576,7 +4569,12 @@ mod tests {
     /// the first change to each thing that its operand made.
     #[test]
     fn keeps_the_first_loop_changes_of_a_matched_atomic_group() {
-        let mut rex = Regexec::new(Target::Str, RegLine::Str(b"abcd"));
+        let mut rex = Regexec::new(
+            Target::Str,
+            RegLine::Str(b"abcd"),
+            MatchEnv::new([0; 4]),
+            Interrupt::Never,
+        );
         let mut loops = LoopState::new();
         assert!(loops.pass(&rex, 10));
         loops.set_count(&mut rex, 0, 3);

@@ -3,7 +3,7 @@
 
 use crate::buffer::FileBuf;
 pub(super) use crate::charset::{ascii_isdigit, ascii_iswhite, ascii_isxdigit};
-use crate::charset::{getdigits_int, hex2nr, vim_is_idc, vim_isfilec, vim_isprintc};
+use crate::charset::{getdigits_int, hex2nr, vim_isprintc};
 use crate::cursor::{Colnr, Linenr, Lpos, lt};
 use crate::errors::*;
 use crate::eval::eval_to_string;
@@ -16,9 +16,9 @@ use crate::globals::*;
 use crate::keycodes::{BS, CAR, ESC, K_SPECIAL, NL, NUL, TAB};
 use crate::mark::mark_get;
 use crate::mbyte::{
-    GraphemeState, mb_get_class_tab, mb_islower, mb_isupper, mb_ptr2char_adv, mb_strnicmp,
-    mb_tolower, mb_toupper, utf_char2bytes, utf_char2len, utf_composinglike, utf_fold,
-    utf_iscomposing_legacy, utf_ptr2char, utf_ptr2len, utf_strnicmp, utfc_ptr2len,
+    CaseMap, GraphemeState, mb_get_class_tab, mb_ptr2char_adv, mb_strnicmp, mb_tolower, mb_toupper,
+    utf_char2bytes, utf_char2len, utf_composinglike, utf_fold, utf_iscomposing_legacy,
+    utf_ptr2char, utf_ptr2len, utf_strnicmp, utfc_ptr2len,
 };
 use crate::memline::ml_get_buf_len;
 use crate::message::{emsg, iemsg, internal_error, msg_puts, semsg, verbose_enter, verbose_leave};
@@ -73,7 +73,17 @@ pub(super) const K_MARK_BUF_LOCAL: i32 = 0;
 pub(super) const K_CPO_LITERAL: i32 = b'l' as i32;
 
 pub(super) const NFA_MAX_STATES: i32 = 100000;
-pub(super) const NFA_TOO_EXPENSIVE: i32 = -1;
+
+/// Why the NFA engine gave up on a match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TooExpensive {
+    /// Adding the states that follow a state recursed too deep.
+    Recursion,
+    /// A list of threads would use more memory than 'maxmempattern'.
+    MaxMemPattern,
+    /// The automatic engine read `NFA_MAX_STATES` positions.
+    TooManyStates,
+}
 
 pub(super) const AUTOMATIC_ENGINE: i32 = 0;
 pub(super) const BACKTRACKING_ENGINE: i32 = 1;
@@ -930,6 +940,118 @@ impl Default for ParseState {
     }
 }
 
+/// The options a match reads: the character tables of 'iskeyword', 'isident' and 'isfname',
+/// 'casemap' and 'maxmempattern'. A value captured on the main thread lets a worker thread
+/// match as the main thread does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MatchEnv {
+    iskeyword: [u64; 4],
+    isident: [u64; 4],
+    isfname: [u64; 4],
+    casemap: CaseMap,
+    maxmempattern: OptInt,
+}
+
+impl MatchEnv {
+    /// The current options, with `iskeyword` the 'iskeyword' table of the buffer matched in.
+    pub(crate) fn new(iskeyword: [u64; 4]) -> Self {
+        let (isfname, isident) = crate::charset::get_global_chartabs();
+        Self {
+            iskeyword,
+            isident,
+            isfname,
+            casemap: CaseMap::current(),
+            maxmempattern: opt_vars().p_mmp.get(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn iswordc(&self, c: i32) -> bool {
+        crate::charset::vim_iswordc_tab(c, &self.iskeyword)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_idc(&self, c: i32) -> bool {
+        crate::charset::vim_is_idc_tab(c, &self.isident)
+    }
+
+    #[inline(always)]
+    pub(super) fn isfilec(&self, c: i32) -> bool {
+        crate::charset::vim_isfilec_tab(c, &self.isfname)
+    }
+
+    /// The class of the character at the start of `p`, as `mb_get_class_tab()` gives it.
+    #[inline(always)]
+    pub(super) fn class_of(&self, p: &[u8]) -> i32 {
+        mb_get_class_tab(p, &self.iskeyword)
+    }
+
+    #[inline(always)]
+    pub(super) fn casemap(&self) -> CaseMap {
+        self.casemap
+    }
+
+    /// Whether a list of `bytes` bytes uses more memory than 'maxmempattern' allows.
+    #[inline(always)]
+    pub(super) fn exceeds_maxmempattern(&self, bytes: usize) -> bool {
+        i64::try_from(bytes >> 10).unwrap_or(i64::MAX) >= self.maxmempattern
+    }
+
+    /// 'maxmempattern', in KiB.
+    #[inline(always)]
+    pub(super) fn maxmempattern(&self) -> OptInt {
+        self.maxmempattern
+    }
+}
+
+/// How a match notices CTRL-C.
+#[derive(Clone, Copy)]
+pub(super) enum Interrupt {
+    /// Checks for typed keys now and then, and stops once `got_int` is set.
+    Poll(&'static std::cell::Cell<bool>),
+    /// Stops once `got_int` is set, without checking for typed keys (`RE_NOBREAK`).
+    NoPoll(&'static std::cell::Cell<bool>),
+    /// Runs to the end: a match on a worker thread, which cannot read typed keys.
+    Never,
+}
+
+impl Interrupt {
+    /// For a match on the main thread of a program compiled with `re_flags`.
+    pub(super) fn new(re_flags: u32) -> Self {
+        let got_int = &input_state().got_int;
+        if (re_flags & RE_NOBREAK as u32) != 0 {
+            Self::NoPoll(got_int)
+        } else {
+            Self::Poll(got_int)
+        }
+    }
+
+    /// The same, without checking for typed keys.
+    #[cfg(debug_assertions)]
+    pub(super) fn without_polling(self) -> Self {
+        match self {
+            Self::Poll(got_int) => Self::NoPoll(got_int),
+            other => other,
+        }
+    }
+
+    /// Checks for typed keys, which can set `got_int`.
+    #[inline(always)]
+    pub(super) fn poll(self) {
+        if let Self::Poll(_) = self {
+            fast_breakcheck();
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn got_int(self) -> bool {
+        match self {
+            Self::Poll(got_int) | Self::NoPoll(got_int) => got_int.get(),
+            Self::Never => false,
+        }
+    }
+}
+
 /// What a match reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
@@ -952,7 +1074,7 @@ pub(super) struct Regexec<'a> {
     reg_win: crate::globals::WinPtr,
     reg_win_cursor: Option<crate::cursor::CursorPos>,
     reg_buf: crate::globals::BufPtr,
-    reg_chartab: [u64; 4],
+    env: MatchEnv,
     reg_firstlnum: Linenr,
     reg_maxline: Linenr,
     reg_line_lbr: bool,
@@ -964,7 +1086,7 @@ pub(super) struct Regexec<'a> {
     need_clear_zsubexpr: bool,
     reg_ic: bool,
     reg_icombine: bool,
-    reg_nobreak: bool,
+    interrupt: Interrupt,
     reg_maxcol: Colnr,
     reg_startzp: [Option<usize>; NSUBEXP],
     reg_endzp: [Option<usize>; NSUBEXP],
@@ -984,14 +1106,23 @@ pub(super) struct Regexec<'a> {
     nfa_has_zsubexpr: bool,
     nfa_endp: Option<SaveSe>,
     nfa_ll_index: usize,
-    nfa_match: i32,
+    /// Whether the NFA engine found a match, or why it gave up.
+    nfa_match: Result<bool, TooExpensive>,
+    /// How many times a list of threads outgrew 'maxmempattern', each giving E363 once the
+    /// match is done. A look-behind that gives up counts as matching, so the match can go on.
+    nfa_e363: u32,
     nfa_time_limit: Option<Proftime>,
     nfa_timed_out: bool,
     nfa_time_count: i32,
 }
 
 impl<'a> Regexec<'a> {
-    pub(super) fn new(target: Target, line: RegLine<'a>) -> Self {
+    pub(super) fn new(
+        target: Target,
+        line: RegLine<'a>,
+        env: MatchEnv,
+        interrupt: Interrupt,
+    ) -> Self {
         Self {
             target,
             rm_startp: [None; NSUBEXP],
@@ -1003,7 +1134,7 @@ impl<'a> Regexec<'a> {
             reg_win: crate::globals::WinPtr::NULL,
             reg_win_cursor: None,
             reg_buf: crate::globals::BufPtr::NULL,
-            reg_chartab: [0; 4],
+            env,
             reg_firstlnum: 0,
             reg_maxline: 0,
             reg_line_lbr: false,
@@ -1014,7 +1145,7 @@ impl<'a> Regexec<'a> {
             need_clear_zsubexpr: false,
             reg_ic: false,
             reg_icombine: false,
-            reg_nobreak: false,
+            interrupt,
             reg_maxcol: 0,
             reg_startzp: [None; NSUBEXP],
             reg_endzp: [None; NSUBEXP],
@@ -1034,7 +1165,8 @@ impl<'a> Regexec<'a> {
             nfa_has_zsubexpr: false,
             nfa_endp: None,
             nfa_ll_index: 0,
-            nfa_match: 0,
+            nfa_match: Ok(false),
+            nfa_e363: 0,
             nfa_time_limit: None,
             nfa_timed_out: false,
             nfa_time_count: 0,
@@ -1044,12 +1176,18 @@ impl<'a> Regexec<'a> {
     /// Prepares matching `line`, a string without NUL; `nl` makes a "\n" in it match a line break.
     pub(super) fn for_string(rmp: &Regmatch, line: &'a [u8], nl: bool) -> Self {
         debug_assert!(!line.contains(&0), "a matched string ends before its NUL");
-        let mut rex = Self::new(Target::Str, RegLine::Str(line));
+        let buf = workspace_state().curbuf.get();
+        let iskeyword = buf.opt().map_or([0; 4], |b| b.b_chartab.get());
+        let mut rex = Self::new(
+            Target::Str,
+            RegLine::Str(line),
+            MatchEnv::new(iskeyword),
+            Interrupt::new(rmp.regprog.re_flags()),
+        );
         rex.rm_matchcol = rmp.rm_matchcol;
         rex.reg_line_lbr = nl;
-        rex.set_buf(workspace_state().curbuf.get());
+        rex.reg_buf = buf;
         rex.reg_ic = rmp.rm_ic;
-        rex.reg_nobreak = (rmp.regprog.re_flags() & (RE_NOBREAK as u32)) != 0;
         rex
     }
 
@@ -1060,25 +1198,21 @@ impl<'a> Regexec<'a> {
         buf: &FileBuf,
         lnum: Linenr,
     ) -> Self {
-        let mut rex = Self::new(Target::Lines, RegLine::default());
+        let mut rex = Self::new(
+            Target::Lines,
+            RegLine::default(),
+            MatchEnv::new(buf.b_chartab.get()),
+            Interrupt::new(rmp.regprog.re_flags()),
+        );
         rex.rmm_matchcol = rmp.rmm_matchcol;
-        rex.set_buf(crate::globals::BufPtr::from(buf));
+        rex.reg_buf = crate::globals::BufPtr::from(buf);
         rex.reg_win = win.map_or(crate::globals::WinPtr::NULL, crate::globals::WinPtr::from);
         rex.reg_win_cursor = win.map(|wp| wp.w_cursor.get());
         rex.reg_firstlnum = lnum;
         rex.reg_maxline = buf.b_ml.ml_line_count.get() - lnum;
         rex.reg_ic = rmp.rmm_ic;
-        rex.reg_nobreak = (rmp.regprog.re_flags() & (RE_NOBREAK as u32)) != 0;
         rex.reg_maxcol = rmp.rmm_maxcol;
         rex
-    }
-
-    #[inline(always)]
-    pub(super) fn set_buf(&mut self, buf: crate::globals::BufPtr) {
-        if let Some(b) = buf.opt() {
-            self.reg_chartab = b.b_chartab.get();
-        }
-        self.reg_buf = buf;
     }
 
     /// Matching buffer lines (upstream's `REG_MULTI`).
@@ -1173,13 +1307,17 @@ impl<'a> Regexec<'a> {
 
     #[inline(always)]
     pub(super) fn breakcheck(&self) {
-        if !self.reg_nobreak {
-            fast_breakcheck();
-        }
+        self.interrupt.poll();
+    }
+
+    /// Whether CTRL-C interrupted the match.
+    #[inline(always)]
+    pub(super) fn got_int(&self) -> bool {
+        self.interrupt.got_int()
     }
 
     pub(super) fn iswordc(&self, c: i32) -> bool {
-        crate::charset::vim_iswordc_tab(c, &self.reg_chartab)
+        self.env.iswordc(c)
     }
 
     /// The column of the character before column `col` of the current line.
@@ -1220,7 +1358,7 @@ impl<'a> Regexec<'a> {
         let line = self.line();
         let prev = (self.input - 1).min(line.len().saturating_sub(1));
         let head = prev - crate::mbyte::utf_head_off_slice(line, prev) as usize;
-        mb_get_class_tab(&line[head..], &self.reg_chartab)
+        self.env.class_of(&line[head..])
     }
 
     pub(super) fn cleanup_subexpr(&mut self) {
@@ -2728,7 +2866,7 @@ impl Regexec<'_> {
             *bytelen = 0;
             clnum += 1;
             ccol = 0;
-            if input_state().got_int.get() {
+            if self.got_int() {
                 return RegAction::Fail;
             }
         }
@@ -3794,14 +3932,13 @@ fn dfa_regmatch(rmp: &mut Regmatch, line: &[u8], col: Colnr) -> Option<i32> {
         if !prog.0.dfa.enabled(nfa, line.len() - col) {
             return None;
         }
-        let chartab = workspace_state().curbuf.get().opt()?.b_chartab.get();
-        if (prog.re_flags() & RE_NOBREAK as u32) == 0 {
-            fast_breakcheck();
-        }
-        if input_state().got_int.get() {
+        let iskeyword = workspace_state().curbuf.get().opt()?.b_chartab.get();
+        let interrupt = Interrupt::new(prog.re_flags());
+        interrupt.poll();
+        if interrupt.got_int() {
             return Some(0);
         }
-        (prog.0.dfa.run(nfa, line, col, reg_ic, &chartab), col)
+        (prog.0.dfa.run(nfa, line, col, reg_ic, &iskeyword), col)
     };
     let res = match run {
         DfaRun::Declined => return None,
@@ -3830,10 +3967,10 @@ fn check_dfa_regmatch(rmp: &Regmatch, line: &[u8], col: Colnr, res: i32) {
         unreachable!();
     };
     let mut rex = Regexec::for_string(rmp, line, false);
-    rex.reg_nobreak = true;
+    rex.interrupt = rex.interrupt.without_polling();
     let nfa_res = nfa_regexec_both(nfa, &mut rex, col, None, None);
     assert_eq!(
-        nfa_res > 0,
+        matches!(nfa_res, Ok(r) if r > 0),
         res > 0,
         "DFA and NFA disagree on {:?}",
         nfa.pattern
@@ -3849,9 +3986,16 @@ fn check_dfa_regmatch(rmp: &Regmatch, line: &[u8], col: Colnr, res: i32) {
     }
 }
 
-fn exec_regmatch_nl(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> i32 {
+/// Matches `rmp` in `line` from byte `col`; `nl` makes a "\n" in `line` match a line break.
+/// `Err` means the NFA engine gave up.
+fn exec_regmatch_nl(
+    rmp: &mut Regmatch,
+    line: &[u8],
+    col: Colnr,
+    nl: bool,
+) -> Result<i32, TooExpensive> {
     if let Some(res) = dfa_regmatch(rmp, line, col) {
-        return res;
+        return Ok(res);
     }
     let mut rex = Regexec::for_string(rmp, line, nl);
     let res = {
@@ -3859,7 +4003,7 @@ fn exec_regmatch_nl(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> i3
         let eng = prog.0.engine.borrow();
         match &*eng {
             RegProgEngine::Bt(bt) => bt_regexec_both(bt, &mut rex, col, None, None),
-            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, &mut rex, col, None, None),
+            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, &mut rex, col, None, None)?,
         }
     };
     if res > 0 {
@@ -3867,8 +4011,11 @@ fn exec_regmatch_nl(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> i3
     } else {
         rmp.rm_matchcol = rex.rm_matchcol;
     }
-    res
+    Ok(res)
 }
+
+/// Matches `rmp` in line `lnum` of `buf`, shown in `win` when it is given, from byte `col`.
+/// `Err` means the NFA engine gave up.
 fn exec_regmmatch_multi(
     rmp: &mut Regmmatch,
     win: Option<&WinInfoInfo>,
@@ -3877,7 +4024,7 @@ fn exec_regmmatch_multi(
     mut col: Colnr,
     tm: Option<Proftime>,
     mut timed_out: Option<&mut i32>,
-) -> i32 {
+) -> Result<i32, TooExpensive> {
     if lnum >= 1 && lnum <= buf.b_ml.ml_line_count.get() {
         let pre_action = {
             let prog = rmp.regprog.opt().unwrap();
@@ -3932,7 +4079,7 @@ fn exec_regmmatch_multi(
             }
         };
         match pre_action {
-            Some(None) => return 0,
+            Some(None) => return Ok(0),
             Some(Some((mcol, end_col))) => {
                 // Only the whole match is set: record it without setting up a match.
                 RE_STATE.with(|s| s.re_extmatch_out.set(None));
@@ -3944,7 +4091,7 @@ fn exec_regmmatch_multi(
                     col: end_col,
                 });
                 rmp.rmm_matchcol = mcol;
-                return 1;
+                return Ok(1);
             }
             None => {}
         }
@@ -3956,7 +4103,7 @@ fn exec_regmmatch_multi(
         let eng = prog.0.engine.borrow();
         match &*eng {
             RegProgEngine::Bt(bt) => bt_regexec_both(bt, &mut rex, col, tm, timed_out),
-            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, &mut rex, col, tm, timed_out),
+            RegProgEngine::Nfa(nfa) => nfa_regexec_both(nfa, &mut rex, col, tm, timed_out)?,
         }
     };
     if res > 0 {
@@ -3964,7 +4111,7 @@ fn exec_regmmatch_multi(
     } else {
         rmp.rmm_matchcol = rex.rmm_matchcol;
     }
-    res
+    Ok(res)
 }
 
 /// Matches the NFA program `nfa` of `rmp` in line `lnum` of `buf` from byte `col` with its
@@ -3998,10 +4145,9 @@ fn dfa_lines(
             None => return Some(None),
         }
     }
-    if (prog.re_flags() & RE_NOBREAK as u32) == 0 {
-        fast_breakcheck();
-    }
-    if input_state().got_int.get() {
+    let interrupt = Interrupt::new(prog.re_flags());
+    interrupt.poll();
+    if interrupt.got_int() {
         return Some(None);
     }
     if tm.is_some_and(profile_passed_limit) {
@@ -4035,9 +4181,9 @@ fn check_dfa_lines(
     found: Option<(Colnr, Colnr)>,
 ) {
     let mut rex = Regexec::for_lines(rmp, None, buf, lnum);
-    rex.reg_nobreak = true;
+    rex.interrupt = rex.interrupt.without_polling();
     let res = nfa_regexec_both(nfa, &mut rex, col, None, None);
-    let nfa_found = (res > 0).then(|| {
+    let nfa_found = matches!(res, Ok(r) if r > 0).then(|| {
         let unset =
             (1..NSUBEXP).all(|i| rex.rmm_startpos[i].lnum < 0 && rex.rmm_endpos[i].lnum < 0);
         assert!(unset, "the NFA set a group of {:?}", nfa.pattern);
@@ -4058,28 +4204,40 @@ fn vim_regexec_string(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> 
         return false;
     }
     rmp.regprog.set_re_in_use(true);
-
-    let mut result = exec_regmatch_nl(rmp, line, col, nl);
+    let result = exec_regmatch_nl(rmp, line, col, nl);
     rmp.regprog.set_re_in_use(false);
 
-    if rmp.regprog.re_engine() == AUTOMATIC_ENGINE as u32 && result == NFA_TOO_EXPENSIVE {
-        let save_p_re = opt_vars().p_re.get();
-        let re_flags = rmp.regprog.re_flags() as i32;
-        let pat_owned = rmp.regprog.nfa_pattern();
+    match result {
+        Ok(res) => res > 0,
+        Err(_) => regexec_string_backtracking(rmp, line, col, nl),
+    }
+}
 
-        opt_vars().p_re.set(OptInt::from(BACKTRACKING_ENGINE));
-        report_re_switch(pat_owned.as_bytes());
-        if let Some(new_prog) = vim_regcomp(pat_owned.as_bytes(), re_flags) {
-            rmp.regprog.replace_from(&new_prog);
-            rmp.regprog.set_re_in_use(true);
-            result = exec_regmatch_nl(rmp, line, col, nl);
-            rmp.regprog.set_re_in_use(false);
-        }
+/// Matches `rmp`, which the NFA engine gave up on because the pattern is too expensive for it,
+/// like [`vim_regexec_string`] with the backtracking engine, when the engine is chosen
+/// automatically.
+#[cold]
+fn regexec_string_backtracking(rmp: &mut Regmatch, line: &[u8], col: Colnr, nl: bool) -> bool {
+    if rmp.regprog.re_engine() != AUTOMATIC_ENGINE as u32 {
+        return false;
+    }
+    let save_p_re = opt_vars().p_re.get();
+    let re_flags = rmp.regprog.re_flags() as i32;
+    let pat_owned = rmp.regprog.nfa_pattern();
 
-        opt_vars().p_re.set(save_p_re);
+    opt_vars().p_re.set(OptInt::from(BACKTRACKING_ENGINE));
+    report_re_switch(pat_owned.as_bytes());
+    let mut found = false;
+    if let Some(new_prog) = vim_regcomp(pat_owned.as_bytes(), re_flags) {
+        rmp.regprog.replace_from(&new_prog);
+        rmp.regprog.set_re_in_use(true);
+        // The backtracking engine does not give up.
+        found = matches!(exec_regmatch_nl(rmp, line, col, nl), Ok(r) if r > 0);
+        rmp.regprog.set_re_in_use(false);
     }
 
-    result > 0
+    opt_vars().p_re.set(save_p_re);
+    found
 }
 
 /// Matches `prog` in `line`, a string without its NUL, from byte offset `col`.
@@ -4121,49 +4279,64 @@ pub fn vim_regexec_multi(
         return 0;
     }
     rmp.regprog.set_re_in_use(true);
-
-    let mut result = exec_regmmatch_multi(rmp, win, buf, lnum, col, tm, timed_out.as_deref_mut());
+    let result = exec_regmmatch_multi(rmp, win, buf, lnum, col, tm, timed_out.as_deref_mut());
     rmp.regprog.set_re_in_use(false);
 
-    if rmp.regprog.re_engine() == AUTOMATIC_ENGINE as u32 && result == NFA_TOO_EXPENSIVE {
-        let save_p_re = opt_vars().p_re.get();
-        let re_flags = rmp.regprog.re_flags() as i32;
-        let pat_owned = rmp.regprog.nfa_pattern();
-
-        opt_vars().p_re.set(OptInt::from(BACKTRACKING_ENGINE));
-
-        report_re_switch(pat_owned.as_bytes());
-        RE_STATE.with(|s| s.reg_do_extmatch.set(REX_ALL));
-        let new_prog = vim_regcomp(pat_owned.as_bytes(), re_flags);
-        RE_STATE.with(|s| s.reg_do_extmatch.set(0));
-
-        if let Some(new_prog) = new_prog {
-            rmp.regprog.replace_from(&new_prog);
-
-            rmp.regprog.set_re_in_use(true);
-            result = exec_regmmatch_multi(rmp, win, buf, lnum, col, tm, timed_out);
-            rmp.regprog.set_re_in_use(false);
-        }
-
-        opt_vars().p_re.set(save_p_re);
-    }
-
-    if result <= 0 {
+    let lines = match result {
+        Ok(lines) => lines,
+        Err(_) => regexec_multi_backtracking(rmp, win, buf, lnum, col, tm, timed_out),
+    };
+    if lines > 0 {
+        lines
+    } else {
         RE_STATE.with(|s| s.re_extmatch_out.set(None));
+        0
+    }
+}
+
+/// Matches `rmp`, which the NFA engine gave up on because the pattern is too expensive for it,
+/// like [`vim_regexec_multi`] with the backtracking engine, when the engine is chosen
+/// automatically. Returns 0 for no match.
+#[cold]
+fn regexec_multi_backtracking(
+    rmp: &mut Regmmatch,
+    win: Option<&WinInfoInfo>,
+    buf: &FileBuf,
+    lnum: Linenr,
+    col: Colnr,
+    tm: Option<Proftime>,
+    timed_out: Option<&mut i32>,
+) -> i32 {
+    if rmp.regprog.re_engine() != AUTOMATIC_ENGINE as u32 {
+        return 0;
+    }
+    let save_p_re = opt_vars().p_re.get();
+    let re_flags = rmp.regprog.re_flags() as i32;
+    let pat_owned = rmp.regprog.nfa_pattern();
+
+    opt_vars().p_re.set(OptInt::from(BACKTRACKING_ENGINE));
+
+    report_re_switch(pat_owned.as_bytes());
+    RE_STATE.with(|s| s.reg_do_extmatch.set(REX_ALL));
+    let new_prog = vim_regcomp(pat_owned.as_bytes(), re_flags);
+    RE_STATE.with(|s| s.reg_do_extmatch.set(0));
+
+    let mut lines = 0;
+    if let Some(new_prog) = new_prog {
+        rmp.regprog.replace_from(&new_prog);
+
+        rmp.regprog.set_re_in_use(true);
+        // The backtracking engine does not give up.
+        lines = exec_regmmatch_multi(rmp, win, buf, lnum, col, tm, timed_out).unwrap_or(0);
+        rmp.regprog.set_re_in_use(false);
     }
 
-    if result <= 0 { 0 } else { result }
+    opt_vars().p_re.set(save_p_re);
+    lines
 }
 
 pub(crate) use self::nfa::{find_match_text_in_bytes, nfa_match_line_slice};
 
-/// Prepares a worker thread for matching with the global character classes and the
-/// 'maxmempattern' value of the main thread.
-#[inline]
-pub(crate) fn init_worker_regex_env(isf_chartab: [u64; 4], isi_chartab: [u64; 4], p_mmp: OptInt) {
-    crate::charset::set_global_chartabs(isf_chartab, isi_chartab);
-    opt_vars().p_mmp.set(p_mmp);
-}
 #[inline]
 pub(crate) fn with_pure_nfa_prog<R>(
     regprog: &RegprogPtr,
@@ -4319,23 +4492,23 @@ mod tests {
     fn nfa_line_slice_preserves_automatic_engine_failure_after_a_match() {
         let _editor = crate::main_init::test_editor();
         let prog = RegprogPtr::from_box(vim_regcomp(b"\\%#=0a\\+", RE_MAGIC));
-        let chartab = curbuf().b_chartab.get();
+        let env = MatchEnv::new(curbuf().b_chartab.get());
         with_pure_nfa_prog(&prog, |nfa| {
             assert_eq!(nfa.re_engine, AUTOMATIC_ENGINE as u32);
             let mut text = b"a-".to_vec();
             text.extend(std::iter::repeat_n(b'a', NFA_MAX_STATES as usize));
             assert_eq!(
-                nfa_match_line_slice(nfa, &text, 0, false, 0, chartab),
+                nfa_match_line_slice(nfa, &text, 0, false, 0, &env),
                 Ok(Some((0, 1)))
             );
             // The deterministic state-count budget asks the caller to discard
             // partial results and retry with backtracking.
             assert_eq!(
-                nfa_match_line_slice(nfa, &text, 2, false, 0, chartab),
-                Err(())
+                nfa_match_line_slice(nfa, &text, 2, false, 0, &env),
+                Err(TooExpensive::TooManyStates)
             );
             assert_eq!(
-                nfa_match_line_slice(nfa, &text, 0, false, 0, chartab),
+                nfa_match_line_slice(nfa, &text, 0, false, 0, &env),
                 Ok(Some((0, 1)))
             );
         })
@@ -4347,34 +4520,30 @@ mod tests {
         let _editor = crate::main_init::test_editor();
 
         let prog = vim_regcomp(b"^\\s*fn\\s\\+\\(\\w\\+\\)_item_[0-9]\\+$", RE_MAGIC).unwrap();
-        let b_chartab = curbuf().b_chartab.get();
-        let (isf_chartab, isi_chartab) = crate::charset::get_global_chartabs();
-        let p_mmp = opt_vars().p_mmp.get();
+        let env = MatchEnv::new(curbuf().b_chartab.get());
 
         with_pure_nfa_prog(&RegprogPtr::from_box(Some(prog)), |nfa| {
-            let results: Vec<Vec<(usize, Colnr, Colnr)>> = std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for t in 0..4usize {
-                    handles.push(s.spawn(move || {
-                        init_worker_regex_env(isf_chartab, isi_chartab, p_mmp);
-                        let mut matches = Vec::new();
-                        for i in 0..200usize {
-                            let line = if i % 10 == t {
-                                format!("  fn worker_{t}_item_{i}")
-                            } else {
-                                format!("  let non_matching_line = {i};")
-                            };
-                            if let Ok(Some((sc, ec))) =
-                                nfa_match_line_slice(nfa, line.as_bytes(), 0, false, 0, b_chartab)
-                            {
-                                matches.push((i, sc, ec));
-                            }
-                        }
-                        matches
-                    }));
+            let worker_matches = |t: usize| {
+                let mut matches = Vec::new();
+                for i in 0..200usize {
+                    let line = if i % 10 == t {
+                        format!("  fn worker_{t}_item_{i}")
+                    } else {
+                        format!("  let non_matching_line = {i};")
+                    };
+                    if let Ok(Some((sc, ec))) =
+                        nfa_match_line_slice(nfa, line.as_bytes(), 0, false, 0, &env)
+                    {
+                        matches.push((i, sc, ec));
+                    }
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
+                matches
+            };
+            let results: Vec<Vec<(usize, Colnr, Colnr)>> =
+                crate::parallel::map_ranges(4, |ts| ts.map(&worker_matches).collect::<Vec<_>>())
+                    .into_iter()
+                    .flatten()
+                    .collect();
 
             for (t, worker_matches) in results.into_iter().enumerate() {
                 assert_eq!(worker_matches.len(), 20);

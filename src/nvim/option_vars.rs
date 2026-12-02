@@ -1977,7 +1977,10 @@ impl OptionVars {
 }
 
 thread_local! {
-    static OPT_VARS: &'static OptionVars = Box::leak(Box::new(OptionVars::new()));
+    static OPT_VARS: &'static OptionVars = {
+        crate::parallel::debug_assert_editor_thread();
+        Box::leak(Box::new(OptionVars::new()))
+    };
 }
 
 #[inline(always)]

@@ -6,7 +6,9 @@ const LN_DECISION_MAX: usize = (1 << LN_MAX_BUFS) - 1;
 const MATCH_CHAR_MAX_LEN: usize = 800;
 
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
+use crate::parallel;
 use crate::xdiff::Mmfile;
 
 #[cfg(test)]
@@ -194,46 +196,9 @@ impl PrecomputedLinematch {
                 let ne_i = &non_empty[i];
                 let ne_j = &non_empty[j];
 
-                if total_pairs >= 1024 && len_i >= 8 {
-                    let nthreads = std::thread::available_parallelism()
-                        .map_or(4, |n| n.get().min(8))
-                        .min(len_i);
-                    let rows_per_worker = len_i.div_ceil(nthreads).max(1);
-                    let scores = std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(nthreads);
-                        for chunk_start in (0..len_i).step_by(rows_per_worker) {
-                            let chunk_end = (chunk_start + rows_per_worker).min(len_i);
-                            handles.push(s.spawn(move || {
-                                let mut sub = Vec::with_capacity((chunk_end - chunk_start) * len_j);
-                                for li in chunk_start..chunk_end {
-                                    for lj in 0..len_j {
-                                        let sc = if ne_i[li] && ne_j[lj] {
-                                            if iwhite {
-                                                matching_chars_slice(&strip_i[li], &strip_j[lj])
-                                            } else {
-                                                matching_chars_slice(lines_i[li], lines_j[lj])
-                                            }
-                                        } else {
-                                            0
-                                        };
-                                        sub.push(sc);
-                                    }
-                                }
-                                sub
-                            }));
-                        }
-                        let mut combined = Vec::with_capacity(total_pairs);
-                        for h in handles {
-                            if let Ok(mut part) = h.join() {
-                                combined.append(&mut part);
-                            }
-                        }
-                        combined
-                    });
-                    pair_scores[i][j] = scores;
-                } else {
-                    let mut scores = Vec::with_capacity(total_pairs);
-                    for li in 0..len_i {
+                let score_rows = |rows: Range<usize>| {
+                    let mut scores = Vec::with_capacity(rows.len() * len_j);
+                    for li in rows {
                         for lj in 0..len_j {
                             let sc = if ne_i[li] && ne_j[lj] {
                                 if iwhite {
@@ -247,8 +212,13 @@ impl PrecomputedLinematch {
                             scores.push(sc);
                         }
                     }
-                    pair_scores[i][j] = scores;
-                }
+                    scores
+                };
+                pair_scores[i][j] = if total_pairs >= 1024 && len_i >= 8 {
+                    parallel::map_ranges(len_i, score_rows).concat()
+                } else {
+                    score_rows(0..len_i)
+                };
             }
         }
 
