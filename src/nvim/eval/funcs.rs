@@ -191,7 +191,7 @@ use crate::state::{MODE_CMDLINE, MODE_MAX_LENGTH, get_mode, get_was_safe_state, 
 #[cfg(windows)]
 use crate::strings::mb_strup_buf;
 use crate::strings::{
-    format_to_buf, format_to_buf_safelen, format_typval_to_buf, gettext, vim_strsave_escaped,
+    format_to_buf, format_to_buf_safelen, format_typval, gettext, vim_strsave_escaped,
     vim_strsave_shellescape,
 };
 use crate::syntax::{
@@ -4082,10 +4082,7 @@ pub fn f_isnan(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData) 
 
 /// "id()" function
 pub fn f_id(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData) {
-    let len = format_typval_to_buf(&mut [], Some(c"%p"), argvars);
-    let mut buf = vec![0u8; (len as usize) + 1];
-    format_typval_to_buf(&mut buf, Some(c"%p"), argvars);
-    crate::eval::typval::tv_set_string_len(rettv, Some(&buf[..len as usize]));
+    rettv.value = crate::eval::typval::TvValue::from_vec(format_typval(c"%p", argvars));
 }
 
 /// "jobpid(id)" function
@@ -5669,11 +5666,9 @@ pub fn f_printf(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData)
     let (arg0, rest_args) = argvars.split_first_mut().unwrap();
     let mut buf = [0u8; NUMBUFLEN];
     let fmt = tv_get_string_buf(arg0, &mut buf);
-    let len = format_typval_to_buf(&mut [], Some(fmt), rest_args);
+    let text = format_typval(fmt, rest_args);
     if msg_state().did_emsg.get() == 0 {
-        let mut s = vec![0u8; (len as usize) + 1];
-        format_typval_to_buf(&mut s, Some(fmt), rest_args);
-        crate::eval::typval::tv_set_string_len(rettv, Some(&s[..len as usize]));
+        rettv.value = crate::eval::typval::TvValue::from_vec(text);
     }
     msg_state()
         .did_emsg

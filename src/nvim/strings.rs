@@ -8,7 +8,7 @@ use crate::charset::{
 use crate::errors::*;
 use crate::eval::encode::{encode_tv2echo, encode_tv2string};
 use crate::eval::typval::{
-    EvalFuncData, TvFloat, TypVal, VarType, Varnumber, tv_check_for_number_arg,
+    EvalFuncData, TvFloat, TvValue, TypVal, VarType, Varnumber, tv_check_for_number_arg,
     tv_check_for_opt_bool_arg, tv_check_for_opt_number_arg, tv_check_for_opt_string_arg,
     tv_check_for_string_arg, tv_get_bool, tv_get_bool_chk, tv_get_number, tv_get_number_chk,
     tv_get_string, tv_get_string_buf_chk, tv_get_string_chk, tv_list_alloc_ret,
@@ -26,7 +26,9 @@ use crate::option::{csh_like_shell, fish_like_shell};
 #[cfg(windows)]
 use crate::option_vars::*;
 use crate::plines::linetabsize_col;
-use std::ffi::{CStr, c_char};
+use std::borrow::Cow;
+use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_short};
+use std::num::NonZero;
 use std::ptr;
 
 const CTRL_V: u8 = 0x16;
@@ -589,11 +591,9 @@ pub fn tv_nr(tvs: &[TypVal], idxp: &mut i32) -> Varnumber {
     n
 }
 
-pub fn tv_str<'a>(
-    tvs: &'a mut [TypVal],
-    idxp: &mut i32,
-    tofree: &'a mut Option<std::ffi::CString>,
-) -> Option<&'a CStr> {
+/// Takes the text for a `%s` or `%S` conversion. Returns `None` after
+/// reporting a missing argument.
+pub fn tv_str<'a>(tvs: &'a mut [TypVal], idxp: &mut i32) -> Option<Cow<'a, CStr>> {
     let idx = (*idxp - 1) as usize;
     let Some(tv) = tvs.get_mut(idx) else {
         emsg(gettext(E_PRINTF));
@@ -605,15 +605,11 @@ pub fn tv_str<'a>(
     } else {
         *idxp += 1;
         if tv.var_type() == VarType::VarString {
-            *tofree = None;
-            tv.value.string_cstr()
+            Some(Cow::Borrowed(tv.value.string_cstr_or_empty()))
         } else if tv.var_type() == VarType::VarNumber {
-            *tofree = tv_get_string_chk(tv).map(std::borrow::Cow::into_owned);
-            tofree.as_deref()
+            tv_get_string_chk(tv)
         } else {
-            let encoded = encode_tv2echo(tv, None);
-            *tofree = Some(encoded);
-            tofree.as_deref()
+            Some(Cow::Owned(encode_tv2echo(tv, None)))
         }
     }
 }
@@ -674,36 +670,89 @@ pub fn infinity_str(
     TABLE[idx]
 }
 
-pub fn format_typeof(bytes: &[u8]) -> i32 {
-    let mut idx = 0usize;
-    let mut length_modifier: u8 = 0;
-    let first = bytes.first().copied().unwrap_or(0);
-    if matches!(first, b'h' | b'l' | b'z') {
-        length_modifier = first;
-        idx += 1;
-        if length_modifier == b'l' && bytes.get(idx) == Some(&b'l') {
-            length_modifier = b'L';
-            idx += 1;
+/// The C integer type that the length modifier of a numeric conversion
+/// names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntType {
+    /// No modifier.
+    Int,
+    /// `h`.
+    Short,
+    /// `l`, and the conversions `%D`, `%U` and `%O`.
+    Long,
+    /// `ll`.
+    LongLong,
+    /// `z`.
+    Size,
+}
+
+impl IntType {
+    /// Reads the length modifier at the start of `spec`, returning its type
+    /// and length.
+    fn parse(spec: &[u8]) -> (Self, usize) {
+        match spec {
+            [b'l', b'l', ..] => (Self::LongLong, 2),
+            [b'l', ..] => (Self::Long, 1),
+            [b'h', ..] => (Self::Short, 1),
+            [b'z', ..] => (Self::Size, 1),
+            _ => (Self::Int, 0),
         }
     }
+
+    /// The width of this type when it converts a Vimscript number. `long`
+    /// has 32 bits on Windows and 64 bits elsewhere.
+    fn bits(self) -> u32 {
+        match self {
+            Self::Int => c_int::BITS,
+            Self::Short => c_short::BITS,
+            Self::Long => c_long::BITS,
+            Self::LongLong => c_longlong::BITS,
+            Self::Size => usize::BITS,
+        }
+    }
+
+    /// The width of this type when it converts an argument from Rust code.
+    /// Rust code formats an `i64` with `%ld` where upstream uses `PRId64`,
+    /// which is `ld` on Linux and `lld` on Windows, so `long` has 64 bits.
+    fn arg_bits(self) -> u32 {
+        match self {
+            Self::Long => i64::BITS,
+            _ => self.bits(),
+        }
+    }
+}
+
+/// Converts `n` to a signed integer of `bits` bits, as a C cast does.
+fn wrap_signed(n: i64, bits: u32) -> i64 {
+    let shift = i64::BITS - bits;
+    (n << shift) >> shift
+}
+
+/// Converts `n` to an unsigned integer of `bits` bits, as a C cast does.
+fn wrap_unsigned(n: u64, bits: u32) -> u64 {
+    n & (u64::MAX >> (u64::BITS - bits))
+}
+
+pub fn format_typeof(bytes: &[u8]) -> i32 {
+    let (mut int_type, idx) = IntType::parse(bytes);
     let mut fmt_spec = bytes.get(idx).copied().unwrap_or(0);
     match fmt_spec {
         b'i' => fmt_spec = b'd',
         b'*' => {
             fmt_spec = b'd';
-            length_modifier = b'h';
+            int_type = IntType::Short;
         }
         b'D' => {
             fmt_spec = b'd';
-            length_modifier = b'l';
+            int_type = IntType::Long;
         }
         b'U' => {
             fmt_spec = b'u';
-            length_modifier = b'l';
+            int_type = IntType::Long;
         }
         b'O' => {
             fmt_spec = b'o';
-            length_modifier = b'l';
+            int_type = IntType::Long;
         }
         _ => {}
     }
@@ -714,19 +763,17 @@ pub fn format_typeof(bytes: &[u8]) -> i32 {
         b's' | b'S' => TYPE_STRING,
         b'p' => TYPE_POINTER,
         b'b' | b'B' => TYPE_UNSIGNEDLONGLONGINT,
-        b'd' => match length_modifier {
-            0 | b'h' => TYPE_INT,
-            b'l' => TYPE_LONGINT,
-            b'L' => TYPE_LONGLONGINT,
-            b'z' => TYPE_SIGNEDSIZET,
-            _ => TYPE_UNKNOWN,
+        b'd' => match int_type {
+            IntType::Int | IntType::Short => TYPE_INT,
+            IntType::Long => TYPE_LONGINT,
+            IntType::LongLong => TYPE_LONGLONGINT,
+            IntType::Size => TYPE_SIGNEDSIZET,
         },
-        b'u' | b'o' | b'x' | b'X' => match length_modifier {
-            0 | b'h' => TYPE_UNSIGNEDINT,
-            b'l' => TYPE_UNSIGNEDLONGINT,
-            b'L' => TYPE_UNSIGNEDLONGLONGINT,
-            b'z' => TYPE_SIZET,
-            _ => TYPE_UNKNOWN,
+        b'u' | b'o' | b'x' | b'X' => match int_type {
+            IntType::Int | IntType::Short => TYPE_UNSIGNEDINT,
+            IntType::Long => TYPE_UNSIGNEDLONGINT,
+            IntType::LongLong => TYPE_UNSIGNEDLONGLONGINT,
+            IntType::Size => TYPE_SIZET,
         },
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => TYPE_FLOAT,
         _ => TYPE_UNKNOWN,
@@ -829,28 +876,56 @@ pub fn get_unsigned_int(pstart: &CStr, p: &mut &CStr, uj: &mut u32, overflow_err
     true
 }
 
-pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[TypVal]>) -> bool {
-    let Some(fmt) = fmt else {
-        return true;
-    };
+/// What [`parse_fmt_types`] finds in a valid format.
+struct FmtLayout {
+    /// The number of positional arguments the format uses.
+    num_posarg: usize,
+    /// About how long the formatted text is. Literal text, field widths and
+    /// string and character arguments are counted exactly; other
+    /// conversions count the length of their specification.
+    len_hint: usize,
+}
+
+/// Checks the types of positional arguments in `fmt`, and estimates the
+/// length of the text it formats. Errors have been reported on failure.
+fn parse_fmt_types(fmt: &CStr, tvs: Option<&[TypVal]>) -> Result<FmtLayout, FormatAborted> {
     let mut ap_types: Vec<Option<&CStr>> = Vec::new();
     let mut any_pos = false;
     let mut any_arg = false;
+    let mut len_hint = 0usize;
+    // The argument that the next conversion without a position takes.
+    let mut next_arg = 0usize;
+
+    let number_arg = |idx: usize| match tvs?.get(idx)?.value {
+        TvValue::Number(n) => Some(n),
+        _ => None,
+    };
+    let string_len = |idx: usize| match &tvs?.get(idx)?.value {
+        value @ (TvValue::String(_) | TvValue::InlineString(_)) => Some(value.string_bytes().len()),
+        _ => None,
+    };
+    // A `*` width that is too large is an error when formatting.
+    let star_width = |idx: usize| {
+        number_arg(idx)
+            .map(i64::unsigned_abs)
+            .filter(|&width| width <= u64::from(MAX_ALLOWED_STRING_WIDTH))
+            .map_or(0, |width| width as usize)
+    };
+    // A negative `.*` precision is ignored.
+    let star_precision = |idx: usize| number_arg(idx).and_then(|n| usize::try_from(n).ok());
 
     macro_rules! check_pos_arg {
         () => {
             if any_pos && any_arg {
                 semsg!(gettext(E_CANNOT_MIX_POSITIONAL), fmt);
-                *num_posarg = 0;
-                return false;
+                return Err(FormatAborted);
             }
         };
     }
 
     macro_rules! fail {
         () => {
-            *num_posarg = 0;
-            return false;
+            return Err(FormatAborted);
         };
     }
 
@@ -858,11 +933,16 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
     let mut idx = 0usize;
     while idx < fmt_bytes.len() {
         if fmt_bytes[idx] != b'%' {
+            let start = idx;
             idx += 1;
             while idx < fmt_bytes.len() && fmt_bytes[idx] != b'%' {
                 idx += 1;
             }
+            len_hint += idx - start;
         } else {
+            let spec_start = idx;
+            let mut width = 0usize;
+            let mut precision: Option<usize> = None;
             let mut pos_arg: i32 = -1;
             idx += 1;
             let mut p = &fmt[idx..];
@@ -917,9 +997,12 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                     if !adjust_types(&mut ap_types, uj as i32, arg) {
                         fail!();
                     }
+                    width = star_width(uj as usize - 1);
                 } else {
                     any_arg = true;
                     check_pos_arg!();
+                    width = star_width(next_arg);
+                    next_arg += 1;
                 }
             } else if fmt_bytes.get(idx).is_some_and(u8::is_ascii_digit) {
                 let digstart = p;
@@ -932,9 +1015,11 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                     semsg!(gettext(E_INVALID_FORMAT_SPECIFIER), fmt);
                     fail!();
                 }
+                width = uj as usize;
             }
 
             if fmt_bytes.get(idx) == Some(&b'.') {
+                precision = Some(0);
                 idx += 1;
                 p = &fmt[idx..];
                 let arg = p;
@@ -954,6 +1039,7 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                             if !adjust_types(&mut ap_types, uj as i32, arg) {
                                 fail!();
                             }
+                            precision = star_precision(uj as usize - 1);
                         } else {
                             semsg!(gettext(E_INVALID_FORMAT_SPECIFIER), fmt);
                             fail!();
@@ -961,6 +1047,8 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                     } else {
                         any_arg = true;
                         check_pos_arg!();
+                        precision = star_precision(next_arg);
+                        next_arg += 1;
                     }
                 } else if fmt_bytes.get(idx).is_some_and(u8::is_ascii_digit) {
                     let digstart = p;
@@ -973,6 +1061,7 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                         semsg!(gettext(E_INVALID_FORMAT_SPECIFIER), fmt);
                         fail!();
                     }
+                    precision = Some(uj as usize);
                 }
             }
 
@@ -991,9 +1080,46 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                 }
             }
 
-            match fmt_bytes.get(idx).copied().unwrap_or(0) {
-                b'i' | b'*' | b'd' | b'u' | b'o' | b'D' | b'U' | b'O' | b'x' | b'X' | b'b'
-                | b'B' | b'c' | b's' | b'S' | b'p' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+            // Checks the argument that a conversion formats, and returns its
+            // index.
+            macro_rules! take_arg {
+                () => {
+                    if pos_arg != -1 {
+                        if !adjust_types(&mut ap_types, pos_arg, ptype) {
+                            fail!();
+                        }
+                        pos_arg as usize - 1
+                    } else {
+                        any_arg = true;
+                        check_pos_arg!();
+                        next_arg += 1;
+                        next_arg - 1
+                    }
+                };
+            }
+
+            let spec_len = || (idx + 1).min(fmt_bytes.len()) - spec_start;
+            let content = match fmt_bytes.get(idx).copied() {
+                // Precision counts cells for `%S`, so this undercounts wide
+                // text.
+                Some(b's' | b'S') => match string_len(take_arg!()) {
+                    Some(len) => precision.map_or(len, |precision| len.min(precision)),
+                    None => spec_len(),
+                },
+                Some(b'c') => {
+                    take_arg!();
+                    1
+                }
+                Some(
+                    b'i' | b'd' | b'u' | b'o' | b'D' | b'U' | b'O' | b'x' | b'X' | b'b' | b'B'
+                    | b'p' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G',
+                ) => {
+                    take_arg!();
+                    spec_len()
+                }
+                // Formatting copies this `*` without padding and without
+                // taking an argument.
+                Some(b'*') => {
                     if pos_arg != -1 {
                         if !adjust_types(&mut ap_types, pos_arg, ptype) {
                             fail!();
@@ -1002,14 +1128,23 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
                         any_arg = true;
                         check_pos_arg!();
                     }
+                    width = 0;
+                    1
                 }
-                _ => {
+                conv => {
                     if pos_arg != -1 {
                         semsg!(gettext(E_CANNOT_MIX_POSITIONAL), fmt);
                         fail!();
                     }
+                    // Only `%%` is padded; other characters are copied
+                    // as they are.
+                    if conv != Some(b'%') {
+                        width = 0;
+                    }
+                    usize::from(conv.is_some())
                 }
-            }
+            };
+            len_hint += width.max(content);
 
             if idx < fmt_bytes.len() {
                 idx += 1;
@@ -1017,7 +1152,6 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
         }
     }
 
-    *num_posarg = ap_types.len() as i32;
     for (arg_idx, ap_type) in ap_types.iter().enumerate() {
         if ap_type.is_none() {
             semsg!(gettext(E_FMT_ARG_NR_UNUSED), (arg_idx + 1) as i32, fmt,);
@@ -1037,11 +1171,113 @@ pub fn parse_fmt_types(num_posarg: &mut i32, fmt: Option<&CStr>, tvs: Option<&[T
         }
     }
 
-    true
+    Ok(FmtLayout {
+        num_posarg: ap_types.len(),
+        len_hint,
+    })
 }
 
 const E_TOO_MANY_ARGS: &CStr = c"E767: Too many arguments to printf()";
 const TMP_LEN: usize = 350;
+
+/// Receives the text produced by [`vim_vsnprintf_typval_inner`].
+trait FormatSink {
+    fn put(&mut self, bytes: &[u8]);
+    fn put_fill(&mut self, byte: u8, count: usize);
+}
+
+/// A fixed buffer that keeps as much text as fits, as `snprintf()` does,
+/// while counting the full length of the text.
+struct TruncatingBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> TruncatingBuf<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    /// Terminates the kept text with a NUL and returns the full length.
+    fn finish(self) -> usize {
+        if let Some(last) = self.buf.len().checked_sub(1) {
+            self.buf[self.len.min(last)] = 0;
+        }
+        self.len
+    }
+}
+
+impl FormatSink for TruncatingBuf<'_> {
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        if let Some(free) = self.buf.get_mut(self.len..) {
+            let kept = bytes.len().min(free.len());
+            free[..kept].copy_from_slice(&bytes[..kept]);
+        }
+        self.len += bytes.len();
+    }
+
+    #[inline]
+    fn put_fill(&mut self, byte: u8, count: usize) {
+        if let Some(free) = self.buf.get_mut(self.len..) {
+            let kept = count.min(free.len());
+            free[..kept].fill(byte);
+        }
+        self.len += count;
+    }
+}
+
+/// The text of a Vimscript string being formatted. As in the C string it
+/// becomes, a NUL ends the text: it and everything after it are dropped.
+struct CText {
+    bytes: Vec<NonZero<u8>>,
+    ended: bool,
+}
+
+impl CText {
+    /// Makes room for `len` bytes of text and the NUL that a `CString`
+    /// appends.
+    fn with_capacity(len: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(len + 1),
+            ended: false,
+        }
+    }
+}
+
+impl FormatSink for CText {
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        if self.ended {
+            return;
+        }
+        let start = self.bytes.len();
+        let mut has_nul = false;
+        // Copy and check in one pass; a NUL copied here is cut off below.
+        self.bytes.extend(bytes.iter().map(|&byte| {
+            has_nul |= byte == 0;
+            NonZero::new(byte).unwrap_or(NonZero::<u8>::MIN)
+        }));
+        if has_nul && let Some(nul) = bytes.iter().position(|&byte| byte == 0) {
+            self.bytes.truncate(start + nul);
+            self.ended = true;
+        }
+    }
+
+    #[inline]
+    fn put_fill(&mut self, byte: u8, count: usize) {
+        if self.ended || count == 0 {
+            return;
+        }
+        match NonZero::new(byte) {
+            Some(byte) => self.bytes.resize(self.bytes.len() + count, byte),
+            None => self.ended = true,
+        }
+    }
+}
+
+/// Formatting stopped at an invalid format; the error has been reported.
+struct FormatAborted;
 
 #[derive(Clone)]
 pub enum FmtVal<'a> {
@@ -1574,22 +1810,16 @@ fn fmt_arg_val<'b, 'a>(args: &'b [FmtVal<'a>], arg_idx: &mut i32) -> &'b FmtVal<
     args.get(idx).unwrap_or(&ZERO)
 }
 
-fn vim_vsnprintf_typval_inner(
-    str_out: &mut [u8],
-    fmt: Option<&CStr>,
+/// Formats `fmt`, whose [`FmtLayout`] is `layout`.
+fn vim_vsnprintf_typval_inner<S: FormatSink>(
+    out: &mut S,
+    fmt: &CStr,
+    layout: &FmtLayout,
     mut tvs: Option<&mut [TypVal]>,
     fmt_args: &[FmtVal<'_>],
-) -> i32 {
-    let str_m = str_out.len();
-    let mut str_l: usize = 0;
-    let mut str_avail = str_l < str_m;
-    let mut p: &CStr = fmt.unwrap_or(c"");
-    let mut num_posarg: i32 = 0;
+) -> Result<(), FormatAborted> {
+    let mut p: &CStr = fmt;
     let mut arg_idx: i32 = 1;
-
-    if !parse_fmt_types(&mut num_posarg, fmt, tvs.as_deref()) {
-        return 0;
-    }
 
     let mut had_error = false;
 
@@ -1598,14 +1828,8 @@ fn vim_vsnprintf_typval_inner(
         if p_bytes[0] != b'%' {
             let rem = &p_bytes[1..];
             let n = 1 + rem.iter().position(|&b| b == b'%').unwrap_or(rem.len());
-            if str_avail {
-                let avail = str_m - str_l;
-                let copy_len = n.min(avail);
-                str_out[str_l..str_l + copy_len].copy_from_slice(&p_bytes[..copy_len]);
-                str_avail = n < avail;
-            }
+            out.put(&p_bytes[..n]);
             p = &p[n..];
-            str_l += n;
         } else {
             let mut min_field_width: usize = 0;
             let mut precision: usize = 0;
@@ -1615,14 +1839,15 @@ fn vim_vsnprintf_typval_inner(
             let mut alternate_form = false;
             let mut force_sign = false;
             let mut space_for_positive: i32 = 1;
-            let mut length_modifier: u8 = 0;
-            let mut tmp = [0u8; TMP_LEN];
+            // Only numeric conversions use this, so text conversions skip
+            // clearing it.
+            let mut tmp: [u8; TMP_LEN];
             let uchar_arg: [u8; 1];
             let mut str_arg_slice: &[u8] = b"";
             let mut str_arg_l: usize;
             let mut number_of_zeros_to_pad: usize = 0;
             let mut zero_padding_insertion_ind: usize = 0;
-            let mut tofree: Option<std::ffi::CString> = None;
+            let arg_text: Option<Cow<'_, CStr>>;
             let mut pos_arg: i32 = -1;
 
             p = &p[1..];
@@ -1770,40 +1995,34 @@ fn vim_vsnprintf_typval_inner(
                 }
             }
 
-            if let Some(&lm) = p.to_bytes().first()
-                && matches!(lm, b'h' | b'l' | b'z')
-            {
-                length_modifier = lm;
-                p = &p[1..];
-                if length_modifier == b'l' && p.to_bytes().first() == Some(&b'l') {
-                    length_modifier = b'L';
-                    p = &p[1..];
-                }
-            }
+            let (mut int_type, modifier_len) = IntType::parse(p.to_bytes());
+            p = &p[modifier_len..];
 
             let mut fmt_spec: u8 = p.to_bytes().first().copied().unwrap_or(0);
             match fmt_spec {
                 b'i' => fmt_spec = b'd',
                 b'D' => {
                     fmt_spec = b'd';
-                    length_modifier = b'l';
+                    int_type = IntType::Long;
                 }
                 b'U' => {
                     fmt_spec = b'u';
-                    length_modifier = b'l';
+                    int_type = IntType::Long;
                 }
                 b'O' => {
                     fmt_spec = b'o';
-                    length_modifier = b'l';
+                    int_type = IntType::Long;
                 }
                 _ => {}
             }
 
+            // A Vimscript number keeps its 64 bits unless a modifier says
+            // otherwise.
             if matches!(fmt_spec, b'd' | b'u' | b'o' | b'x' | b'X')
                 && tvs.is_some()
-                && length_modifier == 0
+                && int_type == IntType::Int
             {
-                length_modifier = b'L';
+                int_type = IntType::LongLong;
             }
 
             if pos_arg != -1 {
@@ -1828,7 +2047,8 @@ fn vim_vsnprintf_typval_inner(
                         }
                         b's' | b'S' => {
                             let str_arg_opt: Option<&[u8]> = if let Some(ref mut tvs_slice) = tvs {
-                                tv_str(tvs_slice, &mut arg_idx, &mut tofree).map(CStr::to_bytes)
+                                arg_text = tv_str(tvs_slice, &mut arg_idx);
+                                arg_text.as_deref().map(CStr::to_bytes)
                             } else {
                                 fmt_arg_val(fmt_args, &mut arg_idx).as_bytes()
                             };
@@ -1869,6 +2089,7 @@ fn vim_vsnprintf_typval_inner(
                     }
                 }
                 b'd' | b'u' | b'b' | b'B' | b'o' | b'x' | b'X' | b'p' => {
+                    tmp = [0; TMP_LEN];
                     let mut arg_sign: i32 = 0;
                     let mut arg: i64 = 0;
                     let mut uarg: u64 = 0;
@@ -1891,98 +2112,25 @@ fn vim_vsnprintf_typval_inner(
                         };
                         arg_sign = i32::from(uarg != 0);
                     } else if fmt_spec == b'd' {
-                        match length_modifier {
-                            0 => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as i32
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_i64() as i32
-                                };
-                                arg = i64::from(v);
-                            }
-                            b'h' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as i32
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_i64() as i32
-                                };
-                                arg = i64::from(v as i16);
-                            }
-                            b'l' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as i64
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_i64()
-                                };
-                                arg = v;
-                            }
-                            b'L' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as i64
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_i64()
-                                };
-                                arg = v;
-                            }
-                            b'z' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as isize
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_i64() as isize
-                                };
-                                arg = v as i64;
-                            }
-                            _ => {}
-                        }
+                        arg = if let Some(ref tvs_slice) = tvs {
+                            wrap_signed(tv_nr(tvs_slice, &mut arg_idx), int_type.bits())
+                        } else {
+                            let n = fmt_arg_val(fmt_args, &mut arg_idx).as_i64();
+                            wrap_signed(n, int_type.arg_bits())
+                        };
                         if arg > 0 {
                             arg_sign = 1;
                         } else if arg < 0 {
                             arg_sign = -1;
                         }
                     } else {
-                        match length_modifier {
-                            0 => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as u32
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_u64() as u32
-                                };
-                                uarg = u64::from(v);
-                            }
-                            b'h' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as u32
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_u64() as u32
-                                };
-                                uarg = u64::from(v as u16);
-                            }
-                            b'l' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as u64
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_u64()
-                                };
-                                uarg = v;
-                            }
-                            b'L' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as u64
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_u64()
-                                };
-                                uarg = v;
-                            }
-                            b'z' => {
-                                let v = if let Some(ref tvs_slice) = tvs {
-                                    tv_nr(tvs_slice, &mut arg_idx) as usize
-                                } else {
-                                    fmt_arg_val(fmt_args, &mut arg_idx).as_u64() as usize
-                                };
-                                uarg = v as u64;
-                            }
-                            _ => {}
-                        }
+                        uarg = if let Some(ref tvs_slice) = tvs {
+                            let n = tv_nr(tvs_slice, &mut arg_idx) as u64;
+                            wrap_unsigned(n, int_type.bits())
+                        } else {
+                            let n = fmt_arg_val(fmt_args, &mut arg_idx).as_u64();
+                            wrap_unsigned(n, int_type.arg_bits())
+                        };
                         arg_sign = i32::from(uarg != 0);
                     }
 
@@ -2123,6 +2271,7 @@ fn vim_vsnprintf_typval_inner(
                     str_arg_slice = &tmp;
                 }
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                    tmp = [0; TMP_LEN];
                     let mut remove_trailing_zeroes = false;
 
                     let f = if let Some(ref tvs_slice) = tvs {
@@ -2274,94 +2423,58 @@ fn vim_vsnprintf_typval_inner(
 
             if !justify_left && min_field_width > str_arg_l + number_of_zeros_to_pad {
                 let pn = min_field_width - (str_arg_l + number_of_zeros_to_pad);
-                if str_avail {
-                    let avail = str_m - str_l;
-                    let fill_len = pn.min(avail);
-                    str_out[str_l..str_l + fill_len].fill(if zero_padding { b'0' } else { b' ' });
-                    str_avail = pn < avail;
-                }
-                str_l += pn;
+                out.put_fill(if zero_padding { b'0' } else { b' ' }, pn);
             }
 
             if number_of_zeros_to_pad == 0 {
                 zero_padding_insertion_ind = 0;
             } else {
-                if zero_padding_insertion_ind > 0 {
-                    let zn = zero_padding_insertion_ind;
-                    if str_avail {
-                        let avail = str_m - str_l;
-                        let copy_len = zn.min(avail);
-                        str_out[str_l..str_l + copy_len]
-                            .copy_from_slice(&str_arg_slice[..copy_len]);
-                        str_avail = zn < avail;
-                    }
-                    str_l += zn;
-                }
-
-                let zn = number_of_zeros_to_pad;
-                if str_avail {
-                    let avail = str_m - str_l;
-                    let fill_len = zn.min(avail);
-                    str_out[str_l..str_l + fill_len].fill(b'0');
-                    str_avail = zn < avail;
-                }
-                str_l += zn;
+                out.put(&str_arg_slice[..zero_padding_insertion_ind]);
+                out.put_fill(b'0', number_of_zeros_to_pad);
             }
 
             if str_arg_l > zero_padding_insertion_ind {
-                let sn = str_arg_l - zero_padding_insertion_ind;
-                if str_avail {
-                    let avail = str_m - str_l;
-                    let copy_len = sn.min(avail);
-                    str_out[str_l..str_l + copy_len].copy_from_slice(
-                        &str_arg_slice
-                            [zero_padding_insertion_ind..zero_padding_insertion_ind + copy_len],
-                    );
-                    str_avail = sn < avail;
-                }
-                str_l += sn;
+                out.put(&str_arg_slice[zero_padding_insertion_ind..str_arg_l]);
             }
 
             if justify_left && min_field_width > str_arg_l + number_of_zeros_to_pad {
                 let pn = min_field_width - (str_arg_l + number_of_zeros_to_pad);
-                if str_avail {
-                    let avail = str_m - str_l;
-                    let fill_len = pn.min(avail);
-                    str_out[str_l..str_l + fill_len].fill(b' ');
-                    str_avail = pn < avail;
-                }
-                str_l += pn;
-            }
-
-            drop(tofree);
-        }
-    }
-
-    if !had_error {
-        if str_m > 0 {
-            str_out[str_l.min(str_m - 1)] = 0;
-        }
-
-        if let Some(ref tvs_slice) = tvs {
-            let check_idx = if num_posarg != 0 {
-                num_posarg as usize
-            } else {
-                (arg_idx - 1) as usize
-            };
-            if tvs_slice
-                .get(check_idx)
-                .is_some_and(|tv| tv.var_type() != VarType::VarUnknown)
-            {
-                emsg(gettext(E_TOO_MANY_ARGS));
+                out.put_fill(b' ', pn);
             }
         }
     }
 
-    str_l as i32
+    if had_error {
+        return Err(FormatAborted);
+    }
+
+    if let Some(ref tvs_slice) = tvs {
+        let check_idx = if layout.num_posarg != 0 {
+            layout.num_posarg
+        } else {
+            (arg_idx - 1) as usize
+        };
+        if tvs_slice
+            .get(check_idx)
+            .is_some_and(|tv| tv.var_type() != VarType::VarUnknown)
+        {
+            emsg(gettext(E_TOO_MANY_ARGS));
+        }
+    }
+
+    Ok(())
 }
 
 pub fn format_to_buf_fmt(str_out: &mut [u8], fmt: Option<&CStr>, args: &[FmtVal<'_>]) -> i32 {
-    vim_vsnprintf_typval_inner(str_out, fmt, None, args)
+    let fmt = fmt.unwrap_or(c"");
+    let Ok(layout) = parse_fmt_types(fmt, None) else {
+        return 0;
+    };
+    let mut out = TruncatingBuf::new(str_out);
+    match vim_vsnprintf_typval_inner(&mut out, fmt, &layout, None, args) {
+        Ok(()) => out.finish() as i32,
+        Err(FormatAborted) => 0,
+    }
 }
 
 pub fn format_to_buf_add_fmt(str_out: &mut [u8], fmt: Option<&CStr>, args: &[FmtVal<'_>]) -> i32 {
@@ -2441,8 +2554,18 @@ use crate::eval::K_LIST_LEN_UNKNOWN_CONST;
 use crate::regexp::NUMBUFLEN;
 pub use format_to_buf_safelen;
 
-pub fn format_typval_to_buf(str_out: &mut [u8], fmt: Option<&CStr>, tvs: &mut [TypVal]) -> i32 {
-    vim_vsnprintf_typval_inner(str_out, fmt, Some(tvs), &[])
+/// Formats `fmt` with Vimscript arguments, as `printf()` does. The text
+/// ends at the first NUL, which only `%c` can produce.
+///
+/// Errors are reported as messages, and the text formatted before an error
+/// is returned; `printf()` decides from `did_emsg` whether to use it.
+pub fn format_typval(fmt: &CStr, tvs: &mut [TypVal]) -> Vec<NonZero<u8>> {
+    let Ok(layout) = parse_fmt_types(fmt, Some(tvs)) else {
+        return Vec::new();
+    };
+    let mut out = CText::with_capacity(layout.len_hint);
+    let _ = vim_vsnprintf_typval_inner(&mut out, fmt, &layout, Some(tvs), &[]);
+    out.bytes
 }
 
 pub fn reverse_text(bytes: &[u8]) -> std::ffi::CString {
@@ -3290,6 +3413,18 @@ mod tests {
     }
 
     #[test]
+    fn wrap_keeps_the_low_bits_as_a_c_cast_does() {
+        assert_eq!(wrap_signed(0x1_0000_0001, 32), 1);
+        assert_eq!(wrap_signed(0x8000_0000, 32), -0x8000_0000);
+        assert_eq!(wrap_signed(-0x8000_0001, 32), 0x7fff_ffff);
+        assert_eq!(wrap_signed(0x1_8001, 16), -32767);
+        assert_eq!(wrap_signed(i64::MIN, 64), i64::MIN);
+        assert_eq!(wrap_unsigned(u64::MAX, 32), 0xffff_ffff);
+        assert_eq!(wrap_unsigned(u64::MAX, 16), 0xffff);
+        assert_eq!(wrap_unsigned(u64::MAX, 64), u64::MAX);
+    }
+
+    #[test]
     fn vim_strnsave_unquoted_and_strrep_and_format_typeof_work() {
         let unquoted = vim_strnsave_unquoted(b"\"/bin/sh\"");
         assert_eq!(unquoted.to_str().unwrap(), "/bin/sh");
@@ -3470,5 +3605,48 @@ mod tests {
                 assert_eq!(rev.as_bytes(), exp);
             }
         }
+    }
+
+    /// Text whose length the format and its string arguments determine is
+    /// formatted into one allocation of exactly the size a `CString` needs.
+    #[test]
+    fn format_typval_reserves_the_text_once() {
+        let num = |n| TypVal {
+            v_lock: 0,
+            value: TvValue::Number(n),
+        };
+        let text = |s: &[u8]| TypVal {
+            v_lock: 0,
+            value: TvValue::from_bytes(s),
+        };
+        let long = [b'x'; 1000];
+        let null = TypVal {
+            v_lock: 0,
+            value: TvValue::NULL_STRING,
+        };
+        let cases: [(&CStr, Vec<TypVal>, usize); 7] = [
+            (c"%s", vec![text(&long)], 1000),
+            (c"[%1500s]", vec![text(b"pad")], 1502),
+            (c"%-20s %5d|", vec![text(b"name"), num(42)], 27),
+            (
+                c"%*s|%-*s",
+                vec![num(30), text(b"a"), num(-40), text(b"b")],
+                71,
+            ),
+            (c"%2$.*1$s", vec![num(3), text(&long)], 3),
+            (c"%.0s%5%%%", vec![text(&long)], 6),
+            (c"%s|", vec![null], 1),
+        ];
+        for (fmt, mut tvs, len) in cases {
+            tvs.push(TypVal::new());
+            let out = format_typval(fmt, &mut tvs);
+            assert_eq!(out.len(), len, "{fmt:?}");
+            assert_eq!(out.capacity(), len + 1, "{fmt:?}");
+        }
+
+        // Formatting rejects this width, so nothing is reserved for it.
+        let tvs = [num(2_000_000_000), text(b"x")];
+        let layout = parse_fmt_types(c"%*s", Some(&tvs));
+        assert_eq!(layout.ok().map(|layout| layout.len_hint), Some(1));
     }
 }

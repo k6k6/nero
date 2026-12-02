@@ -66,6 +66,69 @@ describe('printf()', function()
       pcall_err(command, 'call printf("%b", 3.1415926535)')
     )
   end)
+  it('formats a null string as an empty string', function()
+    eq('[]', eval([[printf('[%s]', v:_null_string)]]))
+    eq('[]', eval([[printf('[%S]', v:_null_string)]]))
+    eq('[   ]', eval([[printf('[%3s]', v:_null_string)]]))
+    eq('[  |]', eval([[printf('[%-2s|%.1s]', v:_null_string, v:_null_string)]]))
+    eq('[]', eval([[printf('[%s]', $NVIM_TEST_PRINTF_UNSET)]]))
+  end)
+  it('ends the text at a NUL from %c', function()
+    eq('a', eval([[printf('a%cb', 0)]]))
+    eq('    ', eval([[printf('%5c|', 256)]]))
+    eq('', eval([[printf('%-3c|', 512)]]))
+    eq(string.rep('x', 30), eval([[printf('%s%c%s', repeat('x', 30), 0, 'y')]]))
+    eq(
+      'Vim(call):E766: Insufficient arguments for printf()',
+      pcall_err(command, [[call printf('%c%d', 0)]])
+    )
+  end)
+  it('reports an error once under :silent!', function()
+    local function count_errors(cmd, code)
+      local _, count = fn.execute('silent! ' .. cmd):gsub(code, '')
+      return count
+    end
+    eq(1, count_errors([[let g:r = printf('x%dy')]], 'E766:'))
+    eq('x0y', api.nvim_get_var('r'))
+    eq(1, count_errors([[let g:r = printf('%d', 1, 2)]], 'E767:'))
+    eq('1', api.nvim_get_var('r'))
+  end)
+  it('reads the l modifier as a C long', function()
+    -- long has 32 bits on Windows and 64 bits elsewhere.
+    local win = t.is_os('win')
+    eq(
+      win and '1|4294967295|ffffffff|FFFFFFFF|10'
+        or '4294967297|18446744073709551615|ffffffffffffffff|FFFFFFFFFFFFFFFF|40000000010',
+      eval([[printf('%ld|%lu|%lx|%lX|%lo', 0x100000001, -1, -1, -1, 0x100000008)]])
+    )
+    eq(
+      win and '1|4294967295|10' or '4294967297|18446744073709551615|40000000010',
+      eval([[printf('%D|%U|%O', 0x100000001, -1, 0x100000008)]])
+    )
+    eq(
+      win and '2147483647|-2147483648|    7|7    |-0007|0xff|010'
+        or '-2147483649|+2147483648|4294967303|4294967303|-4294967303|0x1000000ff|040000000010',
+      eval(
+        [[printf('%ld|%+ld|%5ld|%-5ld|%05ld|%#lx|%#lo', -0x80000001, 0x80000000, ]]
+          .. [[0x100000007, 0x100000007, -0x100000007, 0x1000000ff, 0x100000008)]]
+      )
+    )
+    eq(
+      win and '2 1' or '8589934594 4294967297',
+      eval([[printf('%2$ld %1$ld', 0x100000001, 0x200000002)]])
+    )
+  end)
+  it('keeps 64 bits without a modifier or with ll', function()
+    eq(
+      '4294967297|18446744073709551615|ffffffffffffffff|4294967297|18446744073709551615',
+      eval([[printf('%d|%u|%x|%lld|%llu', 0x100000001, -1, -1, 0x100000001, -1)]])
+    )
+    eq('-32767|65535', eval([[printf('%hd|%hu', 0x18001, -1)]]))
+    eq(
+      'Vim(echo):E684: List index out of range: 4294967297',
+      pcall_err(command, 'echo [1][0x100000001]')
+    )
+  end)
   it('works with %p correctly', function()
     local null_ret = nil
     local seen_rets = {}

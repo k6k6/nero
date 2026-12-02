@@ -4699,8 +4699,8 @@ fn nothing_conv_func_start(tv: &mut TypVal) -> bool {
             return true;
         }
     } else {
-        let fun = tv_take_string(tv);
-        func_unref(fun.as_deref());
+        func_unref(tv.value.string_cstr());
+        tv.value = TvValue::NULL_FUNC;
     }
     false
 }
@@ -4726,7 +4726,7 @@ fn nothing_convert_one_value(
     tv.v_lock = VAR_UNLOCKED;
     match tv.var_type() {
         VarType::VarString => {
-            let _ = tv_take_string(tv);
+            tv.value = TvValue::NULL_STRING;
         }
         VarType::VarNumber => {
             tv.value = crate::eval::typval::TvValue::Number(0);
@@ -5013,7 +5013,7 @@ pub fn tv_clear(tv: &mut TypVal) {
             return;
         }
         VarType::VarString => {
-            let _ = tv_take_string(tv);
+            tv.value = TvValue::NULL_STRING;
             tv.v_lock = VAR_UNLOCKED;
             return;
         }

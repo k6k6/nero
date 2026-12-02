@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::{CStr, CString};
+use std::num::NonZero;
 
 use super::typval::{
     BlobId, DictId, ListId, PartialId, TvBlob, TvDict, TvList, TvPartial, VarType,
@@ -22,6 +23,18 @@ impl InlineText {
         Self {
             bytes: buffer,
             len: bytes.len() as u8,
+        }
+    }
+
+    #[inline]
+    fn from_text(text: &[NonZero<u8>]) -> Self {
+        let mut buffer = [0; 22];
+        for (byte, &c) in buffer[..text.len()].iter_mut().zip(text) {
+            *byte = c.get();
+        }
+        Self {
+            bytes: buffer,
+            len: text.len() as u8,
         }
     }
 
@@ -119,6 +132,16 @@ impl TvValue {
     #[inline]
     pub fn from_opt_bytes(bytes: Option<&[u8]>) -> Self {
         bytes.map_or(Self::NULL_STRING, Self::from_bytes)
+    }
+
+    /// Takes ownership of `text`, which cannot contain a NUL.
+    #[inline]
+    pub fn from_vec(text: Vec<NonZero<u8>>) -> Self {
+        if text.len() <= 21 {
+            Self::InlineString(InlineText::from_text(&text))
+        } else {
+            Self::String(Some(CString::from(text)))
+        }
     }
 
     #[inline]

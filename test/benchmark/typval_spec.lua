@@ -27,6 +27,14 @@ describe('Vimscript value perf', function()
         endfor
         return total
       endfunction
+
+      function! ValueShortStringWork(count)
+        let total = 0
+        for i in range(a:count)
+          let total += len(tolower('Short Text'))
+        endfor
+        return total
+      endfunction
     ]])
   end)
 
@@ -52,5 +60,17 @@ describe('Vimscript value perf', function()
       return (vim.uv.hrtime() - start) / count / 1000
     end)
     print(('\ntypval nested deepcopy: %.6f us/iteration'):format(elapsed))
+  end)
+
+  it('frees short string arguments and results', function()
+    local elapsed = n.exec_lua(function()
+      vim.fn.ValueShortStringWork(1000)
+      collectgarbage('collect')
+      local count = 100000
+      local start = vim.uv.hrtime()
+      assert(vim.fn.ValueShortStringWork(count) == count * 10)
+      return (vim.uv.hrtime() - start) / count / 1000
+    end)
+    print(('\ntypval short strings: %.6f us/iteration'):format(elapsed))
   end)
 end)
