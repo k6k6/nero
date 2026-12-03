@@ -26,9 +26,20 @@ fixes together. Merge each group's final upstream commit with
 `git merge --no-ff --no-commit <sha>` to preserve the upstream history.
 
 For each batch, review the merged code against local behavior, resolve conflicts
-and logic errors, and run the affected release tests. Compare relevant hot paths
-with the previous batch. Record the upstream range, changes, fixes and validation
-in its merge commit and report the result before starting the next batch.
+and logic errors, and run Rust tests, the full release functional suite and the
+legacy Vim suite. Use `NVIM_TEST_INTEG=1` for release integration coverage. Keep a
+release binary for each batch and compare the same benchmark corpus with the
+previous batch. Include all eight `test/benchmark/fileio_spec.lua` scenarios and
+the first edits after loading in `test/benchmark/memline_spec.lua`, even when the
+batch changes another subsystem. Alternate the two binaries on the same CPU and
+record file sizes, cache conditions, timing samples and memory growth. Record
+first opens and repeated opens separately when memory reclamation affects them.
+
+Keep binaries, source revisions and logs under `target/` so a cleared temporary
+directory does not erase the evidence. Report baseline failures, test fixture
+adjustments, skips and untested platforms explicitly. Record the upstream range,
+changes, fixes and validation in each merge commit and report the result before
+starting the next batch.
 
 Syncing with Upstream (`neovim/neovim`)
 ---------------------------------------
