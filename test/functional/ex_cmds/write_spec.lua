@@ -7,6 +7,7 @@ local eq, eval, clear, write_file, source, insert =
   t.eq, n.eval, n.clear, t.write_file, n.source, n.insert
 local pcall_err = t.pcall_err
 local command = n.command
+local exec_lua = n.exec_lua
 local feed_command = n.feed_command
 local fn = n.fn
 local api = n.api
@@ -74,6 +75,35 @@ describe(':write', function()
     ]])
     eq(eval("['content0']"), eval("readfile('Xtest_bkc_file.txt')"))
     eq(eval("['content1']"), eval("readfile('Xtest_bkc_link.txt')"))
+  end)
+
+  it('&backupcopy=auto copies a device it did not examine #291', function()
+    skip(not is_os('win'), 'NUL is a Windows device')
+    t.mkdir('Xtest_write')
+    command('set nofsync backupskip= backupcopy=auto')
+    command('file Xtest_bkc_file.txt')
+    -- Deciding to rename creates a probe file next to the written file.
+    exec_lua(function()
+      _G.names = {}
+      _G.watcher = assert(vim.uv.new_fs_event())
+      _G.watcher:start(vim.fn.fnamemodify('Xtest_write', ':p'), {}, function(_, name)
+        table.insert(_G.names, name)
+      end)
+    end)
+    command('silent write! Xtest_write/NUL')
+    write_file('Xtest_write/Xsentinel', '')
+    t.retry(nil, nil, function()
+      eq(true, exec_lua('return vim.list_contains(_G.names, "Xsentinel")'))
+    end)
+    eq(
+      {},
+      exec_lua(function()
+        _G.watcher:close()
+        return vim.tbl_filter(function(name)
+          return name ~= 'Xsentinel'
+        end, _G.names)
+      end)
+    )
   end)
 
   it('appends FIFO file', function()
@@ -208,6 +238,61 @@ describe(':write', function()
 
     local tail = string.sub(read_file(fname) or '', -10)
     eq('bbbbbbbbbb', tail)
+  end)
+
+  local function read_bytes(name)
+    local f = assert(io.open(name, 'rb'))
+    local bytes = f:read('*a')
+    f:close()
+    return bytes
+  end
+
+  it('writes text and line breaks across the 8 KiB write buffer', function()
+    -- The first line fills the buffer up to its last byte, so a CR-LF straddles it; the next one
+    -- is longer than the buffer. NL in the text is NUL in the file, CR is NL for 'fileformat' mac.
+    local lines = { ('a'):rep(1024 * 8 - 1), ('b'):rep(20000) }
+    for i = 1, 600 do
+      lines[#lines + 1] = ('c'):rep(i % 37) .. '\n\r' .. ('d'):rep(i % 11)
+    end
+    fn.setline(1, lines)
+    for _, ff in ipairs({ 'unix', 'dos', 'mac' }) do
+      local eol = ({ unix = '\n', dos = '\r\n', mac = '\r' })[ff]
+      local cr = ff == 'mac' and '\n' or '\r'
+      local expected = {}
+      for i, line in ipairs(lines) do
+        expected[i] = line:gsub('\n', '\0'):gsub('\r', cr) .. eol
+      end
+      command('set fileformat=' .. ff)
+      command('write! ' .. fname)
+      eq(table.concat(expected), read_bytes(fname))
+    end
+  end)
+
+  it('converts characters that straddle the 8 KiB write buffer', function()
+    -- The 4096th 'é' straddles the end of the buffer.
+    fn.setline(1, { 'a' .. ('é'):rep(5000), 'x', 'y€z', 'w' })
+    command('set fileformat=unix')
+
+    command('set fileencoding=utf-16le')
+    command('write ' .. fname)
+    eq('a\0' .. ('\233\0'):rep(5000) .. '\n\0x\0\n\0y\0\172\32z\0\n\0w\0\n\0', read_bytes(fname))
+
+    command('set fileencoding=latin1')
+    t.matches(' CONVERSION ERROR in line 3;', n.exec_capture('write! ' .. fname))
+    eq('a' .. ('\233'):rep(5000) .. '\nx\ny\191z\nw\n', read_bytes(fname))
+  end)
+
+  it('converts each byte of an illegal sequence cut short by a NUL', function()
+    api.nvim_buf_set_lines(0, 0, -1, true, { 'a\226\130\0b\240\159\152\0c' })
+    command('set fileformat=unix')
+
+    command('set fileencoding=latin1')
+    command('write! ' .. fname)
+    eq('a\226\130\0b\240\159\152\0c\n', read_bytes(fname))
+
+    command('set fileencoding=utf-16le')
+    command('write! ' .. fname)
+    eq('a\0\226\0\130\0\0\0b\0\240\0\159\0\152\0\0\0c\0\n\0', read_bytes(fname))
   end)
 
   it('converts to CP1251 with iconv', function()

@@ -106,7 +106,8 @@ struct BwError {
 struct BwInfo {
     bw_fd: i32,
     bw_buf: Vec<u8>,
-    bw_len: i32,
+    /// Number of bytes at the start of `bw_buf` waiting to be written.
+    bw_len: usize,
     bw_flags: i32,
     bw_first: i32,
     bw_conv_buf: Vec<u8>,
@@ -176,145 +177,186 @@ fn ucs2bytes(mut c: u32, out: &mut [u8], pos: &mut usize, flags: i32) -> bool {
     error
 }
 
-fn buf_write_convert_with_iconv(ip: &mut BwInfo, use_conv_buf: &mut bool, lenp: &mut i32) -> i32 {
-    let len = *lenp as usize;
-    let from_vec;
-    let mut from_rem: &[u8] = if *use_conv_buf {
-        from_vec = ip.bw_conv_buf[..len].to_vec();
-        &from_vec
-    } else {
-        &ip.bw_buf[..len]
-    };
-    let total_to = ip.bw_conv_buf.len();
-    let mut to_rem: &mut [u8] = &mut ip.bw_conv_buf[..];
+/// Where `buf_write_convert` left the bytes to write.
+#[derive(Clone, Copy)]
+enum Staged {
+    /// The first `n` bytes of `bw_buf`.
+    WriteBuf(usize),
+    /// The first `n` bytes of `bw_conv_buf`.
+    ConvBuf(usize),
+}
+
+impl BwInfo {
+    fn staged(&self, staged: Staged) -> &[u8] {
+        match staged {
+            Staged::WriteBuf(n) => &self.bw_buf[..n],
+            Staged::ConvBuf(n) => &self.bw_conv_buf[..n],
+        }
+    }
+
+    /// Appends as much of a line's text to `bw_buf` as fits, writing NL as NUL
+    /// and, for 'fileformat' "mac", CR as NL. Returns the number of bytes
+    /// appended.
+    fn append_text(&mut self, text: &[u8], mac: bool) -> usize {
+        let start = self.bw_len;
+        let n = text.len().min(self.bw_buf.len() - start);
+        let pairs = self.bw_buf[start..start + n].iter_mut().zip(&text[..n]);
+        if mac {
+            for (out, &c) in pairs {
+                *out = match c {
+                    NL_CHAR => 0,
+                    CAR_CHAR => NL_CHAR,
+                    c => c,
+                };
+            }
+        } else {
+            for (out, &c) in pairs {
+                *out = if c == NL_CHAR { 0 } else { c };
+            }
+        }
+        self.bw_len += n;
+        n
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.bw_buf[self.bw_len] = byte;
+        self.bw_len += 1;
+    }
+
+    fn is_full(&self) -> bool {
+        self.bw_len == self.bw_buf.len()
+    }
+}
+
+/// Converts the first `len` bytes of `bw_buf` into `bw_conv_buf` with iconv.
+///
+/// See `buf_write_convert` for the result.
+fn buf_write_convert_with_iconv(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
+    let conv_buflen = ip.bw_conv_buf.len();
+    let mut from: &[u8] = &ip.bw_buf[..len];
+    let mut to: &mut [u8] = &mut ip.bw_conv_buf[..];
 
     if ip.bw_first != 0 {
-        let _ = call_iconv(ip.bw_iconv_fd, None, &mut to_rem);
+        let _ = call_iconv(ip.bw_iconv_fd, None, &mut to);
         ip.bw_first = 0;
     }
 
-    if call_iconv(ip.bw_iconv_fd, Some(&mut from_rem), &mut to_rem) == usize::MAX
+    if call_iconv(ip.bw_iconv_fd, Some(&mut from), &mut to) == usize::MAX
         && os_errno() != ICONV_EINVAL
     {
         ip.bw_conv_error = 1;
-        return -1;
+        return None;
     }
 
-    *use_conv_buf = true;
-    *lenp = (total_to - to_rem.len()) as i32;
-
-    (len - from_rem.len()) as i32
+    Some((len - from.len(), Staged::ConvBuf(conv_buflen - to.len())))
 }
 
-fn buf_write_convert(ip: &mut BwInfo, use_conv_buf: &mut bool, lenp: &mut i32) -> i32 {
+/// Converts the first `len` bytes of `bw_buf` from UTF-8 to 'fileencoding'.
+///
+/// Returns how many of those bytes were consumed, which is fewer than `len`
+/// when they end with an incomplete character, and where the converted bytes
+/// are. Returns `None` when iconv fails.
+fn buf_write_convert(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
     let flags = ip.bw_flags;
-    let mut wlen = *lenp;
-    let conv_buflen = ip.bw_conv_buf.len();
+    if (flags & (FIO_UCS4 | FIO_UTF16 | FIO_UCS2 | FIO_LATIN1)) == 0 {
+        // iconv is only opened for an encoding without a built-in conversion.
+        return if ip.bw_iconv_fd == -1 {
+            Some((len, Staged::WriteBuf(len)))
+        } else {
+            buf_write_convert_with_iconv(ip, len)
+        };
+    }
 
-    if (flags & (FIO_UCS4 | FIO_UTF16 | FIO_UCS2 | FIO_LATIN1)) != 0 {
-        let mut p_idx = 0usize;
-        wlen = 0;
-        while wlen < *lenp {
-            let w_usize = wlen as usize;
-            let n = utf_ptr2len_len(
-                crate::memory::bytes_until_nul(&ip.bw_buf[w_usize..]),
-                *lenp - wlen,
-            );
-            if n > *lenp - wlen {
+    // Latin1 can only get shorter, so it is converted in place.
+    let latin1 = (flags & FIO_LATIN1) != 0;
+    let conv_buflen = ip.bw_conv_buf.len();
+    let mut out = 0usize;
+    let mut consumed = 0usize;
+    while consumed < len {
+        let pending = &ip.bw_buf[consumed..len];
+        let n = utf_ptr2len_len(pending);
+        if n > pending.len() {
+            // Keep an incomplete character for the next call.
+            break;
+        }
+        let c: u32 = if n > 1 {
+            utf_ptr2char(&pending[..n]) as u32
+        } else {
+            u32::from(pending[0])
+        };
+
+        if !latin1 {
+            let need = if (flags & FIO_UCS4) != 0 || ((flags & FIO_UTF16) != 0 && c >= 0x10000) {
+                4
+            } else {
+                2
+            };
+            if out + need > conv_buflen {
                 break;
             }
-            let c: u32 = if n > 1 {
-                utf_ptr2char(&ip.bw_buf[w_usize..]) as u32
-            } else {
-                u32::from(ip.bw_buf[w_usize])
-            };
-
-            if (flags & FIO_LATIN1) == 0 {
-                let mut need: usize = if (flags & FIO_UCS4) != 0 { 4 } else { 2 };
-                if (flags & FIO_UTF16) != 0 && c >= 0x10000 {
-                    need = 4;
-                }
-                if p_idx + need > conv_buflen {
-                    return 0;
-                }
-            }
-
-            let err = if (flags & FIO_LATIN1) != 0 {
-                ucs2bytes(c, &mut ip.bw_buf, &mut p_idx, flags)
-            } else {
-                ucs2bytes(c, &mut ip.bw_conv_buf, &mut p_idx, flags)
-            };
-            if err && ip.bw_conv_error == 0 {
-                ip.bw_conv_error = 1;
-                ip.bw_conv_error_lnum = ip.bw_start_lnum;
-            }
-            if c == NL {
-                ip.bw_start_lnum += 1;
-            }
-            wlen += n;
         }
-        if (flags & FIO_LATIN1) != 0 {
-            *use_conv_buf = false;
-            *lenp = p_idx as i32;
+
+        let err = if latin1 {
+            ucs2bytes(c, &mut ip.bw_buf, &mut out, flags)
         } else {
-            *use_conv_buf = true;
-            *lenp = p_idx as i32;
+            ucs2bytes(c, &mut ip.bw_conv_buf, &mut out, flags)
+        };
+        if err && ip.bw_conv_error == 0 {
+            ip.bw_conv_error = 1;
+            ip.bw_conv_error_lnum = ip.bw_start_lnum;
         }
+        if c == NL {
+            ip.bw_start_lnum += 1;
+        }
+        consumed += n;
     }
 
-    if ip.bw_iconv_fd != -1 {
-        return buf_write_convert_with_iconv(ip, use_conv_buf, lenp);
-    }
-
-    wlen
-}
-
-fn buf_write_bytes(ip: &mut BwInfo) -> bool {
-    let mut use_conv_buf = false;
-    let mut len = ip.bw_len;
-    let flags = ip.bw_flags;
-
-    if (flags & FIO_NOCONVERT) == 0 {
-        let converted = buf_write_convert(ip, &mut use_conv_buf, &mut len);
-        if converted < 0 {
-            return false;
-        }
-        let remaining = ip.bw_len - converted;
-        ip.bw_len = remaining;
-
-        if ip.bw_fd >= 0 {
-            let buf_slice = if use_conv_buf {
-                &ip.bw_conv_buf[..len as usize]
-            } else {
-                &ip.bw_buf[..len as usize]
-            };
-            let wlen = write_eintr(ip.bw_fd, buf_slice) as i32;
-            if wlen < len {
-                return false;
-            }
-        }
-
-        if remaining > 0 {
-            let c = converted as usize;
-            let r = remaining as usize;
-            ip.bw_buf.as_mut_slice().copy_within(c..c + r, 0);
-        }
+    let staged = if latin1 {
+        Staged::WriteBuf(out)
     } else {
-        ip.bw_len = 0;
-        if ip.bw_fd >= 0 {
-            let wlen = write_eintr(ip.bw_fd, &ip.bw_buf[..len as usize]) as i32;
-            if wlen < len {
-                return false;
-            }
+        Staged::ConvBuf(out)
+    };
+    Some((consumed, staged))
+}
+
+/// Writes the pending bytes of `bw_buf`, converted to 'fileencoding' unless
+/// `FIO_NOCONVERT` is set, and moves any bytes it could not convert yet to the
+/// start of `bw_buf`.
+///
+/// Returns how many pending bytes were consumed, or `None` on failure.
+fn buf_write_bytes(ip: &mut BwInfo) -> Option<usize> {
+    let len = ip.bw_len;
+    let (consumed, staged) = if (ip.bw_flags & FIO_NOCONVERT) != 0 {
+        (len, Staged::WriteBuf(len))
+    } else {
+        buf_write_convert(ip, len)?
+    };
+    if consumed == 0 && len == ip.bw_buf.len() {
+        // A full buffer holds complete characters; converting none of them
+        // would stall the write.
+        ip.bw_conv_error = 1;
+        return None;
+    }
+    ip.bw_len = len - consumed;
+
+    if ip.bw_fd >= 0 {
+        let out = ip.staged(staged);
+        if usize::try_from(write_eintr(ip.bw_fd, out)).ok() != Some(out.len()) {
+            return None;
         }
     }
 
-    true
+    ip.bw_buf.copy_within(consumed..len, 0);
+    Some(consumed)
 }
 
-fn check_mtime(buf: &FileBuf, file_info: &FileInfo) -> bool {
+/// Asks before overwriting a file changed since it was read. Missing file
+/// info counts as a change.
+fn check_mtime(buf: &FileBuf, file_info: Option<&FileInfo>) -> bool {
     if buf.b_mtime_read.get() != 0
-        && time_differs(file_info, buf.b_mtime_read.get(), buf.b_mtime_read_ns.get())
+        && file_info.is_none_or(|file_info| {
+            time_differs(file_info, buf.b_mtime_read.get(), buf.b_mtime_read_ns.get())
+        })
     {
         msg_state().msg_scroll.set(1);
         msg_state().msg_silent.set(0);
@@ -330,7 +372,7 @@ fn check_mtime(buf: &FileBuf, file_info: &FileInfo) -> bool {
     true
 }
 
-fn make_bom(buf_in: &mut [u8], name: &CStr) -> i32 {
+fn make_bom(buf_in: &mut [u8], name: &CStr) -> usize {
     let flags = get_fio_flags(Some(name));
 
     if flags == FIO_LATIN1 || flags == 0 {
@@ -344,7 +386,7 @@ fn make_bom(buf_in: &mut [u8], name: &CStr) -> i32 {
     }
     let mut pos = 0usize;
     let _ = ucs2bytes(0xfeff, buf_in, &mut pos, flags);
-    pos as i32
+    pos
 }
 
 struct BufWriteNames {
@@ -713,75 +755,87 @@ fn emit_err(e: &mut BwError, iobuff: &[u8], msg_id: Option<&CStr>) {
     e.msg = None;
 }
 
-#[cfg(not(windows))]
-fn get_fileinfo_os(
-    fname: Option<&CStr>,
-    file_info_old: &mut FileInfo,
-    _overwriting: bool,
-    perm: &mut i32,
-    device: &mut bool,
-    newfile: &mut bool,
-    err: &mut BwError,
-) -> bool {
-    let fname_cstr = fname.unwrap_or(c"");
-    *perm = -1;
-    if !os_fileinfo(fname_cstr, file_info_old) {
-        *newfile = true;
-    } else {
-        *perm = file_info_old.stat.st_mode as i32;
-        if !s_isreg(file_info_old.stat.st_mode) {
-            if s_isdir(file_info_old.stat.st_mode) {
-                *err = set_err_num(c"E502", gettext(c"is a directory"));
-                return false;
-            }
-            if os_nodetype(fname_cstr) != NODE_WRITABLE {
-                *err = set_err_num(c"E503", gettext(c"is not a file or writable device"));
-                return false;
-            }
-            *device = true;
-            *newfile = true;
-            *perm = -1;
-        }
+/// What [`get_fileinfo`] found at the write target.
+#[derive(Default)]
+struct WriteTarget {
+    /// The existing file's info, if read. Windows reads it only when
+    /// overwriting.
+    file_info: Option<FileInfo>,
+    /// Permissions of an existing regular file.
+    perm: Option<i32>,
+    /// The target is a writable device.
+    device: bool,
+    /// The existing file is not writable.
+    readonly: bool,
+}
+
+impl WriteTarget {
+    /// Whether the write creates the file. Writing to a device counts too.
+    fn is_new(&self) -> bool {
+        self.perm.is_none()
     }
-    true
+}
+
+fn read_file_info(fname: &CStr) -> Option<FileInfo> {
+    let mut file_info = FileInfo::new();
+    os_fileinfo(fname, &mut file_info).then_some(file_info)
+}
+
+#[cfg(not(windows))]
+fn get_fileinfo_os(fname: Option<&CStr>, _overwriting: bool) -> Result<WriteTarget, BwError> {
+    let fname = fname.unwrap_or(c"");
+    let Some(file_info) = read_file_info(fname) else {
+        return Ok(WriteTarget::default());
+    };
+    let mode = file_info.stat.st_mode;
+    if s_isreg(mode) {
+        Ok(WriteTarget {
+            file_info: Some(file_info),
+            perm: Some(mode as i32),
+            ..WriteTarget::default()
+        })
+    } else if s_isdir(mode) {
+        Err(set_err_num(c"E502", gettext(c"is a directory")))
+    } else if os_nodetype(fname) != NODE_WRITABLE {
+        Err(set_err_num(
+            c"E503",
+            gettext(c"is not a file or writable device"),
+        ))
+    } else {
+        Ok(WriteTarget {
+            file_info: Some(file_info),
+            device: true,
+            ..WriteTarget::default()
+        })
+    }
 }
 
 #[cfg(windows)]
-fn get_fileinfo_os(
-    fname: Option<&CStr>,
-    file_info_old: &mut FileInfo,
-    overwriting: bool,
-    perm: &mut i32,
-    device: &mut bool,
-    newfile: &mut bool,
-    err: &mut BwError,
-) -> bool {
-    let nodetype = match fname {
-        None => NODE_OTHER,
-        Some(f) => os_nodetype(f),
+fn get_fileinfo_os(fname: Option<&CStr>, overwriting: bool) -> Result<WriteTarget, BwError> {
+    let (fname, nodetype) = match fname.map(|f| (f, os_nodetype(f))) {
+        Some((f, nodetype)) if nodetype != NODE_OTHER => (f, nodetype),
+        _ => {
+            return Err(set_err_num(
+                c"E503",
+                gettext(c"is not a file or writable device"),
+            ));
+        }
     };
-    if nodetype == NODE_OTHER {
-        *err = set_err_num(c"E503", gettext(c"is not a file or writable device"));
-        return false;
-    }
     if nodetype == NODE_WRITABLE {
-        *device = true;
-        *newfile = true;
-        *perm = -1;
-    } else {
-        let fname_cstr = fname.unwrap_or(c"");
-        *perm = os_getperm(fname_cstr);
-        if *perm < 0 {
-            *newfile = true;
-        } else if os_isdir(fname_cstr) {
-            *err = set_err_num(c"E502", gettext(c"is a directory"));
-            return false;
-        }
-        if overwriting {
-            let _ = os_fileinfo(fname_cstr, file_info_old);
-        }
+        return Ok(WriteTarget {
+            device: true,
+            ..WriteTarget::default()
+        });
     }
-    true
+    let perm = Some(os_getperm(fname)).filter(|&perm| perm >= 0);
+    if perm.is_some() && os_isdir(fname) {
+        return Err(set_err_num(c"E502", gettext(c"is a directory")));
+    }
+    Ok(WriteTarget {
+        file_info: overwriting.then(|| read_file_info(fname)).flatten(),
+        perm,
+        ..WriteTarget::default()
+    })
 }
 
 fn get_fileinfo(
@@ -789,47 +843,31 @@ fn get_fileinfo(
     fname: Option<&CStr>,
     overwriting: bool,
     forceit: bool,
-    file_info_old: &mut FileInfo,
-    perm: &mut i32,
-    device: &mut bool,
-    newfile: &mut bool,
-    readonly: &mut bool,
-    err: &mut BwError,
-) -> bool {
-    if !get_fileinfo_os(
-        fname,
-        file_info_old,
-        overwriting,
-        perm,
-        device,
-        newfile,
-        err,
-    ) {
-        return false;
+) -> Result<WriteTarget, BwError> {
+    let mut target = get_fileinfo_os(fname, overwriting)?;
+    if target.is_new() {
+        return Ok(target);
     }
 
-    *readonly = false;
-
-    if !*device && !*newfile {
-        *readonly = os_file_is_writable(fname.unwrap_or(c"")) == 0;
-
-        if !forceit && *readonly {
+    target.readonly = os_file_is_writable(fname.unwrap_or(c"")) == 0;
+    if !forceit && target.readonly {
+        return Err(
             if crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_FWRITE) {
-                *err = set_err_num(
+                set_err_num(
                     c"E504",
                     gettext(c"is read-only (cannot override: \"W\" in 'cpoptions')"),
-                );
+                )
             } else {
-                *err = set_err_num(c"E505", gettext(c"is read-only (add ! to override)"));
-            }
-            return false;
-        }
-
-        if overwriting && !forceit && !check_mtime(buf, file_info_old) {
-            return false;
-        }
+                set_err_num(c"E505", gettext(c"is read-only (add ! to override)"))
+            },
+        );
     }
-    true
+
+    // Declining to overwrite a changed file aborts without an error.
+    if overwriting && !forceit && !check_mtime(buf, target.file_info.as_ref()) {
+        return Err(set_err(None));
+    }
+    Ok(target)
 }
 
 pub fn buf_get_backup_name(
@@ -875,7 +913,7 @@ pub fn buf_get_backup_name(
 fn buf_write_make_backup(
     fname_cstr: &CStr,
     append: bool,
-    file_info_old: &mut FileInfo,
+    file_info_old: Option<&FileInfo>,
     acl: VimAcl,
     perm: i32,
     bkc: u32,
@@ -891,12 +929,13 @@ fn buf_write_make_backup(
     if (bkc & K_OPT_BKC_FLAG_YES) != 0 || append {
         *backup_copyp = true;
     } else if (bkc & K_OPT_BKC_FLAG_AUTO) != 0 {
-        if os_fileinfo_hardlinks(file_info_old) > 1
-            || !os_fileinfo_link(fname_cstr, &mut file_info)
-            || !os_fileinfo_id_equal(&file_info, file_info_old)
+        // Only the examined file at "fname", without other links, may be
+        // renamed.
+        if let Some(old) = file_info_old
+            && os_fileinfo_hardlinks(old) <= 1
+            && os_fileinfo_link(fname_cstr, &mut file_info)
+            && os_fileinfo_id_equal(&file_info, old)
         {
-            *backup_copyp = true;
-        } else {
             let fname_bytes = fname_cstr.to_bytes();
             let dirlen = fname_bytes.len() - path_tail(fname_bytes).len();
             assert!(dirlen < MAXPATHL);
@@ -921,15 +960,11 @@ fn buf_write_make_backup(
             } else {
                 #[cfg(not(windows))]
                 {
-                    let _ = os_fchown(
-                        fd,
-                        file_info_old.stat.st_uid as uv_uid_t,
-                        file_info_old.stat.st_gid as uv_gid_t,
-                    );
+                    let _ = os_fchown(fd, old.stat.st_uid as uv_uid_t, old.stat.st_gid as uv_gid_t);
                     let _ = os_fsetperm(fd, perm);
                     if !os_fileinfo(crate::memory::bytes_as_cstr(&tmp_fname), &mut file_info)
-                        || file_info.stat.st_uid != file_info_old.stat.st_uid
-                        || file_info.stat.st_gid != file_info_old.stat.st_gid
+                        || file_info.stat.st_uid != old.stat.st_uid
+                        || file_info.stat.st_gid != old.stat.st_gid
                         || (file_info.stat.st_mode as i32) != perm
                     {
                         *backup_copyp = true;
@@ -938,6 +973,8 @@ fn buf_write_make_backup(
                 os_close(fd);
                 let _ = os_remove(crate::memory::bytes_as_cstr(&tmp_fname));
             }
+        } else {
+            *backup_copyp = true;
         }
     }
 
@@ -946,13 +983,15 @@ fn buf_write_make_backup(
         let file_info_link_ok = os_fileinfo_link(fname_cstr, &mut file_info);
         if (bkc & K_OPT_BKC_FLAG_BREAKSYMLINK) != 0
             && file_info_link_ok
-            && !os_fileinfo_id_equal(&file_info, file_info_old)
+            && file_info_old.is_none_or(|old| !os_fileinfo_id_equal(&file_info, old))
         {
             *backup_copyp = false;
         }
         if (bkc & K_OPT_BKC_FLAG_BREAKHARDLINK) != 0
-            && os_fileinfo_hardlinks(file_info_old) > 1
-            && (!file_info_link_ok || os_fileinfo_id_equal(&file_info, file_info_old))
+            && file_info_old.is_some_and(|old| {
+                os_fileinfo_hardlinks(old) > 1
+                    && (!file_info_link_ok || os_fileinfo_id_equal(&file_info, old))
+            })
         {
             *backup_copyp = false;
         }
@@ -982,7 +1021,7 @@ fn buf_write_make_backup(
 
                 let mut file_info_new = FileInfo::new();
                 if os_fileinfo(crate::memory::bytes_as_cstr(&bk_vec), &mut file_info_new) {
-                    if os_fileinfo_id_equal(&file_info_new, file_info_old) {
+                    if file_info_old.is_some_and(|old| os_fileinfo_id_equal(&file_info_new, old)) {
                         keep_bk = false;
                     } else if !opt_vars().p_bk.get() {
                         let blen = crate::memory::bytes_until_nul(&bk_vec).len();
@@ -1020,20 +1059,17 @@ fn buf_write_make_backup(
                     let _ = os_setperm(bk_cstr, perm & 0o777);
 
                     #[cfg(not(windows))]
-                    {
-                        if file_info_new.stat.st_gid != file_info_old.stat.st_gid
-                            && os_chown(
-                                bk_cstr,
-                                u32::MAX as uv_uid_t,
-                                file_info_old.stat.st_gid as uv_gid_t,
-                            ) != 0
+                    if let Some(old) = file_info_old {
+                        if file_info_new.stat.st_gid != old.stat.st_gid
+                            && os_chown(bk_cstr, u32::MAX as uv_uid_t, old.stat.st_gid as uv_gid_t)
+                                != 0
                         {
                             let _ = os_setperm(bk_cstr, (perm & 0o707) | ((perm & 0o7) << 3));
                         }
                         let _ = os_file_settime(
                             bk_cstr,
-                            file_info_old.stat.st_atim.tv_sec as f64,
-                            file_info_old.stat.st_mtim.tv_sec as f64,
+                            old.stat.st_atim.tv_sec as f64,
+                            old.stat.st_mtim.tv_sec as f64,
                         );
                     }
 
@@ -1147,7 +1183,7 @@ pub fn buf_write(
 
     let mut write_info = BwInfo {
         bw_fd: 0,
-        bw_buf: Vec::new(),
+        bw_buf: vec![0; WRITEBUFSIZE],
         bw_len: 0,
         bw_flags: 0,
         bw_first: 0,
@@ -1290,35 +1326,28 @@ pub fn buf_write(
     let write_tick = buf_get_changedtick(buf);
     msg_state().msg_scroll.set(0);
 
-    write_info.bw_buf = vec![0; WRITEBUFSIZE];
-    let bufsize: i32 = WRITEBUFSIZE as i32;
-
     let mut err = set_err(None);
-    let mut perm: i32 = -1;
-    let mut newfile = false;
-    let mut device = false;
-    let mut file_readonly = false;
     let mut backup: Option<std::ffi::CString> = None;
     let fenc_tofree: Option<std::ffi::CString>;
-    let mut file_info_old = FileInfo::new();
     let mut acl: VimAcl = ptr::null_mut();
 
     'nofail: {
         'fail: {
-            if !get_fileinfo(
-                buf,
-                fname,
-                overwriting,
-                forceit,
-                &mut file_info_old,
-                &mut perm,
-                &mut device,
-                &mut newfile,
-                &mut file_readonly,
-                &mut err,
-            ) {
-                break 'fail;
-            }
+            let target = match get_fileinfo(buf, fname, overwriting, forceit) {
+                Ok(target) => target,
+                Err(e) => {
+                    err = e;
+                    break 'fail;
+                }
+            };
+            let newfile = target.is_new();
+            #[cfg_attr(windows, allow(unused_mut))]
+            let WriteTarget {
+                file_info: file_info_old,
+                mut perm,
+                device,
+                readonly: file_readonly,
+            } = target;
 
             if !newfile {
                 acl = os_get_acl(fname.unwrap_or(c""));
@@ -1340,12 +1369,12 @@ pub fn buf_write(
 
             if !(append && opt_vars().p_pm.is_empty())
                 && !filtering
-                && perm >= 0
+                && let Some(perm) = perm
                 && dobackup
                 && !buf_write_make_backup(
                     fname.unwrap_or(c""),
                     append,
-                    &mut file_info_old,
+                    file_info_old.as_ref(),
                     acl,
                     perm,
                     bkc,
@@ -1364,13 +1393,15 @@ pub fn buf_write(
             let mut made_writable = false;
             #[cfg(not(windows))]
             if forceit
-                && perm >= 0
-                && (perm & 0o200) == 0
-                && file_info_old.stat.st_uid == u64::from(getuid())
+                && let Some(perm) = &mut perm
+                && (*perm & 0o200) == 0
+                && file_info_old
+                    .as_ref()
+                    .is_some_and(|old| old.stat.st_uid == u64::from(getuid()))
                 && !crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_FWRITE)
             {
-                perm |= 0o200;
-                let _ = os_setperm(fname.unwrap_or(c""), perm);
+                *perm |= 0o200;
+                let _ = os_setperm(fname.unwrap_or(c""), *perm);
                 made_writable = true;
             }
 
@@ -1423,9 +1454,9 @@ pub fn buf_write(
                     wb_flags = get_fio_flags(fenc_opt);
                     if (wb_flags & (FIO_UCS2 | FIO_UCS4 | FIO_UTF16 | FIO_UTF8)) != 0 {
                         let conv_buflen = if (wb_flags & (FIO_UCS2 | FIO_UTF16 | FIO_UTF8)) != 0 {
-                            (bufsize as usize) * 2
+                            WRITEBUFSIZE * 2
                         } else {
-                            (bufsize as usize) * 4
+                            WRITEBUFSIZE * 4
                         };
                         write_info.bw_conv_buf = vec![0; conv_buflen];
                     }
@@ -1435,7 +1466,7 @@ pub fn buf_write(
                     write_info.bw_iconv_fd =
                         my_iconv_open(fenc.to_bytes(), b"utf-8").map_or(-1, |fd| fd as iconv_t);
                     if write_info.bw_iconv_fd != -1 {
-                        write_info.bw_conv_buf = vec![0; (bufsize as usize) * ICONV_MULT];
+                        write_info.bw_conv_buf = vec![0; WRITEBUFSIZE * ICONV_MULT];
                         write_info.bw_first = 1;
                     } else if crate::eval::typval::Callback::raw_cb_type(&opt_vars().p_ccv)
                         != K_CALLBACK_NONE_CONST
@@ -1494,7 +1525,7 @@ pub fn buf_write(
                             } else {
                                 O_CREAT | O_TRUNC
                             };
-                        let mode = if perm < 0 { 0o666 } else { perm & 0o777 };
+                        let mode = perm.map_or(0o666, |perm| perm & 0o777);
 
                         loop {
                             fd = os_open(wfname.unwrap_or(c""), fflags, mode);
@@ -1505,9 +1536,14 @@ pub fn buf_write(
                                 #[cfg(not(windows))]
                                 {
                                     let mut file_info = FileInfo::new();
-                                    if (!newfile && os_fileinfo_hardlinks(&file_info_old) > 1)
+                                    if (!newfile
+                                        && file_info_old
+                                            .as_ref()
+                                            .is_some_and(|old| os_fileinfo_hardlinks(old) > 1))
                                         || (os_fileinfo_link(fname.unwrap_or(c""), &mut file_info)
-                                            && !os_fileinfo_id_equal(&file_info, &file_info_old))
+                                            && file_info_old.as_ref().is_none_or(|old| {
+                                                !os_fileinfo_id_equal(&file_info, old)
+                                            }))
                                     {
                                         err = set_err(Some(gettext(
                                             c"E166: Can't open linked file for writing",
@@ -1522,16 +1558,17 @@ pub fn buf_write(
                                                 &opt_vars().p_cpo.as_cstr(),
                                                 K_CPO_FWRITE,
                                             )
-                                            && perm >= 0
+                                            && let Some(perm) = &mut perm
                                         {
-                                            if (perm & 0o200) == 0 {
+                                            if (*perm & 0o200) == 0 {
                                                 made_writable = true;
                                             }
-                                            perm |= 0o200;
-                                            if file_info_old.stat.st_uid != u64::from(getuid())
-                                                || file_info_old.stat.st_gid != u64::from(getgid())
-                                            {
-                                                perm &= 0o777;
+                                            *perm |= 0o200;
+                                            if file_info_old.as_ref().is_none_or(|old| {
+                                                old.stat.st_uid != u64::from(getuid())
+                                                    || old.stat.st_gid != u64::from(getgid())
+                                            }) {
+                                                *perm &= 0o777;
                                             }
                                             if !append {
                                                 let _ = os_remove(wfname.unwrap_or(c""));
@@ -1551,7 +1588,7 @@ pub fn buf_write(
                                             &opt_vars().p_cpo.as_cstr(),
                                             K_CPO_FWRITE,
                                         )
-                                        && perm >= 0
+                                        && perm.is_some()
                                     {
                                         if !append {
                                             let _ = os_remove(wfname.unwrap_or(c""));
@@ -1576,14 +1613,13 @@ pub fn buf_write(
                         buf.b_p_bin.get()
                     };
 
-                    if buf.b_p_bomb.get() && !write_bin && (!append || perm < 0) {
+                    if buf.b_p_bomb.get() && !write_bin && (!append || perm.is_none()) {
                         write_info.bw_len = make_bom(&mut write_info.bw_buf, fenc);
                         if write_info.bw_len > 0 {
                             write_info.bw_flags = FIO_NOCONVERT | wb_flags;
-                            if !buf_write_bytes(&mut write_info) {
+                            // Like upstream, the written byte count excludes the BOM.
+                            if buf_write_bytes(&mut write_info).is_none() {
                                 end = 0;
-                            } else {
-                                nchars += i64::from(write_info.bw_len);
                             }
                         }
                     }
@@ -1602,34 +1638,24 @@ pub fn buf_write(
                     write_info.bw_len = 0;
                     write_info.bw_flags = wb_flags;
                     fileformat = get_fileformat_force(buf, (eap.is_some()).then(|| eap.unwrap()));
-                    let mut s_idx = 0usize;
+                    let mac = fileformat == EOL_MAC;
                     lnum = start;
                     while lnum <= end {
                         with_ml_buf_bytes_with_nul(buf, lnum, |line_with_nul| {
                             if write_undo_file {
                                 sha_ctx.update(line_with_nul);
                             }
-                            let line_bytes =
-                                &line_with_nul[..line_with_nul.len().saturating_sub(1)];
-                            for &c in line_bytes {
-                                write_info.bw_buf[s_idx] = if c == NL_CHAR {
-                                    0
-                                } else if c == CAR_CHAR && fileformat == EOL_MAC {
-                                    NL_CHAR
-                                } else {
-                                    c
-                                };
-                                s_idx += 1;
-                                write_info.bw_len += 1;
-                                if write_info.bw_len != bufsize {
+                            let mut text = &line_with_nul[..line_with_nul.len().saturating_sub(1)];
+                            while !text.is_empty() {
+                                text = &text[write_info.append_text(text, mac)..];
+                                if !write_info.is_full() {
                                     continue;
                                 }
-                                if !buf_write_bytes(&mut write_info) {
+                                let Some(written) = buf_write_bytes(&mut write_info) else {
                                     end = 0;
                                     break;
-                                }
-                                nchars += i64::from(bufsize - write_info.bw_len);
-                                s_idx = write_info.bw_len as usize;
+                                };
+                                nchars += written as i64;
                                 write_info.bw_start_lnum = lnum;
                             }
                         });
@@ -1645,33 +1671,26 @@ pub fn buf_write(
                             break;
                         }
                         if fileformat == EOL_UNIX {
-                            write_info.bw_buf[s_idx] = NL_CHAR;
-                            s_idx += 1;
+                            write_info.push(NL_CHAR);
                         } else {
-                            write_info.bw_buf[s_idx] = CAR_CHAR;
-                            s_idx += 1;
+                            write_info.push(CAR_CHAR);
                             if fileformat == EOL_DOS {
-                                write_info.bw_len += 1;
-                                if write_info.bw_len == bufsize {
-                                    if !buf_write_bytes(&mut write_info) {
+                                if write_info.is_full() {
+                                    let Some(written) = buf_write_bytes(&mut write_info) else {
                                         end = 0;
                                         break;
-                                    }
-                                    nchars += i64::from(bufsize - write_info.bw_len);
-                                    s_idx = write_info.bw_len as usize;
+                                    };
+                                    nchars += written as i64;
                                 }
-                                write_info.bw_buf[s_idx] = NL_CHAR;
-                                s_idx += 1;
+                                write_info.push(NL_CHAR);
                             }
                         }
-                        write_info.bw_len += 1;
-                        if write_info.bw_len == bufsize {
-                            if !buf_write_bytes(&mut write_info) {
+                        if write_info.is_full() {
+                            let Some(written) = buf_write_bytes(&mut write_info) else {
                                 end = 0;
                                 break;
-                            }
-                            nchars += i64::from(bufsize - write_info.bw_len);
-                            s_idx = write_info.bw_len as usize;
+                            };
+                            nchars += written as i64;
 
                             os_breakcheck();
                             if input_state().got_int.get() {
@@ -1711,11 +1730,10 @@ pub fn buf_write(
                         lnum += 1;
                     }
                     if write_info.bw_len > 0 && end > 0 {
-                        let remaining = write_info.bw_len;
-                        if !buf_write_bytes(&mut write_info) {
-                            end = 0;
+                        match buf_write_bytes(&mut write_info) {
+                            Some(written) => nchars += written as i64,
+                            None => end = 0,
                         }
-                        nchars += i64::from(remaining - write_info.bw_len);
                     }
 
                     if end != 0 && write_info.bw_len > 0 {
@@ -1750,18 +1768,19 @@ pub fn buf_write(
 
                     #[cfg(not(windows))]
                     if backup.is_some() && !backup_copy {
-                        let mut file_info = FileInfo::new();
                         let wfname_cstr = wfname.unwrap_or(c"");
-                        if !os_fileinfo(wfname_cstr, &mut file_info)
-                            || file_info.stat.st_uid != file_info_old.stat.st_uid
-                            || file_info.stat.st_gid != file_info_old.stat.st_gid
+                        if let Some(old) = &file_info_old
+                            && read_file_info(wfname_cstr).is_none_or(|written| {
+                                written.stat.st_uid != old.stat.st_uid
+                                    || written.stat.st_gid != old.stat.st_gid
+                            })
                         {
                             let _ = os_fchown(
                                 fd,
-                                file_info_old.stat.st_uid as uv_uid_t,
-                                file_info_old.stat.st_gid as uv_gid_t,
+                                old.stat.st_uid as uv_uid_t,
+                                old.stat.st_gid as uv_gid_t,
                             );
-                            if perm >= 0 {
+                            if let Some(perm) = perm {
                                 let _ = os_setperm(wfname_cstr, perm);
                             }
                         }
@@ -1777,10 +1796,10 @@ pub fn buf_write(
                     }
 
                     #[cfg(not(windows))]
-                    if made_writable {
-                        perm &= !0o200;
+                    if made_writable && let Some(perm) = &mut perm {
+                        *perm &= !0o200;
                     }
-                    if perm >= 0 {
+                    if let Some(perm) = perm {
                         let _ = os_setperm(wfname.unwrap_or(c""), perm);
                     }
                     if !backup_copy {
@@ -1999,11 +2018,11 @@ pub fn buf_write(
                                 let _ = vim_rename(bk, org);
                                 backup = None;
                                 #[cfg(not(windows))]
-                                {
+                                if let Some(old) = &file_info_old {
                                     let _ = os_file_settime(
                                         org,
-                                        file_info_old.stat.st_atim.tv_sec as f64,
-                                        file_info_old.stat.st_mtim.tv_sec as f64,
+                                        old.stat.st_atim.tv_sec as f64,
+                                        old.stat.st_mtim.tv_sec as f64,
                                     );
                                 }
                             }
@@ -2015,7 +2034,7 @@ pub fn buf_write(
                             Some(ref org) => os_open(
                                 org,
                                 O_CREAT | O_EXCL | O_NOFOLLOW,
-                                if perm < 0 { 0o666 } else { perm & 0o777 },
+                                perm.map_or(0o666, |perm| perm & 0o777),
                             ),
                         };
                         if empty_fd < 0 {
@@ -2098,8 +2117,8 @@ pub fn buf_write(
                 true,
             );
 
-            if os_fileinfo(fname.unwrap_or(c""), &mut file_info_old) {
-                buf_store_file_info(buf, &mut file_info_old);
+            if let Some(mut file_info) = read_file_info(fname.unwrap_or(c"")) {
+                buf_store_file_info(buf, &mut file_info);
                 buf.b_mtime_read.set(buf.b_mtime.get());
                 buf.b_mtime_read_ns.set(buf.b_mtime_ns.get());
             }

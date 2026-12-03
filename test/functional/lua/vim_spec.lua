@@ -633,6 +633,10 @@ describe('lua stdlib', function()
       47,
     }
     eq(expected_positions, exec_lua('return vim.str_utf_pos(_G.test_text)'))
+
+    -- An illegal sequence cut short by a NUL is not one character.
+    eq({ 1, 2 }, exec_lua([[return vim.str_utf_pos('\226\130\0x')]]))
+    eq({ 1, 2, 3 }, exec_lua([[return vim.str_utf_pos('a\240\159\0')]]))
   end)
 
   it('vim.schedule', function()

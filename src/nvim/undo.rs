@@ -663,9 +663,7 @@ impl ReadUndoHash {
 pub fn u_compute_hash(buf: &FileBuf, hash: &mut [u8; UNDO_HASH_SIZE]) {
     let mut ctx = ContextSha256::new();
     for lnum in 1..=buf.b_ml.ml_line_count.get() {
-        let slice = crate::memline::ml_get_buf_slice(buf, lnum);
-        ctx.update(&slice);
-        ctx.update(&[0]);
+        crate::memline::with_ml_buf_bytes_with_nul(buf, lnum, |line| ctx.update(line));
     }
     ctx.finish_into(hash);
 }

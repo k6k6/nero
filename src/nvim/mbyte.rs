@@ -1669,8 +1669,15 @@ pub fn utf_byte2len(b: i32) -> i32 {
     i32::from(UTF8LEN_TAB[(b as u8) as usize])
 }
 
+/// Returns the length of the UTF-8 sequence at the start of `bytes`, reading
+/// no further than the end of `bytes`.
+///
+/// Returns 1 for an empty slice, a NUL, an ASCII or illegal byte, or a
+/// sequence interrupted by a byte that is not a continuation byte. A sequence
+/// cut off by the end of `bytes` returns the length its lead byte announces,
+/// which is then greater than `bytes.len()`.
 #[inline]
-fn utf_slice2len_incomplete(bytes: &[u8]) -> usize {
+pub fn utf_ptr2len_len(bytes: &[u8]) -> usize {
     let Some(&b0) = bytes.first() else {
         return 1;
     };
@@ -1684,18 +1691,6 @@ fn utf_slice2len_incomplete(bytes: &[u8]) -> usize {
     } else {
         1
     }
-}
-
-pub fn utf_ptr2len_len(bytes: &[u8], size: i32) -> i32 {
-    let Some(&b0) = bytes.first() else {
-        return 1;
-    };
-    let len = usize::from(UTF8LEN_TAB[b0 as usize]);
-    if size <= 0 || len == 1 {
-        return len as i32;
-    }
-    let m = len.min(size as usize).min(bytes.len());
-    utf_slice2len_incomplete(&bytes[..m]) as i32
 }
 
 #[inline(always)]
@@ -2786,7 +2781,7 @@ pub fn mb_utflen(bytes: &[u8], len: usize, codepoints: &mut usize, codeunits: &m
     let mut extra = 0usize;
     let mut i = 0usize;
     while i < target {
-        let clen = utf_slice2len_incomplete(&bytes[i..target]);
+        let clen = utf_ptr2len_len(&bytes[i..target]);
         let c = if clen > 1 {
             utf_slice2char(&bytes[i..])
         } else {
@@ -2811,7 +2806,7 @@ pub fn mb_utf_index_to_bytes(bytes: &[u8], index: usize, use_utf16_units: bool) 
     let mut i = 0usize;
     while i < len {
         let rest = &bytes[i..];
-        let clen = utf_slice2len_incomplete(rest);
+        let clen = utf_ptr2len_len(rest);
         let c = if clen > 1 {
             utf_slice2char(rest)
         } else {
@@ -3794,7 +3789,7 @@ pub fn string_convert_ext(
             let mut i = 0usize;
             while i < len {
                 let rest = &src[i..];
-                let l = utf_slice2len_incomplete(rest) as i32;
+                let l = utf_ptr2len_len(rest) as i32;
                 if l == 0 {
                     out.push(0);
                 } else if l == 1 {
@@ -4290,14 +4285,14 @@ mod tests {
                 None | Some(0) => return 0,
                 Some(&b0) => b0,
             };
-            let mut len = utf_slice2len_incomplete(bytes);
+            let mut len = utf_ptr2len_len(bytes);
             if (len == 1 && b0 >= 0x80) || len > bytes.len() {
                 return 1;
             }
             let mut prevlen = 0;
             let mut state = GRAPHEME_STATE_INIT;
             while let Some(next) = bytes.get(len..).filter(|n| n.first() >= Some(&0x80)) {
-                let next_len = utf_slice2len_incomplete(next);
+                let next_len = utf_ptr2len_len(next);
                 if next_len == 1
                     || next_len > next.len()
                     || !utf_composinglike_slice(&bytes[prevlen..], next, Some(&mut state))

@@ -65,9 +65,8 @@ impl ContextSha256 {
         let fill = SHA256_BUFFER_SIZE - left;
 
         if left != 0 && input.len() >= fill {
-            self.buffer[left..left + fill].copy_from_slice(&input[..fill]);
-            let block = self.buffer;
-            sha2::block_api::compress256(&mut self.state, std::slice::from_ref(&block));
+            self.buffer[left..].copy_from_slice(&input[..fill]);
+            sha2::block_api::compress256(&mut self.state, std::slice::from_ref(&self.buffer));
             input = &input[fill..];
             left = 0;
         }

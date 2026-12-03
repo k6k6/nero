@@ -1668,9 +1668,9 @@ pub fn readfile(
                                 if buffer_vec[p_idx] >= 0x80 {
                                     let l = utf_ptr2len_len(
                                         &buffer_vec[p_idx..p_idx + (todo as usize)],
-                                        todo,
                                     );
-                                    if l > todo && !incomplete_tail {
+                                    let incomplete = l > todo as usize;
+                                    if incomplete && !incomplete_tail {
                                         if p_idx > ptr_idx || filesize > 0 {
                                             incomplete_tail = true;
                                         }
@@ -1683,7 +1683,7 @@ pub fn readfile(
                                             break;
                                         }
                                     }
-                                    if l == 1 || l > todo {
+                                    if l == 1 || incomplete {
                                         if can_retry && !incomplete_tail {
                                             break;
                                         }
@@ -1709,7 +1709,7 @@ pub fn readfile(
                                             p_idx += 1;
                                         }
                                     } else {
-                                        p_idx += l as usize;
+                                        p_idx += l;
                                     }
                                 }
                             }
