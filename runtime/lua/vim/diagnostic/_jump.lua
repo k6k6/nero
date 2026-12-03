@@ -250,6 +250,17 @@ function M.jump(opts)
   end
 
   local count = assert(opts.count)
+  local wrap = nonnil(opts.wrap, true)
+  vim.validate('opts.count', count, function(c)
+    -- NaN and fractional counts never reach zero
+    if type(c) ~= 'number' or c ~= math.floor(c) then
+      return false
+    end
+    if wrap and math.abs(c) == math.huge then
+      return false, 'an infinite count requires wrap = false'
+    end
+    return true
+  end, 'integer')
   if count == 0 then
     return nil
   end
@@ -262,6 +273,10 @@ function M.jump(opts)
   end
 
   local diagnostic --- @type vim.Diagnostic?
+  -- Each stop depends only on the previous one, so once a stop repeats, the walk
+  -- cycles and whole cycles can be skipped.
+  local seen = {} --- @type table<string, integer>?
+  local steps = 0
   while count ~= 0 do
     local next = next_diagnostic(count > 0, opts, true)
     if not next then
@@ -278,6 +293,18 @@ function M.jump(opts)
       count = count + 1
     end
     diagnostic = next
+
+    if seen then
+      steps = steps + 1
+      local key = lnum .. ':' .. col
+      local first = seen[key]
+      if first then
+        count = math.fmod(count, steps - first)
+        seen = nil
+      else
+        seen[key] = steps
+      end
+    end
   end
 
   goto_diagnostic(diagnostic, opts)

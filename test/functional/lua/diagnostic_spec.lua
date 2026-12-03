@@ -1396,6 +1396,53 @@ describe('vim.diagnostic', function()
       )
     end)
 
+    it('skips whole cycles when wrapping', function()
+      eq(
+        { { 4, 0 }, { 3, 0 }, { 1, 0 }, { 1, 0 } },
+        exec_lua(function()
+          local function jump(start, count)
+            vim.api.nvim_win_set_cursor(0, start)
+            vim.diagnostic.jump({ count = count })
+            return vim.api.nvim_win_get_cursor(0)
+          end
+          return {
+            jump({ 1, 0 }, vim._maxint),
+            jump({ 1, 0 }, vim._maxint - 1),
+            jump({ 4, 0 }, -vim._maxint),
+            jump({ 1, 0 }, 4),
+          }
+        end)
+      )
+    end)
+
+    it('rejects counts that never reach zero', function()
+      local inf = 'expected integer, got %-?inf%. Info: an infinite count requires wrap = false'
+      matches(
+        inf,
+        pcall_err(exec_lua, function()
+          vim.diagnostic.jump({ count = math.huge })
+        end)
+      )
+      matches(
+        inf,
+        pcall_err(exec_lua, function()
+          vim.diagnostic.jump({ count = -math.huge })
+        end)
+      )
+      matches(
+        'opts%.count: expected integer, got %-?nan',
+        pcall_err(exec_lua, function()
+          vim.diagnostic.jump({ count = 0 / 0, wrap = false })
+        end)
+      )
+      matches(
+        'opts%.count: expected integer, got 1%.5',
+        pcall_err(exec_lua, function()
+          vim.diagnostic.jump({ count = 1.5 })
+        end)
+      )
+    end)
+
     for _, case in ipairs({
       { edit = 'insert', count = 2, start = { 1, 0 }, expected = { 5, 1 } },
       { edit = 'delete', count = -2, start = { 5, 0 }, expected = { 1, 1 } },

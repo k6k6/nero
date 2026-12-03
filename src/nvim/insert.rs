@@ -4138,7 +4138,7 @@ fn ins_ctrl_ey(tc: i32) -> i32 {
     } else {
         c = ins_copychar(curwin().w_cursor.get().lnum + if c == CTRL_Y { -1 } else { 1 });
         if c != NUL as i32 {
-            if c < 256 && !(c as u8).is_ascii_alphanumeric() {
+            if c < 256 && !crate::os::lang::is_locale_alnum(c) {
                 redo_append_str(b"\x16");
             }
             let tw_save = curbuf().b_p_tw.get();

@@ -192,7 +192,7 @@ The externally maintained libraries used by Neovim are:
   - Lua: MIT license
   - LuaJIT: a Just-In-Time Compiler for Lua. Copyright Mike Pall. MIT license.
   - Luv: Apache 2.0 license
-  - gettext
+  - gettext: GNU LGPL v2.1 or later (see src/xdiff/COPYING)
   - libiconv
   - libmpack: MIT license
   - libtermkey: MIT license

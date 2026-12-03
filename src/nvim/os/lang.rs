@@ -12,14 +12,19 @@ use crate::message::{semsg, smsg};
 use crate::option::set_helplang_default;
 #[cfg(target_os = "macos")]
 use crate::os::env::os_env_exists;
-use crate::os::env::{ExpandCtx, os_getenv_buf, os_setenv};
+use crate::os::env::{ExpandCtx, os_getenv_buf, os_getenv_cstr, os_setenv};
+#[cfg(windows)]
+use crate::os::libintl_setlocale::{
+    Category as LocaleCategory, CrtCategory, Host as LocaleHost, Libintl, display_language_list,
+    locale_name_from_langid,
+};
 #[cfg(unix)]
 use crate::os::shell::get_cmd_output;
 use crate::path::{path_tail, path_tail_with_sep};
 use crate::profile::time_msg;
 use crate::strings::gettext;
 use std::ffi::{CStr, CString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 
 pub(crate) const HAVE_LIBINTL: bool = match option_env!("NVIM_HAVE_LIBINTL") {
@@ -34,11 +39,11 @@ const LC_ALL: i32 = 0;
 #[cfg(windows)]
 const LC_COLLATE: i32 = 1;
 #[cfg(windows)]
+const LC_MONETARY: i32 = 3;
+#[cfg(windows)]
 const LC_NUMERIC: i32 = 4;
 #[cfg(windows)]
 const LC_TIME: i32 = 5;
-#[cfg(windows)]
-const VIM_LC_MESSAGES: i32 = 6789;
 
 #[cfg(target_os = "linux")]
 const LC_NUMERIC: i32 = 1;
@@ -50,8 +55,6 @@ const LC_COLLATE: i32 = 3;
 const LC_MESSAGES: i32 = 5;
 #[cfg(target_os = "linux")]
 const LC_ALL: i32 = 6;
-#[cfg(target_os = "linux")]
-const VIM_LC_MESSAGES: i32 = LC_MESSAGES;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 const LC_ALL: i32 = 0;
@@ -63,8 +66,19 @@ const LC_NUMERIC: i32 = 4;
 const LC_TIME: i32 = 5;
 #[cfg(not(any(windows, target_os = "linux")))]
 const LC_MESSAGES: i32 = 6;
-#[cfg(not(any(windows, target_os = "linux")))]
-const VIM_LC_MESSAGES: i32 = LC_MESSAGES;
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const LC_MESSAGES_MASK: i32 = 1 << 2;
+#[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+const LC_MESSAGES_MASK: i32 = 1 << LC_MESSAGES;
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+const LC_MESSAGES_MASK: i32 = 1 << 5;
 
 #[cfg(windows)]
 #[allow(non_camel_case_types)]
@@ -86,6 +100,19 @@ unsafe extern "C" {
     #[cfg(unix)]
     pub(crate) fn nl_langinfo(item: i32) -> *mut u8;
 
+    #[cfg(not(windows))]
+    fn newlocale(
+        category_mask: i32,
+        locale: *const std::ffi::c_char,
+        base: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    #[cfg(not(windows))]
+    fn freelocale(locale: *mut std::ffi::c_void);
+    #[cfg(windows)]
+    fn _create_locale(category: i32, locale: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    #[cfg(windows)]
+    fn _free_locale(locale: *mut std::ffi::c_void);
+
     fn towupper(wc: wint_t) -> wint_t;
     fn towlower(wc: wint_t) -> wint_t;
 
@@ -93,6 +120,16 @@ unsafe extern "C" {
     fn c_strcoll(s1: *const std::ffi::c_char, s2: *const std::ffi::c_char) -> i32;
     #[link_name = "strerror"]
     fn c_strerror(errnum: i32) -> *mut std::ffi::c_char;
+    #[link_name = "isalnum"]
+    fn c_isalnum(c: i32) -> i32;
+}
+
+#[inline]
+pub(crate) fn is_locale_alnum(c: i32) -> bool {
+    if !(0..=u8::MAX as i32).contains(&c) {
+        return false;
+    }
+    unsafe { c_isalnum(c) != 0 }
 }
 
 #[inline]
@@ -112,6 +149,14 @@ pub fn strerror(errnum: i32) -> &'static CStr {
 
 #[cfg(windows)]
 unsafe extern "system" {
+    fn GetThreadLocale() -> u32;
+    fn GetUserPreferredUILanguages(
+        dwFlags: u32,
+        pulNumLanguages: *mut u32,
+        pwszLanguagesBuffer: *mut u16,
+        pcchLanguagesBuffer: *mut u32,
+    ) -> i32;
+    fn GetUserDefaultUILanguage() -> u16;
     fn MultiByteToWideChar(
         CodePage: u32,
         dwFlags: u32,
@@ -259,11 +304,20 @@ struct LangModuleState {
     locales: std::cell::RefCell<Vec<CString>>,
     #[cfg(not(windows))]
     did_init_locales: std::cell::Cell<bool>,
+    #[cfg(windows)]
+    libintl: std::cell::RefCell<Libintl<SystemHost>>,
     locale_dir: std::cell::RefCell<[u8; MAXPATHL]>,
     locale_dir_len: std::cell::Cell<usize>,
     catalogs: std::cell::RefCell<Vec<std::rc::Rc<MoCatalog>>>,
-    active_catalog: std::cell::Cell<Option<usize>>,
+    active_catalogs: std::cell::RefCell<Vec<usize>>,
     catalog_valid: std::cell::Cell<bool>,
+    /// The variables when the active catalogs were selected.
+    catalog_env: std::cell::RefCell<MessageEnv>,
+    /// [`messages_locale_env()`] when the process locale was last set, `None` until
+    /// [`init_locale()`]. While the variables keep this value, messages use the process locale.
+    process_locale_env: std::cell::RefCell<Option<Vec<u8>>>,
+    #[cfg(windows)]
+    display_languages: std::cell::OnceCell<Option<String>>,
 }
 
 impl LangModuleState {
@@ -272,13 +326,73 @@ impl LangModuleState {
             locales: std::cell::RefCell::new(Vec::new()),
             #[cfg(not(windows))]
             did_init_locales: std::cell::Cell::new(false),
+            #[cfg(windows)]
+            libintl: std::cell::RefCell::new(Libintl::new(SystemHost)),
             locale_dir: std::cell::RefCell::new([0; MAXPATHL]),
             locale_dir_len: std::cell::Cell::new(0),
             catalogs: std::cell::RefCell::new(Vec::new()),
-            active_catalog: std::cell::Cell::new(None),
+            active_catalogs: std::cell::RefCell::new(Vec::new()),
             catalog_valid: std::cell::Cell::new(false),
+            catalog_env: std::cell::RefCell::new(MessageEnv {
+                language: Vec::new(),
+                locale: Vec::new(),
+            }),
+            process_locale_env: std::cell::RefCell::new(None),
+            #[cfg(windows)]
+            display_languages: std::cell::OnceCell::new(),
         }
     }
+
+    /// The user's display languages as a `$LANGUAGE` value, read once.
+    #[cfg(windows)]
+    fn display_languages(&self) -> Option<&str> {
+        self.display_languages
+            .get_or_init(|| display_language_list(display_language_ids()))
+            .as_deref()
+    }
+
+    /// Records the variables that name the process locale just set.
+    fn set_process_locale_env(&self) {
+        self.process_locale_env.replace(Some(messages_locale_env()));
+    }
+
+    /// Reports whether messages use the process locale, given the current
+    /// [`messages_locale_env()`].
+    fn follows_process_locale(&self, locale_env: &[u8]) -> bool {
+        self.process_locale_env
+            .borrow()
+            .as_deref()
+            .is_none_or(|process| process == locale_env)
+    }
+
+    /// Reports whether `locale` names a locale the system supports.
+    fn locale_exists(&self, locale: &str) -> bool {
+        #[cfg(windows)]
+        {
+            self.libintl.borrow().locale_exists(locale.as_bytes())
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(locale) = CString::new(locale) else {
+                return false;
+            };
+            let handle = unsafe { newlocale(LC_MESSAGES_MASK, locale.as_ptr(), ptr::null_mut()) };
+            if handle.is_null() {
+                return false;
+            }
+            unsafe { freelocale(handle) };
+            true
+        }
+    }
+}
+
+/// The environment variables that choose the message catalogs.
+#[derive(PartialEq)]
+struct MessageEnv {
+    /// `$LANGUAGE`, empty when unset.
+    language: Vec<u8>,
+    /// [`messages_locale_env()`].
+    locale: Vec<u8>,
 }
 
 std::thread_local! {
@@ -592,8 +706,12 @@ fn locale_candidates(locale: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in locale.split(':') {
         let part = part.trim();
-        if part.is_empty() || matches!(part, "C" | "C.UTF-8" | "C.utf8" | "POSIX") {
+        if part.is_empty() {
             continue;
+        }
+        // gettext stops at a C entry: the untranslated message wins.
+        if is_c_locale(part) {
+            break;
         }
         let no_mod = part.split('@').next().unwrap_or(part);
         let (base, codeset) = match no_mod.split_once('.') {
@@ -615,63 +733,158 @@ fn locale_candidates(locale: &str) -> Vec<String> {
     out
 }
 
-fn current_message_locale() -> Option<String> {
-    let mut buf = [0u8; 256];
-    for var in [c"LANGUAGE", c"LC_ALL", c"LC_MESSAGES", c"LANG"] {
-        if let Some(p) = os_getenv_buf(var, &mut buf)
-            && !p.to_bytes().is_empty()
-            && let Ok(s) = p.to_str()
-        {
-            return Some(s.to_string());
-        }
-    }
-    #[cfg(not(windows))]
-    let p = get_locale_val(LC_MESSAGES);
-    #[cfg(windows)]
-    let p = get_locale_val(LC_CTYPE);
-    if let Some(p) = p
-        && !p.is_empty()
-        && let Ok(s) = p.to_str()
-    {
-        return Some(s.to_string());
-    }
-    None
+fn is_c_locale(locale: &str) -> bool {
+    matches!(locale.split(['.', '@']).next(), Some("C" | "POSIX"))
 }
 
-fn ensure_catalog_loaded() -> Option<std::rc::Rc<MoCatalog>> {
-    LANG_STATE.with(|st| {
-        let mut catalogs = st.catalogs.borrow_mut();
-        if !st.catalog_valid.get() {
-            st.catalog_valid.set(true);
-            st.active_catalog.set(None);
-            let dir_len = st.locale_dir_len.get();
-            if dir_len == 0 {
-                return None;
-            }
-            let locale_dir = st.locale_dir.borrow();
-            let dir_slice = &locale_dir[..dir_len];
-            let dir_str = std::str::from_utf8(dir_slice).ok()?;
-            let base_dir = Path::new(dir_str);
-            let locale = current_message_locale()?;
-            for cand in locale_candidates(&locale) {
-                let mo_path = base_dir.join(&cand).join("LC_MESSAGES").join("nvim.mo");
-                if let Some(idx) = catalogs.iter().position(|c| c.path == mo_path) {
-                    st.active_catalog.set(Some(idx));
-                    break;
-                }
-                if let Ok(bytes) = std::fs::read(&mo_path)
-                    && let Some(cat) = parse_mo_catalog(mo_path, &bytes)
-                {
-                    let idx = catalogs.len();
-                    catalogs.push(std::rc::Rc::new(cat));
-                    st.active_catalog.set(Some(idx));
-                    break;
-                }
-            }
+fn message_locale_candidates(message_locale: &str, language: Option<&str>) -> Vec<String> {
+    if is_c_locale(message_locale) {
+        return Vec::new();
+    }
+    locale_candidates(language.filter(|s| !s.is_empty()).unwrap_or(message_locale))
+}
+
+/// Returns the value of environment variable `name`, or an empty vector when it is unset.
+fn env_value(name: &CStr) -> Vec<u8> {
+    let mut buf = [0u8; 256];
+    let capacity = buf.len();
+    match os_getenv_buf(name, &mut buf) {
+        None => Vec::new(),
+        Some(value) if value.to_bytes().len() + 1 < capacity => value.to_bytes().to_vec(),
+        // The value may not have fit.
+        Some(_) => os_getenv_cstr(name)
+            .map(CString::into_bytes)
+            .unwrap_or_default(),
+    }
+}
+
+/// Returns the first nonempty value of `$LC_ALL`, `$LC_MESSAGES` and `$LANG`, which name the
+/// messages locale, or an empty vector when none is set.
+fn messages_locale_env() -> Vec<u8> {
+    [c"LC_ALL", c"LC_MESSAGES", c"LANG"]
+        .into_iter()
+        .map(env_value)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+/// Returns the messages locale and whether it is known to exist: the process locale while the
+/// variables keep the value they had when it was set, otherwise the locale they name. With no
+/// variable set, Windows names the display languages as a `$LANGUAGE` value instead.
+fn message_locale(st: &LangModuleState, locale_env: &[u8]) -> Option<(String, bool)> {
+    #[cfg(windows)]
+    if locale_env.is_empty()
+        && let Some(languages) = st.display_languages()
+    {
+        return Some((languages.to_owned(), true));
+    }
+    if st.follows_process_locale(locale_env) {
+        let locale = get_mess_env()?.into_string().ok()?;
+        // On Windows, gettext's setlocale() does not check the messages locale.
+        return Some((locale, cfg!(not(windows))));
+    }
+    let locale = if locale_env.is_empty() {
+        #[cfg(windows)]
+        let locale = SystemHost.default_locale_name();
+        #[cfg(not(windows))]
+        let locale = b"C".to_vec();
+        locale
+    } else {
+        locale_env.to_vec()
+    };
+    Some((String::from_utf8(locale).ok()?, false))
+}
+
+fn ensure_catalogs_loaded(st: &LangModuleState) {
+    // Like $LANGUAGE for gettext, a change to the variables applies at once.
+    let env = MessageEnv {
+        language: env_value(c"LANGUAGE"),
+        locale: messages_locale_env(),
+    };
+    if st.catalog_valid.get() && *st.catalog_env.borrow() == env {
+        return;
+    }
+    st.catalog_valid.set(true);
+    st.active_catalogs.borrow_mut().clear();
+    let locale = message_locale(st, &env.locale);
+    let candidates = locale.as_ref().map_or_else(Vec::new, |(locale, _)| {
+        message_locale_candidates(locale, std::str::from_utf8(&env.language).ok())
+    });
+    st.catalog_env.replace(env);
+    if candidates.is_empty() {
+        return;
+    }
+
+    let base_dir = {
+        let locale_dir = st.locale_dir.borrow();
+        let dir_len = st.locale_dir_len.get();
+        if dir_len == 0 {
+            return;
         }
-        st.active_catalog
-            .get()
-            .and_then(|idx| catalogs.get(idx).cloned())
+        let Ok(dir_str) = std::str::from_utf8(&locale_dir[..dir_len]) else {
+            return;
+        };
+        PathBuf::from(dir_str)
+    };
+
+    let mut catalogs = st.catalogs.borrow_mut();
+    let mut active_catalogs = st.active_catalogs.borrow_mut();
+    for candidate in candidates {
+        let mo_path = base_dir.join(candidate).join("LC_MESSAGES").join("nvim.mo");
+        let idx = if let Some(idx) = catalogs.iter().position(|c| c.path == mo_path) {
+            Some(idx)
+        } else if let Ok(bytes) = std::fs::read(&mo_path)
+            && let Some(catalog) = parse_mo_catalog(mo_path, &bytes)
+        {
+            let idx = catalogs.len();
+            catalogs.push(std::rc::Rc::new(catalog));
+            Some(idx)
+        } else {
+            None
+        };
+        if let Some(idx) = idx
+            && !active_catalogs.contains(&idx)
+        {
+            active_catalogs.push(idx);
+        }
+    }
+
+    // As when the locale cannot be set at startup, a missing locale leaves messages
+    // untranslated. Checked only when a catalog would be used, since the check can be slow.
+    if let Some((locale, false)) = &locale
+        && !active_catalogs.is_empty()
+        && !st.locale_exists(locale)
+    {
+        active_catalogs.clear();
+    }
+}
+
+fn find_gettext<'a>(
+    catalogs: impl IntoIterator<Item = &'a MoCatalog>,
+    key: &[u8],
+) -> Option<&'static CStr> {
+    catalogs.into_iter().find_map(|catalog| {
+        let idx = catalog
+            .entries
+            .binary_search_by(|entry| entry.msgid.as_ref().cmp(key))
+            .ok()?;
+        catalog.entries[idx].forms.first().copied()
+    })
+}
+
+fn find_ngettext<'a>(
+    catalogs: impl IntoIterator<Item = &'a MoCatalog>,
+    key: &[u8],
+    n: u64,
+) -> Option<&'static CStr> {
+    catalogs.into_iter().find_map(|catalog| {
+        let idx = catalog
+            .entries
+            .binary_search_by(|entry| entry.msgid.as_ref().cmp(key))
+            .ok()?;
+        let forms = &catalog.entries[idx].forms;
+        let form_idx = eval_plural_expr(&catalog.plural_expr, n);
+        forms.get(form_idx).or_else(|| forms.first()).copied()
     })
 }
 
@@ -680,13 +893,17 @@ pub(crate) fn c_gettext(msgid: Option<&CStr>) -> Option<&'static CStr> {
     if msgid.to_bytes().is_empty() {
         return None;
     }
-    let cat = ensure_catalog_loaded()?;
-    let key = msgid.to_bytes();
-    let idx = cat
-        .entries
-        .binary_search_by(|e| e.msgid.as_ref().cmp(key))
-        .ok()?;
-    cat.entries[idx].forms.first().copied()
+    LANG_STATE.with(|st| {
+        ensure_catalogs_loaded(st);
+        let active_catalogs = st.active_catalogs.borrow();
+        let catalogs = st.catalogs.borrow();
+        find_gettext(
+            active_catalogs
+                .iter()
+                .filter_map(|idx| catalogs.get(*idx).map(std::rc::Rc::as_ref)),
+            msgid.to_bytes(),
+        )
+    })
 }
 
 pub(crate) fn c_ngettext(msgid1: Option<&CStr>, n: u64) -> Option<&'static CStr> {
@@ -694,15 +911,18 @@ pub(crate) fn c_ngettext(msgid1: Option<&CStr>, n: u64) -> Option<&'static CStr>
     if msgid1.to_bytes().is_empty() {
         return None;
     }
-    let cat = ensure_catalog_loaded()?;
-    let key = msgid1.to_bytes();
-    let idx = cat
-        .entries
-        .binary_search_by(|e| e.msgid.as_ref().cmp(key))
-        .ok()?;
-    let forms = &cat.entries[idx].forms;
-    let form_idx = eval_plural_expr(&cat.plural_expr, n);
-    forms.get(form_idx).or_else(|| forms.first()).copied()
+    LANG_STATE.with(|st| {
+        ensure_catalogs_loaded(st);
+        let active_catalogs = st.active_catalogs.borrow();
+        let catalogs = st.catalogs.borrow();
+        find_ngettext(
+            active_catalogs
+                .iter()
+                .filter_map(|idx| catalogs.get(*idx).map(std::rc::Rc::as_ref)),
+            msgid1.to_bytes(),
+            n,
+        )
+    })
 }
 
 #[inline]
@@ -713,6 +933,7 @@ use crate::diff::K_SHELL_OPT_SILENT;
 use crate::os::fs::MAXPATHL;
 
 #[inline]
+#[cfg(not(windows))]
 fn get_locale_val(what: i32) -> Option<&'static CStr> {
     let p = unsafe { setlocale(what, ptr::null()) };
     if p.is_null() {
@@ -720,6 +941,164 @@ fn get_locale_val(what: i32) -> Option<&'static CStr> {
     } else {
         Some(unsafe { CStr::from_ptr(p.cast()) })
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LanguageScope {
+    All,
+    Messages,
+    Ctype,
+    Time,
+    Collate,
+}
+
+#[cfg(windows)]
+struct SystemHost;
+
+#[cfg(windows)]
+impl LocaleHost for SystemHost {
+    fn setlocale(&mut self, category: CrtCategory, locale: Option<&[u8]>) -> Option<Vec<u8>> {
+        let category = match category {
+            CrtCategory::All => LC_ALL,
+            CrtCategory::Collate => LC_COLLATE,
+            CrtCategory::Ctype => LC_CTYPE,
+            CrtCategory::Monetary => LC_MONETARY,
+            CrtCategory::Numeric => LC_NUMERIC,
+            CrtCategory::Time => LC_TIME,
+        };
+        let locale = locale.map(CString::new).transpose().ok()?;
+        let locale = locale
+            .as_ref()
+            .map_or(ptr::null(), |locale| locale.as_ptr().cast());
+        let result = unsafe { setlocale(category, locale) };
+        if result.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(result.cast()) }.to_bytes().to_vec())
+        }
+    }
+
+    fn getenv(&self, name: &CStr) -> Option<Vec<u8>> {
+        os_getenv_cstr(name).map(CString::into_bytes)
+    }
+
+    fn default_locale_name(&self) -> Vec<u8> {
+        // gettext names the thread's regional format, not the display language.
+        let langid = (unsafe { GetThreadLocale() } & 0xffff) as u16;
+        locale_name_from_langid(langid)
+            .unwrap_or("C")
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn locale_exists(&self, locale: &[u8]) -> bool {
+        let Ok(locale) = CString::new(locale) else {
+            return false;
+        };
+        let handle = unsafe { _create_locale(LC_ALL, locale.as_ptr()) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe { _free_locale(handle) };
+        true
+    }
+}
+
+/// Returns the language IDs of the user's display languages, most preferred first.
+#[cfg(windows)]
+fn display_language_ids() -> Vec<u16> {
+    const MUI_LANGUAGE_ID: u32 = 0x4;
+    let mut count = 0;
+    let mut len = 0;
+    // SAFETY: a null buffer with zero length asks only for the length.
+    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_ID, &mut count, ptr::null_mut(), &mut len) };
+    let mut buffer = vec![0u16; len as usize];
+    // SAFETY: `buffer` holds `len` elements.
+    let ids: Vec<u16> = if len > 0
+        && unsafe {
+            GetUserPreferredUILanguages(MUI_LANGUAGE_ID, &mut count, buffer.as_mut_ptr(), &mut len)
+        } != 0
+    {
+        // NUL-terminated hexadecimal IDs, ended by an empty one.
+        buffer
+            .split(|&unit| unit == 0)
+            .take_while(|id| !id.is_empty())
+            .filter_map(|id| u16::from_str_radix(&String::from_utf16(id).ok()?, 16).ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if ids.is_empty() {
+        // SAFETY: takes no arguments.
+        vec![unsafe { GetUserDefaultUILanguage() }]
+    } else {
+        ids
+    }
+}
+
+#[cfg(windows)]
+fn libintl_category(scope: LanguageScope) -> LocaleCategory {
+    match scope {
+        LanguageScope::All => LocaleCategory::Crt(CrtCategory::All),
+        LanguageScope::Messages => LocaleCategory::Messages,
+        LanguageScope::Ctype => LocaleCategory::Crt(CrtCategory::Ctype),
+        LanguageScope::Time => LocaleCategory::Crt(CrtCategory::Time),
+        LanguageScope::Collate => LocaleCategory::Crt(CrtCategory::Collate),
+    }
+}
+
+#[cfg(not(windows))]
+fn native_category(scope: LanguageScope) -> i32 {
+    match scope {
+        LanguageScope::All => LC_ALL,
+        LanguageScope::Messages => LC_MESSAGES,
+        LanguageScope::Ctype => LC_CTYPE,
+        LanguageScope::Time => LC_TIME,
+        LanguageScope::Collate => LC_COLLATE,
+    }
+}
+
+fn current_locale(scope: LanguageScope) -> Option<CString> {
+    #[cfg(windows)]
+    {
+        let locale = LANG_STATE.with(|state| {
+            state
+                .libintl
+                .borrow_mut()
+                .setlocale(libintl_category(scope), None)
+        })?;
+        CString::new(locale).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        get_locale_val(native_category(scope)).map(CStr::to_owned)
+    }
+}
+
+fn set_locale(scope: LanguageScope, locale: &CStr) -> bool {
+    #[cfg(windows)]
+    let result = LANG_STATE.with(|state| {
+        state
+            .libintl
+            .borrow_mut()
+            .setlocale(libintl_category(scope), Some(locale.to_bytes()))
+            .is_some()
+    });
+    #[cfg(not(windows))]
+    let result = !unsafe { setlocale(native_category(scope), locale.as_ptr().cast()) }.is_null();
+
+    let _ = unsafe { setlocale(LC_NUMERIC, c"C".as_ptr().cast()) };
+    result
+}
+
+#[cfg(windows)]
+fn set_messages_locale(locale: &CStr) {
+    LANG_STATE.with(|state| {
+        let _ = state
+            .libintl
+            .borrow_mut()
+            .setlocale(LocaleCategory::Messages, Some(locale.to_bytes()));
+    });
 }
 
 #[inline]
@@ -733,58 +1112,33 @@ fn is_valid_mess_lang(lang: Option<&CStr>) -> bool {
 }
 
 /// Obtain the current messages language. Used to set the default for `'helplang'`.
-pub fn get_mess_lang() -> Option<&'static CStr> {
-    #[cfg(not(windows))]
-    let p = get_locale_val(LC_MESSAGES);
-    #[cfg(windows)]
-    let p = get_locale_val(LC_COLLATE);
-
-    p.filter(|&s| is_valid_mess_lang(Some(s)))
+pub fn get_mess_lang() -> Option<CString> {
+    get_mess_env().filter(|s| is_valid_mess_lang(Some(s)))
 }
 
-fn get_mess_env(
-    #[cfg_attr(not(windows), allow(unused_variables))] buf: &mut [u8; 64],
-) -> Option<&CStr> {
-    #[cfg(not(windows))]
-    {
-        get_locale_val(LC_MESSAGES)
-    }
-    #[cfg(windows)]
-    {
-        if os_getenv_buf(c"LC_ALL", buf).is_some() || os_getenv_buf(c"LC_MESSAGES", buf).is_some() {
-            return Some(crate::memory::bytes_as_cstr(buf));
-        }
-        let mut p = os_getenv_buf(c"LANG", buf);
-        if p.is_some_and(|s| s.to_bytes().first().is_some_and(u8::is_ascii_digit)) {
-            p = None;
-        }
-        let Some(p) = p else {
-            return get_locale_val(LC_CTYPE);
-        };
-        Some(p)
-    }
+fn get_mess_env() -> Option<CString> {
+    current_locale(LanguageScope::Messages)
 }
 
 /// Set the `v:lang`, `v:lc_time`, `v:collate`, and `v:ctype` variables.
 pub fn set_lang_var() {
-    let mut buf = [0u8; 64];
-    let mut loc = get_locale_val(LC_CTYPE);
-    set_vim_var_string(VV_CTYPE, loc, -1);
+    let ctype = current_locale(LanguageScope::Ctype);
+    set_vim_var_string(VV_CTYPE, ctype.as_deref(), -1);
 
-    loc = get_mess_env(&mut buf);
-    set_vim_var_string(VV_LANG, loc, -1);
+    let mess_lang = get_mess_env();
+    set_vim_var_string(VV_LANG, mess_lang.as_deref(), -1);
 
-    loc = get_locale_val(LC_TIME);
-    set_vim_var_string(VV_LC_TIME, loc, -1);
+    let time = current_locale(LanguageScope::Time);
+    set_vim_var_string(VV_LC_TIME, time.as_deref(), -1);
 
-    loc = get_locale_val(LC_COLLATE);
-    set_vim_var_string(VV_COLLATE, loc, -1);
+    let collate = current_locale(LanguageScope::Collate);
+    set_vim_var_string(VV_COLLATE, collate.as_deref(), -1);
 }
 
 /// Setup to use the current locale.
 pub fn init_locale() {
-    let _ = unsafe { setlocale(LC_ALL, c"".as_ptr().cast()) };
-    let _ = unsafe { setlocale(LC_NUMERIC, c"C".as_ptr().cast()) };
+    let _ = set_locale(LanguageScope::All, c"");
+    LANG_STATE.with(LangModuleState::set_process_locale_env);
 
     let mut localepath = [0u8; MAXPATHL];
     crate::memory::copy_bytes_to_c_buf(&mut localepath, get_vim_var_str(VV_PROGPATH).to_bytes());
@@ -812,7 +1166,7 @@ pub fn init_locale() {
 
 /// `":language"`: Set the language (locale).
 pub fn ex_language(eap: &mut Exarg) {
-    let mut what = LC_ALL;
+    let mut what = LanguageScope::All;
     let mut whatstr: &CStr = c"";
     let mut name = eap.arg.clone();
 
@@ -820,65 +1174,59 @@ pub fn ex_language(eap: &mut Exarg) {
     let p = eap.arg.wrapping_add(arg_len);
     if (p.is_empty() || matches!(p.first_byte(), b' ' | b'\t')) && arg_len >= 3 {
         if mb_strnicmp(eap.arg.as_bytes(), (c"messages").to_bytes(), arg_len) == 0 {
-            what = VIM_LC_MESSAGES;
+            what = LanguageScope::Messages;
             name = p.skipwhite();
             whatstr = c"messages ";
         } else if mb_strnicmp(eap.arg.as_bytes(), (c"ctype").to_bytes(), arg_len) == 0 {
-            what = LC_CTYPE;
+            what = LanguageScope::Ctype;
             name = p.skipwhite();
             whatstr = c"ctype ";
         } else if mb_strnicmp(eap.arg.as_bytes(), (c"time").to_bytes(), arg_len) == 0 {
-            what = LC_TIME;
+            what = LanguageScope::Time;
             name = p.skipwhite();
             whatstr = c"time ";
         } else if mb_strnicmp(eap.arg.as_bytes(), (c"collate").to_bytes(), arg_len) == 0 {
-            what = LC_COLLATE;
+            what = LanguageScope::Collate;
             name = p.skipwhite();
             whatstr = c"collate ";
         }
     }
 
     if name.is_empty() {
-        let mut mess_buf = [0u8; 64];
-        let p_val = if what == VIM_LC_MESSAGES {
-            get_mess_env(&mut mess_buf)
-        } else {
-            get_locale_val(what)
-        }
-        .filter(|s| !s.is_empty())
-        .unwrap_or(c"Unknown");
-        let _ = smsg!(0, gettext(c"Current %slanguage: \"%s\""), whatstr, p_val,);
+        let p_val = current_locale(what)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| c"Unknown".to_owned());
+        let _ = smsg!(
+            0,
+            gettext(c"Current %slanguage: \"%s\""),
+            whatstr,
+            p_val.as_c_str(),
+        );
     } else {
-        #[cfg(windows)]
-        let loc = if what == VIM_LC_MESSAGES {
-            c"".as_ptr().cast_mut().cast()
-        } else {
-            let l = unsafe { setlocale(what, name.as_cstr().as_ptr().cast()) };
-            let _ = unsafe { setlocale(LC_NUMERIC, c"C".as_ptr().cast()) };
-            l
-        };
-        #[cfg(not(windows))]
-        let loc = {
-            let l = unsafe { setlocale(what, name.as_cstr().as_ptr().cast()) };
-            let _ = unsafe { setlocale(LC_NUMERIC, c"C".as_ptr().cast()) };
-            l
-        };
-
-        if loc.is_null() {
+        if !set_locale(what, name.as_cstr()) {
             let _ = semsg!(gettext(c"E197: Cannot set language to \"%s\""), name,);
         } else {
+            let follows_process =
+                LANG_STATE.with(|st| st.follows_process_locale(&messages_locale_env()));
             LANG_STATE.with(|st| st.catalog_valid.set(false));
             let _ = os_setenv(c"LC_ALL", c"", 1);
 
-            if what != LC_TIME && what != LC_COLLATE {
-                if what == LC_ALL {
+            if what != LanguageScope::Time && what != LanguageScope::Collate {
+                if what == LanguageScope::All {
                     let _ = os_setenv(c"LANG", name.as_cstr(), 1);
                     let _ = os_setenv(c"LANGUAGE", c"", 1);
+                    #[cfg(windows)]
+                    set_messages_locale(name.as_cstr());
                 }
-                if what != LC_CTYPE {
+                if what != LanguageScope::Ctype {
                     let _ = os_setenv(c"LC_MESSAGES", name.as_cstr(), 1);
                     set_helplang_default(name.as_opt_cstr());
                 }
+            }
+            // `:language` for another category clears $LC_ALL but keeps the messages locale, so
+            // messages keep following the process locale or the changed variables.
+            if follows_process || matches!(what, LanguageScope::All | LanguageScope::Messages) {
+                LANG_STATE.with(LangModuleState::set_process_locale_env);
             }
 
             set_lang_var();
@@ -984,5 +1332,62 @@ mod tests {
 
         let cands = locale_candidates("ja_JP.UTF-8");
         assert!(cands.iter().any(|c| c == "ja"));
+    }
+
+    #[test]
+    fn message_locale_candidates_respect_c_locale_and_language_order() {
+        assert!(message_locale_candidates("C", Some("de")).is_empty());
+        assert!(message_locale_candidates("C.UTF-8", Some("de")).is_empty());
+        assert!(message_locale_candidates("POSIX", Some("de")).is_empty());
+        assert!(message_locale_candidates("de_DE", Some("C:de")).is_empty());
+        assert!(message_locale_candidates("de_DE", Some("C.UTF-8:de")).is_empty());
+        assert_eq!(
+            message_locale_candidates("de_DE", Some("fr::POSIX:de")),
+            ["fr"]
+        );
+
+        let cands = message_locale_candidates("de_DE.UTF-8", Some("fr:de"));
+        assert_eq!(cands.first().map(String::as_str), Some("fr"));
+        assert!(
+            cands.iter().position(|c| c == "de").unwrap()
+                > cands.iter().position(|c| c == "fr").unwrap()
+        );
+    }
+
+    #[test]
+    fn gettext_falls_back_to_the_next_catalog_when_a_message_is_missing() {
+        let first = MoCatalog {
+            path: PathBuf::new(),
+            plural_expr: Box::default(),
+            entries: Box::default(),
+        };
+        let second = MoCatalog {
+            path: PathBuf::new(),
+            plural_expr: Box::default(),
+            entries: vec![MoEntry {
+                msgid: b"Current language".to_vec().into_boxed_slice(),
+                forms: vec![c"Aktuelle Sprache"].into_boxed_slice(),
+            }]
+            .into_boxed_slice(),
+        };
+
+        assert_eq!(
+            find_gettext([&first, &second], b"Current language"),
+            Some(c"Aktuelle Sprache")
+        );
+
+        let plural = MoCatalog {
+            path: PathBuf::new(),
+            plural_expr: b"(n != 1)".to_vec().into_boxed_slice(),
+            entries: vec![MoEntry {
+                msgid: b"files".to_vec().into_boxed_slice(),
+                forms: vec![c"file", c"files"].into_boxed_slice(),
+            }]
+            .into_boxed_slice(),
+        };
+        assert_eq!(
+            find_ngettext([&first, &plural], b"files", 2),
+            Some(c"files")
+        );
     }
 }

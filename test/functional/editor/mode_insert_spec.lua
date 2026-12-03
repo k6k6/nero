@@ -26,6 +26,31 @@ describe('insert-mode', function()
     eq('x', eval("getreg('.')"))
   end)
 
+  if t.is_os('win') then
+    it('uses the active locale for CTRL-Y redo quoting', function()
+      local env = {
+        LC_ALL = '',
+        LC_CTYPE = '',
+        LC_MESSAGES = '',
+        LC_MONETARY = '',
+        LC_TIME = '',
+        LC_COLLATE = '',
+      }
+
+      local function last_insert(lang)
+        env.LANG = lang
+        clear({ env = env })
+        api.nvim_buf_set_lines(0, 0, -1, true, { 'ä', '' })
+        api.nvim_win_set_cursor(0, { 2, 0 })
+        feed('i<C-y><Esc>')
+        return eval("getreg('.')")
+      end
+
+      eq('ä', last_insert('en_US'))
+      eq(string.char(22) .. 'ä', last_insert('en_US.UTF-8'))
+    end)
+  end
+
   it('does not scroll when concealed text still fits on the bottom row', function()
     local screen = Screen.new(30, 6)
     command('set wrap conceallevel=2 concealcursor=nvic scrolloff=0 nosmoothscroll')

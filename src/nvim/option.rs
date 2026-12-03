@@ -932,7 +932,8 @@ pub fn set_init_1(clean_arg: bool) {
 
     bind_textdomain_codeset(c"nvim", Some(&opt_vars().p_enc.as_cstr()));
 
-    set_helplang_default(get_mess_lang());
+    let mess_lang = get_mess_lang();
+    set_helplang_default(mess_lang.as_deref());
 }
 
 /// Get default value for option, based on the option's type and scope.
