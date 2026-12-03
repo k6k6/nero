@@ -474,8 +474,8 @@ describe('vim._watch', function()
         include_pattern = { prefix .. 'lib/**/*.js', prefix .. '**/*.py', prefix .. '**/*.py' },
         on_error = error,
         debounce = 1,
-      }, function(path)
-        events[#events + 1] = path
+      }, function(path, change_type)
+        events[#events + 1] = { path, change_type }
       end)
       assert(callbacks[root .. '/src'], 'existing parent directory must be watched')
       vim.fn.mkdir(root .. '/src/other')
@@ -496,7 +496,8 @@ describe('vim._watch', function()
       assert(vim.wait(1000, function()
         return #events == 1 and pending_stats == 0
       end))
-      assert(events[1] == root .. '/src/new/file.py')
+      assert(events[1][1] == root .. '/src/new/file.py')
+      assert(events[1][2] == vim._watch.FileChangeType.Created)
 
       -- Cancel with a directory stat in flight. Its result must not create another watch.
       cancel_before_stat = cancel
@@ -598,31 +599,22 @@ describe('vim._watch', function()
         )
       end
 
-      local expected_events = 0
-      --- Waits for a new event, or fails if no events are triggered.
-      local function wait_for_event()
-        expected_events = expected_events + 1
-        exec_lua(
-          [[
-            local expected_events = ...
-            assert(
-              vim.wait(3000, function()
-                return #_G.events == expected_events
-              end),
-              string.format(
-                'Timed out waiting for expected event no. %d. Current events seen so far: %s',
-                expected_events,
-                vim.inspect(events)
-              )
-            )
-        ]],
-          expected_events
-        )
-      end
-
       local root_dir = vim.uv.fs_mkdtemp(vim.fs.dirname(t.tmpname(false)) .. '/nvim_XXXXXXXXXX')
       local unwatched_path = root_dir .. '/file.unwatched'
       local watched_path = root_dir .. '/file'
+      local T = exec_lua('return vim._watch.FileChangeType')
+      local windows = is_os('win')
+      local function wait_for_event(kind)
+        exec_lua(function(path, expected)
+          assert(
+            vim.wait(3000, function()
+              local last = _G.events[#_G.events]
+              return last and last.path == path and last.change_type == expected
+            end),
+            vim.inspect(_G.events)
+          )
+        end, watched_path, kind)
+      end
 
       do_watch(root_dir, watchfunc)
 
@@ -632,31 +624,40 @@ describe('vim._watch', function()
 
       touch(watched_path)
       touch(unwatched_path)
-      wait_for_event()
+      if windows then
+        -- Windows can report metadata changes after a rename. Exercise that sequence explicitly.
+        assert(vim.uv.fs_utime(watched_path, 1600000000, 1600000000))
+      end
+      wait_for_event(windows and T.Changed or T.Created)
 
-      os.remove(watched_path)
-      os.remove(unwatched_path)
-      wait_for_event()
+      assert(os.remove(watched_path))
+      assert(os.remove(unwatched_path))
+      wait_for_event(T.Deleted)
 
-      exec_lua [[_G.stop_watch()]]
-      -- No events should come through anymore
+      local events = exec_lua [[_G.stop_watch(); return _G.events]]
+      local kinds = {}
+      for _, event in ipairs(events) do
+        eq(watched_path, event.path)
+        -- More than one native change notification can describe the same metadata update.
+        if not (windows and event.change_type == T.Changed and kinds[#kinds] == T.Changed) then
+          kinds[#kinds + 1] = assert(event.change_type)
+        end
+      end
+      if not windows then
+        eq({ T.Created, T.Deleted }, kinds)
+      elseif watchfunc == 'watchdirs' and kinds[1] == T.Changed then
+        -- A rename and a change in the same debounce cycle are reported as one change.
+        eq({ T.Changed, T.Deleted }, kinds)
+      else
+        eq({ T.Created, T.Changed, T.Deleted }, kinds)
+      end
 
       vim.uv.sleep(100)
       touch(watched_path)
       vim.uv.sleep(100)
-      os.remove(watched_path)
+      assert(os.remove(watched_path))
       vim.uv.sleep(100)
-
-      eq({
-        {
-          change_type = exec_lua([[return vim._watch.FileChangeType.Created]]),
-          path = root_dir .. '/file',
-        },
-        {
-          change_type = exec_lua([[return vim._watch.FileChangeType.Deleted]]),
-          path = root_dir .. '/file',
-        },
-      }, exec_lua [[return _G.events]])
+      eq(events, exec_lua [[return _G.events]])
     end)
   end
 

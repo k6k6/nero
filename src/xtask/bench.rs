@@ -140,8 +140,13 @@ fn sum_option_medians_ms(text: &str) -> Option<f64> {
     let section = extract_section(text, "test/benchmark/option_spec.lua")?;
     let mut sum = 0.0;
     let mut count = 0usize;
+    let mut in_read_test = false;
     for line in section.lines() {
-        if line.contains("(ms, n=20000)")
+        if line.starts_with("RUN") {
+            // The suite metric counts option updates, not read-path benchmarks.
+            in_read_test = line.contains(" option set perf reads ");
+        } else if !in_read_test
+            && line.contains("(ms, n=20000)")
             && let Some(med) = extract_after_prefix_f64(line, "median")
         {
             sum += med * 20_000.0;
@@ -612,6 +617,7 @@ pub fn generate_svg(
       --badge-neutral-border: #77503b;
       --badge-neutral-text: #ffbb7c;
       --track: #142236;
+      --track-stroke: #243449;
     }}
     .canvas {{ fill: url(#backdrop); }}
     .frame {{ fill: url(#cardFill); stroke: var(--border); stroke-width: 1.5; stroke-opacity: 0.8; }}
@@ -630,7 +636,45 @@ pub fn generate_svg(
     .badge-win {{ fill: var(--badge-win-bg); stroke: var(--badge-win-border); stroke-width: 1.2; animation: pillWin 0.45s ease-out forwards; }}
     .badge-label-win {{ font: 700 11px "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; fill: var(--badge-win-text); text-anchor: middle; opacity: 0; animation: fadeIn 0.45s ease-out forwards; }}
     .badge-label-neutral {{ font: 700 11px "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; fill: var(--badge-neutral-text); text-anchor: middle; opacity: 0; animation: fadeIn 0.45s ease-out forwards; }}
-    .track {{ fill: var(--track); stroke: #243449; stroke-width: 0.6; }}
+    .track {{ fill: var(--track); stroke: var(--track-stroke); stroke-width: 0.6; }}
+
+    @media (prefers-color-scheme: light) {{
+      :root {{
+        color-scheme: light;
+        --border: #7f9fc0;
+        --divider: #aac4e2;
+        --text-main: #1d2027;
+        --text-sub: #46566a;
+        --text-dim: #495c73;
+        --rust-linux-text: #01593d;
+        --c-linux-text: #2a516e;
+        --rust-win-text: #025475;
+        --c-win-text: #504486;
+        --badge-win-bg: #c4e9e2;
+        --badge-win-border: #72a799;
+        --badge-win-text: #015339;
+        --badge-neutral-bg: #f6e9df;
+        --badge-neutral-border: #c69a83;
+        --badge-neutral-text: #734101;
+        --track: #e6ecf6;
+        --track-stroke: #c7d3e4;
+      }}
+      #backdrop > :first-child {{ stop-color: #eef4fd; }}
+      #backdrop > :nth-child(2) {{ stop-color: #ecf2fa; }}
+      #backdrop > :last-child {{ stop-color: #e9edf6; }}
+      #ambient > * {{ stop-color: #8cc4f3; }}
+      #cardFill > :first-child {{ stop-color: #fcfeff; }}
+      #cardFill > :last-child {{ stop-color: #f6f9fe; }}
+      #dots circle {{ fill: #395679; }}
+      #rustLinuxBar > :first-child {{ stop-color: #5c9b87; }}
+      #rustLinuxBar > :last-child {{ stop-color: #027a55; }}
+      #cLinuxBar > :first-child {{ stop-color: #8eb0cf; }}
+      #cLinuxBar > :last-child {{ stop-color: #527393; }}
+      #rustWinBar > :first-child {{ stop-color: #3e73d6; }}
+      #rustWinBar > :last-child {{ stop-color: #04729d; }}
+      #cWinBar > :first-child {{ stop-color: #8489c0; }}
+      #cWinBar > :last-child {{ stop-color: #685ac9; }}
+    }}
 
     @keyframes grow {{
       0% {{ transform: scaleX(0); }}
@@ -1061,12 +1105,22 @@ mod tests {
         );
 
         log.push_str("-------- Running tests from test/benchmark/option_spec.lua\n");
-        for _ in 0..7 {
+        for i in 0..7 {
+            log.push_str(&format!(
+                "RUN      T{} option set perf vim.o scalar (number): \nvim.o.scrolloff = i % 10\n",
+                24 + i
+            ));
             log.push_str(
                 "  min 0.0004  q25 0.0004  median 0.0010  q75 0.0010  max 0.0100  mean 0.0010  (ms, n=20000)\n",
             );
         }
-        log.push_str("-------- 7 tests from test/benchmark/option_spec.lua (8888.00 ms total)\n");
+        log.push_str(
+            "RUN      T31 option set perf reads an option of a hidden buffer with :bcd: \nvim.bo[hidden].textwidth with :bcd\n",
+        );
+        log.push_str(
+            "  min 0.0400  q25 0.0400  median 0.0500  q75 0.0500  max 0.0900  mean 0.0500  (ms, n=20000)\n",
+        );
+        log.push_str("-------- 8 tests from test/benchmark/option_spec.lua (8888.00 ms total)\n");
 
         log.push_str("-------- Running tests from test/benchmark/screenpos_spec.lua\n");
         log.push_str(
@@ -1137,5 +1191,63 @@ mod tests {
         assert!(!svg.contains("screenpos_spec.lua"));
         assert!(!svg.contains("autocmd_spec.lua"));
         assert!(!svg.contains("option_spec.lua"));
+    }
+
+    #[test]
+    fn svg_light_theme_overrides_every_dark_color() {
+        let run: BTreeMap<&'static str, f64> = [
+            "startup_ms",
+            "screenpos_suite_s",
+            "screenpos_utf8_us",
+            "vimgrep_100k_ms",
+            "matchfuzzy_50k_ms",
+            "diff_linematch_ms",
+            "regexp_bt_ms",
+            "extmark_cursor_us",
+            "treesitter_fold_ms",
+            "decor_fullscreen_ms",
+            "autocmd_suite_ms",
+            "option_suite_ms",
+        ]
+        .into_iter()
+        .map(|k| (k, 1.0))
+        .collect();
+        let runs = vec![run];
+        let svg = generate_svg("d9a842e291", &runs, &runs, &runs, &runs);
+
+        let dark_root = &svg[svg.find(":root {").unwrap()..];
+        let dark_root = &dark_root[..dark_root.find('}').unwrap()];
+        let light = &svg[svg.find("@media (prefers-color-scheme: light) {").unwrap()..];
+        let light_root = &light[..light.find('}').unwrap()];
+        let mut vars = 0;
+        for decl in dark_root
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("--"))
+        {
+            let name = &decl[..decl.find(':').unwrap()];
+            assert!(
+                light_root.contains(&format!("--{name}:")),
+                "light theme does not override --{name}"
+            );
+            vars += 1;
+        }
+        assert!(vars > 0);
+
+        let mut paints = 0;
+        for tag in [
+            "<linearGradient id=\"",
+            "<radialGradient id=\"",
+            "<pattern id=\"",
+        ] {
+            for rest in svg.split(tag).skip(1) {
+                let id = &rest[..rest.find('"').unwrap()];
+                assert!(
+                    light.contains(&format!("#{id} ")),
+                    "light theme does not override #{id}"
+                );
+                paints += 1;
+            }
+        }
+        assert!(paints > 0);
     }
 }
