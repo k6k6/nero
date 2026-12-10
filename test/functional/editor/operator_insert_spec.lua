@@ -157,6 +157,14 @@ describe('Visual-block c, I and A', function()
       },
       {
         abcd,
+        '0l<C-v>2jcX',
+        function()
+          n.command('2,3sort!')
+        end,
+        { 'aX', 'cX', 'bX', 'd4' },
+      },
+      {
+        abcd,
         '<C-v>2jIX',
         function()
           set_lines(0, 0, 0, true, { 'new' })

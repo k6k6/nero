@@ -60,7 +60,10 @@ use crate::ex_docmd::{
 };
 use crate::ex_eval::{aborting, should_abort};
 use crate::ex_getln::{curbuf_locked, gotocmdline, text_locked};
-use crate::extmark::{Bcount, K_EXTMARK_NOOP, K_EXTMARK_UNDO, extmark_move_region, extmark_splice};
+use crate::extmark::{
+    Bcount, K_EXTMARK_NOOP, K_EXTMARK_UNDO, RowOrder, extmark_move_region, extmark_reorder,
+    extmark_splice,
+};
 use crate::fileio::{
     READ_FILTER, READ_KEEP_UNDO, READ_NOWINENTER, buf_check_timestamp, readfile, set_file_options,
     set_forced_fenc, vim_tempname, write_lnum_adjust,
@@ -833,6 +836,7 @@ pub fn ex_sort(eap: &mut Exarg) {
 
         let mut prev: Option<usize> = None;
         let mut lnum = eap.line2;
+        let mut sources: Vec<i32> = Vec::with_capacity(count);
         while i < count {
             let idx = if eap.forceit { count - i - 1 } else { i };
             let nr = &nrs_vec[idx];
@@ -851,6 +855,7 @@ pub fn ex_sort(eap: &mut Exarg) {
                 if !crate::memline::ml_append_buf_cstr(&curbuf(), lnum, nr.line.clone(), false) {
                     break;
                 }
+                sources.push(nr.lnum - eap.line1);
                 lnum += 1;
                 new_count += bytelen;
             }
@@ -884,18 +889,33 @@ pub fn ex_sort(eap: &mut Exarg) {
         }
 
         if change_occurred || deleted != 0 {
-            extmark_splice(
-                &curbuf(),
-                eap.line1 - 1,
-                0,
-                count as i32,
-                0,
-                old_count,
-                lnum - eap.line2,
-                0,
-                new_count,
-                K_EXTMARK_UNDO,
-            );
+            if count == 0 {
+                extmark_splice(
+                    &curbuf(),
+                    eap.line1 - 1,
+                    0,
+                    0,
+                    0,
+                    old_count,
+                    lnum - eap.line2,
+                    0,
+                    new_count,
+                    K_EXTMARK_UNDO,
+                );
+            } else {
+                // Extmarks move with their lines, and the ones on removed
+                // duplicates move as if the lines were deleted.
+                extmark_reorder(
+                    &curbuf(),
+                    eap.line1 - 1,
+                    count as i32,
+                    old_count,
+                    lnum - eap.line2,
+                    new_count,
+                    RowOrder::new(count as i32, sources),
+                    K_EXTMARK_UNDO,
+                );
+            }
             changed_lines(&curbuf(), eap.line1, 0, eap.line2 + 1, -deleted, true);
         }
 
@@ -996,11 +1016,13 @@ pub fn ex_uniq(eap: &mut Exarg) {
             p_idx += 1;
         }
 
+        let mut old_bytes: Bcount = 0;
         for lnum in eap.line1..=eap.line2 {
             let len = ml_get_len(lnum);
             if maxlen < len {
                 maxlen = len;
             }
+            old_bytes += len as Bcount + 1;
 
             if input_state().got_int.get() {
                 break 'uniqend;
@@ -1013,6 +1035,10 @@ pub fn ex_uniq(eap: &mut Exarg) {
         let mut match_continue = false;
         let mut next_is_unmatch = false;
         let mut done_lnum = eap.line1 - 1;
+        // The rows of the range, before any deletion, of the lines kept above
+        // the compared line, which is row `i + deleted`.
+        let mut kept: Vec<i32> = Vec::with_capacity(count as usize);
+        let mut new_bytes = old_bytes;
         let mut i: Linenr = 0;
         while i < count {
             let get_lnum = eap.line1 + i;
@@ -1091,11 +1117,21 @@ pub fn ex_uniq(eap: &mut Exarg) {
             }
 
             if delete_lnum > 0 {
+                debug_assert!(delete_lnum == get_lnum || delete_lnum == get_lnum - 1);
+                let removed_len = if delete_lnum == get_lnum {
+                    len
+                } else {
+                    kept.pop();
+                    ml_get_len(delete_lnum)
+                };
+                new_bytes -= removed_len as Bcount + 1;
                 ml_delete(delete_lnum);
                 i -= get_lnum - delete_lnum + 1;
                 count -= 1;
                 deleted += 1;
                 change_occurred = true;
+            } else {
+                kept.push(i + deleted);
             }
 
             fast_breakcheck();
@@ -1110,12 +1146,21 @@ pub fn ex_uniq(eap: &mut Exarg) {
             eap.line2,
             MAXLNUM,
             -deleted,
-            if change_occurred {
-                K_EXTMARK_UNDO
-            } else {
-                K_EXTMARK_NOOP
-            },
+            K_EXTMARK_NOOP,
         );
+        if change_occurred {
+            // Extmarks on the removed lines move as if the lines were deleted.
+            extmark_reorder(
+                &curbuf(),
+                eap.line1 - 1,
+                count + deleted,
+                old_bytes,
+                count,
+                new_bytes,
+                RowOrder::new(count + deleted, kept),
+                K_EXTMARK_UNDO,
+            );
+        }
         msgmore(-deleted);
 
         if change_occurred {

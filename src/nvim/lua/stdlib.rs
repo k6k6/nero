@@ -45,7 +45,7 @@ use crate::lua::spell::luaopen_spell;
 use crate::lua::xdiff::nlua_xdl_diff;
 use crate::mbyte::{
     Vimconv, convert_setup_ext, enc_canonize, enc_skip, mb_stricmp, mb_utf_index_to_bytes,
-    mb_utflen, string_convert, utf_cp_bounds, utf_ptr2len_len,
+    mb_utflen, utf_cp_bounds, utf_ptr2len_len,
 };
 use crate::memline::{ml_get_buf, ml_get_buf_len};
 use crate::message::str2special;
@@ -490,7 +490,6 @@ extern "C-unwind" fn nlua_iconv(lstate: *mut lua_State) -> i32 {
     }
 
     let str_slice = lua_tolstring_bytes(lstate, 1);
-    let mut str_len = str_slice.len();
     let from = enc_canonize(enc_skip(lua_tolstring_cstr(lstate, 2).to_bytes()));
     let to = enc_canonize(enc_skip(lua_tolstring_cstr(lstate, 3).to_bytes()));
 
@@ -508,11 +507,9 @@ extern "C-unwind" fn nlua_iconv(lstate: *mut lua_State) -> i32 {
         false,
     );
 
-    let ret = string_convert(&vimconv, str_slice, Some(&mut str_len));
-
-    match ret {
+    match vimconv.convert_complete(str_slice) {
         None => lua_pushnil_safe(lstate),
-        Some(bytes) => lua_push_bytes(lstate, &bytes[..str_len]),
+        Some(bytes) => lua_push_bytes(lstate, &bytes),
     }
 
     1

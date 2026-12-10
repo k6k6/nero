@@ -2751,6 +2751,35 @@ describe('lua stdlib', function()
   end)
 
   describe('vim.iconv', function()
+    it('finishes decoding the last character of a complete string', function()
+      local alef = '\215\144'
+      eq(
+        { alef, 'a\0' .. alef, alef },
+        exec_lua(function()
+          return {
+            vim.iconv('\224', 'cp1255', 'utf-8'),
+            vim.iconv('a\0\224', 'cp1255', 'utf-8'),
+            vim.fn.iconv('\224', 'cp1255', 'utf-8'),
+          }
+        end)
+      )
+    end)
+
+    it('finishes encoding a complete UTF-7 string', function()
+      local encoded = exec_lua(function()
+        local sterling = '\194\163'
+        return {
+          vim.iconv(sterling, 'utf-8', 'utf-7') or false,
+          vim.fn.iconv(sterling, 'utf-8', 'utf-7'),
+        }
+      end)
+      local unsupported = t.is_os('win') and encoded[1] == false
+      if t.skip(unsupported, 'Windows backend does not support UTF-7 (#240)') then
+        return
+      end
+      eq({ '+AKM-', '+AKM-' }, encoded)
+    end)
+
     it('can convert strings', function()
       eq(
         'hello',

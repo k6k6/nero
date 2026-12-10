@@ -80,6 +80,9 @@ mod chunks {
     use crate::option_vars::RcCStr;
     use std::cell::{Cell, OnceCell};
 
+    use crate::option_vars::PackedText;
+    use std::sync::Arc;
+
     #[derive(Clone)]
     pub(super) struct LineEntry {
         text: RcCStr,
@@ -106,9 +109,269 @@ mod chunks {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum TextRef<'a> {
+        Owned(&'a RcCStr),
+        Packed(&'a Arc<[u8]>, u32, u32),
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct LineRef<'a> {
+        text: TextRef<'a>,
+        pub(super) marked: bool,
+    }
+
+    impl<'a> LineRef<'a> {
+        #[inline(always)]
+        pub(super) fn bytes(self) -> &'a [u8] {
+            match self.text {
+                TextRef::Owned(text) => text.to_bytes(),
+                TextRef::Packed(page, start, end) => &page[start as usize..end as usize - 1],
+            }
+        }
+
+        #[inline]
+        pub(super) fn snapshot(self) -> RcCStr {
+            self.snapshot_reusing(&mut None)
+        }
+
+        /// Like `snapshot`, but a packed line takes the page handle in `spare`
+        /// when it is one to the line's page.
+        #[inline]
+        pub(super) fn snapshot_reusing(self, spare: &mut Option<Arc<[u8]>>) -> RcCStr {
+            match self.text {
+                TextRef::Owned(text) => text.clone(),
+                TextRef::Packed(page, start, end) => {
+                    let page = spare
+                        .take_if(|spare| Arc::ptr_eq(spare, page))
+                        .unwrap_or_else(|| page.clone());
+                    RcCStr::Packed(PackedText::new(page, start, end), 0)
+                }
+            }
+        }
+
+        /// The page and byte range, counting the NUL, of a packed line, or the
+        /// text of another line.
+        #[inline(always)]
+        pub(super) fn parts(self) -> Result<(&'a Arc<[u8]>, u32, u32), &'a RcCStr> {
+            match self.text {
+                TextRef::Packed(page, start, end) => Ok((page, start, end)),
+                TextRef::Owned(text) => Err(text),
+            }
+        }
+
+        #[inline]
+        pub(super) fn size(self) -> i32 {
+            self.bytes().len() as i32 + 1
+        }
+    }
+
+    const MARK: u32 = 1 << 31;
+    const INSERTED: u16 = 1 << 15;
+
+    #[derive(Clone)]
+    enum Lines {
+        Editable(Vec<LineEntry>),
+        Packed(PackedLines),
+    }
+
+    #[derive(Clone)]
+    struct PackedLines {
+        page: Arc<[u8]>,
+        ends: Vec<u32>,
+        edits: Option<Box<PageEdits>>,
+    }
+
+    /// Only changed rows need an owned handle. On the first edit, initialize
+    /// a permutation of small indices, not a reference-counted handle per row.
+    #[derive(Clone)]
+    struct PageEdits {
+        order: Vec<u16>,
+        inserted: Vec<LineEntry>,
+    }
+
+    impl PackedLines {
+        fn edits(&mut self) -> &mut PageEdits {
+            self.edits.get_or_insert_with(|| {
+                Box::new(PageEdits {
+                    order: (0..self.ends.len() as u16).collect(),
+                    inserted: Vec::new(),
+                })
+            })
+        }
+
+        #[inline(always)]
+        fn row(&self, i: usize) -> u16 {
+            self.edits.as_ref().map_or(i as u16, |e| e.order[i])
+        }
+
+        #[inline(always)]
+        fn get(&self, i: usize) -> LineRef<'_> {
+            let row = self.row(i);
+            if row & INSERTED != 0 {
+                let entry = &self.edits.as_ref().unwrap().inserted[(row & !INSERTED) as usize];
+                LineRef {
+                    text: TextRef::Owned(&entry.text),
+                    marked: entry.marked,
+                }
+            } else {
+                let i = row as usize;
+                let start = if i == 0 { 0 } else { self.ends[i - 1] & !MARK };
+                LineRef {
+                    text: TextRef::Packed(&self.page, start, self.ends[i] & !MARK),
+                    marked: self.ends[i] & MARK != 0,
+                }
+            }
+        }
+    }
+
+    impl Lines {
+        #[inline(always)]
+        fn len(&self) -> usize {
+            match self {
+                Self::Editable(v) => v.len(),
+                Self::Packed(p) => p.edits.as_ref().map_or(p.ends.len(), |e| e.order.len()),
+            }
+        }
+
+        #[inline(always)]
+        fn get(&self, i: usize) -> LineRef<'_> {
+            match self {
+                Self::Editable(v) => LineRef {
+                    text: TextRef::Owned(&v[i].text),
+                    marked: v[i].marked,
+                },
+                Self::Packed(p) => p.get(i),
+            }
+        }
+
+        fn iter(&self) -> impl ExactSizeIterator<Item = LineRef<'_>> {
+            (0..self.len()).map(|i| self.get(i))
+        }
+
+        /// The mark bit of row `i`, without resolving its text.
+        #[inline]
+        fn is_marked(&self, i: usize) -> bool {
+            match self {
+                Self::Editable(v) => v[i].marked,
+                Self::Packed(p) => {
+                    let row = p.row(i);
+                    if row & INSERTED != 0 {
+                        p.edits.as_ref().unwrap().inserted[(row & !INSERTED) as usize].marked
+                    } else {
+                        p.ends[row as usize] & MARK != 0
+                    }
+                }
+            }
+        }
+
+        fn set_mark(&mut self, i: usize, marked: bool) {
+            match self {
+                Self::Editable(v) => v[i].marked = marked,
+                Self::Packed(p) => {
+                    let row = p.row(i);
+                    if row & INSERTED != 0 {
+                        p.edits.as_mut().unwrap().inserted[(row & !INSERTED) as usize].marked =
+                            marked;
+                    } else {
+                        let end = &mut p.ends[row as usize];
+                        *end = (*end & !MARK) | if marked { MARK } else { 0 };
+                    }
+                }
+            }
+        }
+
+        fn insert(&mut self, index: usize, entry: LineEntry) {
+            match self {
+                Self::Editable(v) => v.insert(index, entry),
+                Self::Packed(p) => {
+                    let edits = p.edits();
+                    edits
+                        .order
+                        .insert(index, INSERTED | edits.inserted.len() as u16);
+                    edits.inserted.push(entry);
+                }
+            }
+        }
+
+        fn remove(&mut self, index: usize) -> LineEntry {
+            let Self::Packed(p) = self else {
+                return self.edit().remove(index);
+            };
+            let row = p.row(index);
+            let removed = if row & INSERTED != 0 {
+                let edits = p.edits();
+                let slot = (row & !INSERTED) as usize;
+                let removed = edits.inserted.swap_remove(slot);
+                if slot != edits.inserted.len() {
+                    let moved = INSERTED | edits.inserted.len() as u16;
+                    *edits.order.iter_mut().find(|r| **r == moved).unwrap() = row;
+                }
+                removed
+            } else {
+                let old = p.get(index);
+                LineEntry::new(old.snapshot(), old.marked)
+            };
+            let edits = p.edits();
+            edits.order.remove(index);
+            if edits.order.len() == edits.inserted.len() {
+                self.edit();
+            }
+            removed
+        }
+
+        fn replace(&mut self, index: usize, text: RcCStr) -> RcCStr {
+            match self {
+                Self::Editable(v) => std::mem::replace(&mut v[index].text, text),
+                Self::Packed(p) => {
+                    let row = p.row(index);
+                    if row & INSERTED != 0 {
+                        return std::mem::replace(
+                            &mut p.edits().inserted[(row & !INSERTED) as usize].text,
+                            text,
+                        );
+                    }
+                    let old = p.get(index);
+                    let entry = LineEntry::new(text, old.marked);
+                    let result = old.snapshot();
+                    let edits = p.edits();
+                    edits.order[index] = INSERTED | edits.inserted.len() as u16;
+                    edits.inserted.push(entry);
+                    if edits.order.len() == edits.inserted.len() {
+                        self.edit();
+                    }
+                    result
+                }
+            }
+        }
+
+        /// Materialize only to split/merge chunks or retire a fully replaced page.
+        fn edit(&mut self) -> &mut Vec<LineEntry> {
+            if matches!(self, Self::Packed(_)) {
+                *self = Self::Editable(
+                    self.iter()
+                        .map(|line| LineEntry::new(line.snapshot(), line.marked))
+                        .collect(),
+                );
+            }
+            let Self::Editable(v) = self else {
+                unreachable!()
+            };
+            v
+        }
+
+        #[cfg(test)]
+        fn capacity(&self) -> usize {
+            match self {
+                Self::Editable(v) => v.capacity(),
+                Self::Packed(p) => p.ends.capacity(),
+            }
+        }
+    }
+
     #[derive(Clone)]
     pub(super) struct LineChunk {
-        lines: Vec<LineEntry>,
+        lines: Lines,
         totalsize: i32,
         /// Swap blocks and the line counts packed into each. A structural edit invalidates them.
         pub(super) swap_blocks: Vec<(PointerEntry, BhdrId)>,
@@ -122,19 +385,34 @@ mod chunks {
             let mut lines = Vec::with_capacity(MLCS_MINL as usize);
             lines.push(entry);
             Self {
-                lines,
+                lines: Lines::Editable(lines),
                 totalsize,
                 swap_blocks: Vec::new(),
                 dirty_pages: Vec::new(),
             }
         }
 
-        pub(super) fn lines(&self) -> &[LineEntry] {
-            &self.lines
+        pub(super) fn lines(&self) -> impl ExactSizeIterator<Item = LineRef<'_>> {
+            self.lines.iter()
         }
 
-        pub(super) fn lines_mut(&mut self) -> &mut [LineEntry] {
-            &mut self.lines
+        pub(super) fn set_mark(&mut self, i: usize, marked: bool) {
+            self.lines.set_mark(i, marked);
+        }
+
+        pub(super) fn line(&self, i: usize) -> LineRef<'_> {
+            self.lines.get(i)
+        }
+
+        /// The bytes and mark bit of each line in `range`, for writing swap pages.
+        pub(super) fn line_range(
+            &self,
+            range: std::ops::Range<usize>,
+        ) -> impl Iterator<Item = (&[u8], bool)> + '_ {
+            range.map(|i| {
+                let line = self.lines.get(i);
+                (line.bytes(), line.marked)
+            })
         }
 
         fn line_count(&self) -> Linenr {
@@ -142,9 +420,9 @@ mod chunks {
         }
 
         /// Moves the lines of `right`, the chunk after this one, into this one.
-        fn append(&mut self, right: Self) {
+        fn append(&mut self, mut right: Self) {
             self.totalsize += right.totalsize;
-            self.lines.extend(right.lines);
+            self.lines.edit().append(right.lines.edit());
             self.invalidate_swap();
         }
 
@@ -383,6 +661,7 @@ mod chunks {
         }
 
         /// Where line `lnum` is stored, if it is in the chunk at `start`.
+        #[inline(always)]
         fn pos_in(&self, start: ChunkStart, lnum: Linenr) -> Option<LinePos> {
             let ch = self.list.get(start.chunk)?;
             (lnum >= start.first && lnum < start.first + ch.line_count()).then(|| LinePos {
@@ -441,14 +720,15 @@ mod chunks {
         }
 
         #[inline(always)]
-        pub(super) fn line(&self, lnum: Linenr) -> Option<&LineEntry> {
+        pub(super) fn line(&self, lnum: Linenr) -> Option<LineRef<'_>> {
             let pos = self.locate(lnum)?;
-            Some(&self.list[pos.chunk].lines[pos.index])
+            Some(self.list[pos.chunk].lines.get(pos.index))
         }
 
-        pub(super) fn line_mut(&mut self, lnum: Linenr) -> Option<&mut LineEntry> {
-            let pos = self.locate(lnum)?;
-            Some(&mut self.list[pos.chunk].lines[pos.index])
+        pub(super) fn mark(&mut self, lnum: Linenr) {
+            if let Some(pos) = self.locate(lnum) {
+                self.list[pos.chunk].set_mark(pos.index, true);
+            }
         }
 
         /// Each chunk with the number of its first line.
@@ -513,7 +793,7 @@ mod chunks {
                     let size = entry.size();
                     let ch = &mut self.list[last];
                     ch.totalsize += size;
-                    ch.lines.push(entry);
+                    ch.lines.insert(ch.lines.len(), entry);
                     ch.invalidate_swap();
                     self.count(last, Count::new(1, size));
                     self.cur.set(ChunkStart {
@@ -538,10 +818,10 @@ mod chunks {
             let size = entry.size();
             let ch = &mut self.list[c];
             if lnum == line_count - 1 && ch.lines.len() >= MLCS_MINL as usize {
-                let tail = ch.lines.pop().expect("last chunk is nonempty");
+                let tail = ch.lines.remove(ch.lines.len() - 1);
                 let delta = size - tail.size();
                 ch.totalsize += delta;
-                ch.lines.push(entry);
+                ch.lines.insert(ch.lines.len(), entry);
                 ch.invalidate_swap();
                 self.count(c, Count::new(0, delta));
                 self.push_chunk(tail);
@@ -552,11 +832,11 @@ mod chunks {
             ch.lines.insert(index, entry);
             ch.invalidate_swap();
             if ch.lines.len() >= MLCS_MAXL as usize {
-                let right_lines = ch.lines.split_off(MLCS_MINL as usize);
+                let right_lines = ch.lines.edit().split_off(MLCS_MINL as usize);
                 let right_size: i32 = right_lines.iter().map(LineEntry::size).sum();
                 ch.totalsize -= right_size;
                 let right = LineChunk {
-                    lines: right_lines,
+                    lines: Lines::Editable(right_lines),
                     totalsize: right_size,
                     swap_blocks: Vec::new(),
                     dirty_pages: Vec::new(),
@@ -594,7 +874,9 @@ mod chunks {
             // Keep the complete trailing entry, including its mark. No lookups or
             // callbacks can observe its temporary removal while the batch is packed.
             let tail = if lnum < self.line_count {
-                self.list.last_mut().and_then(|ch| ch.lines.pop())
+                self.list
+                    .last_mut()
+                    .map(|ch| ch.lines.remove(ch.lines.len() - 1))
             } else {
                 None
             };
@@ -611,8 +893,9 @@ mod chunks {
                 let room = (MLCS_MINL as usize)
                     .saturating_sub(old_len)
                     .max(removed.lines as usize);
-                ch.lines.extend(entries.by_ref().take(room));
-                let added_size = ch.lines[old_len..].iter().map(LineEntry::size).sum::<i32>();
+                let lines = ch.lines.edit();
+                lines.extend(entries.by_ref().take(room));
+                let added_size = lines[old_len..].iter().map(LineEntry::size).sum::<i32>();
                 let delta = Count::new(
                     ch.lines.len() as Linenr - old_len as Linenr - removed.lines,
                     added_size - removed.bytes as i32,
@@ -627,9 +910,9 @@ mod chunks {
                 self.push_chunk(entry);
                 let last = self.list.len() - 1;
                 let ch = &mut self.list[last];
-                ch.lines
-                    .extend(entries.by_ref().take(MLCS_MINL as usize - 1));
-                let added_size = ch.lines[1..].iter().map(LineEntry::size).sum::<i32>();
+                let lines = ch.lines.edit();
+                lines.extend(entries.by_ref().take(MLCS_MINL as usize - 1));
+                let added_size = lines[1..].iter().map(LineEntry::size).sum::<i32>();
                 ch.totalsize += added_size;
                 let added = ch.line_count() - 1;
                 self.count(last, Count::new(added, added_size));
@@ -657,6 +940,79 @@ mod chunks {
             });
         }
 
+        /// Insert decoded file lines before the final (possibly marked, nonempty)
+        /// line. Keep that line in its own chunk so neither its text nor its
+        /// identity has to move on every append.
+        pub(super) fn insert_file_lines(
+            &mut self,
+            buf: &[u8],
+            mut ranges: &[std::ops::Range<usize>],
+        ) {
+            let added = ranges.len() as Linenr;
+            self.swap_tree_current = false;
+            let last = self.list.last_mut().expect("file buffer has a final line");
+            if last.lines.len() != 1 {
+                let tail = last.lines.remove(last.lines.len() - 1);
+                last.totalsize -= tail.size();
+                last.invalidate_swap();
+                self.list.push(LineChunk::new(tail));
+            }
+
+            while !ranges.is_empty() {
+                // Bound how much unrelated text a snapshot of a short line retains.
+                const PAGE_BYTES: usize = 64 * 1024;
+                let tail = self.list.len() - 1;
+                let mut n = 0;
+                let mut total = 0;
+                for r in ranges.iter().take(MLCS_MINL as usize) {
+                    if total != 0 && total + r.len() > PAGE_BYTES {
+                        break;
+                    }
+                    total += r.len();
+                    n += 1;
+                }
+                let mut ends = Vec::with_capacity(n);
+                let mut end = 0;
+                for r in &ranges[..n] {
+                    end += r.len() as u32;
+                    ends.push(end);
+                }
+                let span = &buf[ranges[0].start..ranges[n - 1].end];
+                let page: Arc<[u8]> = if span.len() == total {
+                    Arc::from(span)
+                } else {
+                    // The reader dropped a byte between lines, such as a CR.
+                    let mut page: Arc<[u8]> = std::iter::repeat_n(0, total).collect();
+                    let dest = Arc::get_mut(&mut page).expect("a new page is unique");
+                    let mut at = 0;
+                    for r in &ranges[..n] {
+                        dest[at..at + r.len()].copy_from_slice(&buf[r.clone()]);
+                        at += r.len();
+                    }
+                    page
+                };
+                self.list.insert(
+                    tail,
+                    LineChunk {
+                        lines: Lines::Packed(PackedLines {
+                            page,
+                            ends,
+                            edits: None,
+                        }),
+                        totalsize: end as i32,
+                        swap_blocks: Vec::new(),
+                        dirty_pages: Vec::new(),
+                    },
+                );
+                ranges = &ranges[n..];
+            }
+            self.count_restructured(added);
+            self.cur.set(ChunkStart {
+                chunk: self.list.len() - 1,
+                first: self.line_count,
+            });
+        }
+
         /// Removes line `lnum`, or returns `None` when it is not stored.
         pub(super) fn remove(&mut self, lnum: Linenr) -> Option<LineEntry> {
             let LinePos { chunk: c, index } = self.locate(lnum)?;
@@ -670,7 +1026,7 @@ mod chunks {
             let fits =
                 |a: &LineChunk, b: &LineChunk| a.lines.len() + b.lines.len() <= MLCS_MINL as usize;
             let mut cur = ChunkStart { chunk: c, first };
-            if self.list[c].lines.is_empty() && self.list.len() > 1 {
+            if self.list[c].lines.len() == 0 && self.list.len() > 1 {
                 self.list.remove(c);
                 if c == self.list.len() {
                     cur = ChunkStart {
@@ -703,10 +1059,9 @@ mod chunks {
         pub(super) fn replace(&mut self, lnum: Linenr, text: RcCStr) -> Option<RcCStr> {
             let pos = self.locate(lnum)?;
             let ch = &mut self.list[pos.chunk];
-            let entry = &mut ch.lines[pos.index];
-            let old_size = entry.size();
-            let old = std::mem::replace(&mut entry.text, text);
-            let delta = entry.size() - old_size;
+            let new_size = text.to_bytes().len();
+            let old = ch.lines.replace(pos.index, text);
+            let delta = new_size as i32 - old.to_bytes().len() as i32;
             ch.totalsize += delta;
             ch.dirty_line(pos.index);
             if let Some(counts) = self.counts.get_mut() {
@@ -722,8 +1077,23 @@ mod chunks {
                 return Some(self.counts().total.bytes);
             }
             let pos = self.locate(lnum)?;
-            let lines_before = &self.list[pos.chunk].lines[..pos.index];
-            let in_chunk: i64 = lines_before.iter().map(|e| i64::from(e.size())).sum();
+            let in_chunk: i64 = match &self.list[pos.chunk].lines {
+                Lines::Editable(v) => v[..pos.index].iter().map(|e| i64::from(e.size())).sum(),
+                Lines::Packed(PackedLines {
+                    ends, edits: None, ..
+                }) => {
+                    if pos.index == 0 {
+                        0
+                    } else {
+                        i64::from(ends[pos.index - 1] & !MARK)
+                    }
+                }
+                lines => lines
+                    .iter()
+                    .take(pos.index)
+                    .map(|e| i64::from(e.size()))
+                    .sum(),
+            };
             Some(self.counts().before(pos.chunk).bytes + in_chunk)
         }
 
@@ -735,14 +1105,14 @@ mod chunks {
             &self,
             offset: i64,
             extra: i64,
-        ) -> Option<(Linenr, i64, &[LineEntry])> {
+        ) -> Option<(Linenr, i64, &LineChunk)> {
             if offset < 1 {
                 return None;
             }
             let bytes = |count: Count| count.bytes + extra * i64::from(count.lines);
             let (chunk, before) = self.counts().find(offset, bytes)?;
             let ch = self.list.get(chunk)?;
-            Some((before.lines + 1, bytes(before), &ch.lines))
+            Some((before.lines + 1, bytes(before), ch))
         }
 
         /// Clears the mark of the first marked line from line `from` on and
@@ -752,9 +1122,9 @@ mod chunks {
             let mut first = from - start.index as Linenr;
             let mut skip = start.index;
             for (c, ch) in self.list.iter_mut().enumerate().skip(start.chunk) {
-                if let Some(i) = ch.lines.iter().skip(skip).position(|e| e.marked) {
-                    let index = skip + i;
-                    ch.lines[index].marked = false;
+                let marked = (skip..ch.lines.len()).find(|&i| ch.lines.is_marked(i));
+                if let Some(index) = marked {
+                    ch.set_mark(index, false);
                     self.cur.set(ChunkStart { chunk: c, first });
                     return Some(first + index as Linenr);
                 }
@@ -771,8 +1141,8 @@ mod chunks {
                 return;
             };
             for ch in &mut self.list[start.chunk..] {
-                for entry in &mut ch.lines {
-                    entry.marked = false;
+                for i in 0..ch.lines.len() {
+                    ch.set_mark(i, false);
                 }
             }
         }
@@ -788,9 +1158,9 @@ mod chunks {
                 assert_eq!(fresh.before(c), expected);
                 let first = expected.lines + 1;
                 assert_eq!(fresh.find(first, |count| count.lines), Some((c, expected)));
-                assert!(!ch.lines.is_empty());
+                assert!(ch.lines.len() != 0);
                 assert!(ch.lines.len() < MLCS_MAXL as usize);
-                let actual_total: i32 = ch.lines.iter().map(LineEntry::size).sum();
+                let actual_total: i32 = ch.lines().map(LineRef::size).sum();
                 assert_eq!(ch.totalsize, actual_total);
                 expected += Count::new(ch.line_count(), actual_total);
             }
@@ -838,13 +1208,13 @@ mod chunks {
             assert_eq!(chunks.line_count() as usize, model.len());
             for (lnum, (text, marked)) in (1..).zip(model) {
                 let line = chunks.line(lnum).expect("line is stored");
-                assert_eq!(line.text().to_bytes(), text.as_bytes(), "line {lnum}");
+                assert_eq!(line.bytes(), text.as_bytes(), "line {lnum}");
                 assert_eq!(line.marked, *marked, "line {lnum}");
             }
             for _ in 0..200 {
                 let lnum = rng.below(model.len()) + 1;
                 let line = chunks.line(lnum as Linenr).expect("line is stored");
-                assert_eq!(line.text().to_bytes(), model[lnum - 1].0.as_bytes());
+                assert_eq!(line.bytes(), model[lnum - 1].0.as_bytes());
             }
             assert!(chunks.line(0).is_none());
             assert!(chunks.line(model.len() as Linenr + 1).is_none());
@@ -864,7 +1234,7 @@ mod chunks {
                         .expect("offset is in the text");
                     let first = first as usize - 1;
                     assert_eq!(bytes, before(first) + extra * first as i64);
-                    let chunk_bytes: i64 = lines.iter().map(|e| i64::from(e.size()) + extra).sum();
+                    let chunk_bytes: i64 = lines.lines().map(|e| i64::from(e.size()) + extra).sum();
                     assert!(bytes < offset && offset <= bytes + chunk_bytes);
                     assert!(chunks.chunk_at_byte(all + 1, extra).is_none());
                 }
@@ -878,11 +1248,7 @@ mod chunks {
         fn assert_near(chunks: &Chunks, model: &[(String, bool)], lnum: usize) {
             for probe in lnum.saturating_sub(1).max(1)..=(lnum + 1).min(model.len()) {
                 let line = chunks.line(probe as Linenr).expect("line is stored");
-                assert_eq!(
-                    line.text().to_bytes(),
-                    model[probe - 1].0.as_bytes(),
-                    "line {probe}"
-                );
+                assert_eq!(line.bytes(), model[probe - 1].0.as_bytes(), "line {probe}");
             }
         }
 
@@ -897,6 +1263,20 @@ mod chunks {
                     next_text += 1;
                     format!("line {next_text}")
                 };
+
+                let mut bytes = Vec::new();
+                let ranges: Vec<_> = (0..1000)
+                    .map(|_| {
+                        let start = bytes.len();
+                        let text = new_text();
+                        bytes.extend_from_slice(text.as_bytes());
+                        bytes.push(0);
+                        model.insert(model.len() - 1, (text, false));
+                        start..bytes.len()
+                    })
+                    .collect();
+                chunks.insert_file_lines(&bytes, &ranges);
+                assert_matches(&chunks, &model, &mut rng);
 
                 // Inserts all over a growing buffer split chunks repeatedly.
                 for _ in 0..3000 {
@@ -934,10 +1314,7 @@ mod chunks {
                             model[lnum - 1].0 = text;
                         }
                         _ => {
-                            chunks
-                                .line_mut(lnum as Linenr)
-                                .expect("line is stored")
-                                .marked = true;
+                            chunks.mark(lnum as Linenr);
                             model[lnum - 1].1 = true;
                         }
                     }
@@ -992,7 +1369,7 @@ mod chunks {
                 if lnum % MLCS_MINL == 1 {
                     // Finding line 1 from the last chunk searches the counts,
                     // which must then follow the lines appended next.
-                    let first = chunks.line(1).map(|e| e.text().to_bytes());
+                    let first = chunks.line(1).map(|e| e.bytes());
                     assert_eq!(first, Some(&b"1"[..]));
                     assert_eq!(chunks.bytes_before(lnum + 1), Some(bytes));
                     chunks.assert_invariants();
@@ -1002,7 +1379,7 @@ mod chunks {
             assert_eq!(chunks.len(), 37);
             for lnum in (1..=37 * MLCS_MINL).rev() {
                 let line = chunks.line(lnum).expect("line is stored");
-                assert_eq!(line.text().to_bytes(), lnum.to_string().as_bytes());
+                assert_eq!(line.bytes(), lnum.to_string().as_bytes());
             }
         }
 
@@ -1083,7 +1460,7 @@ mod chunks {
                 assert!(chunks.insert_many_after(after, (0..count).map(|_| entry("line"))));
                 chunks.assert_invariants();
                 let tail = chunks.line(chunks.line_count()).unwrap();
-                assert_eq!(tail.text().to_bytes(), b"tail");
+                assert_eq!(tail.bytes(), b"tail");
                 assert!(tail.marked);
             }
             chunks.remove(chunks.line_count()).unwrap();
@@ -1108,10 +1485,7 @@ mod chunks {
             let reversed = std::ops::RangeInclusive::new(2, 1);
             assert!(chunks.span_mut(reversed).is_none());
             assert_eq!(chunks.line_count(), 1);
-            assert_eq!(
-                chunks.line(1).map(|e| e.text().to_bytes()),
-                Some(&b"only"[..])
-            );
+            assert_eq!(chunks.line(1).map(|e| e.bytes()), Some(&b"only"[..]));
 
             let mut empty = Chunks::new();
             assert!(empty.line(1).is_none());
@@ -1135,7 +1509,7 @@ mod chunks {
             marked.sort_unstable();
             marked.dedup();
             for &lnum in &marked {
-                chunks.line_mut(lnum).expect("line is stored").marked = true;
+                chunks.mark(lnum);
             }
 
             let from = marked[marked.len() / 2];
@@ -1195,6 +1569,8 @@ pub struct Memline {
     pub ml_line_lnum: std::cell::Cell<i32>,
     ml_line_buf: std::cell::RefCell<Vec<u8>>,
     ml_line_cstr: crate::globals::CloneCell<Option<crate::option_vars::RcCStr>>,
+    /// The page of the last packed line held by a `HeldLine`.
+    ml_spare_page: std::cell::Cell<Option<std::sync::Arc<[u8]>>>,
     ml_line_offset: std::cell::Cell<usize>,
     ml_usedchunks: std::cell::Cell<i32>,
 }
@@ -1211,6 +1587,7 @@ impl Memline {
             ml_line_lnum: std::cell::Cell::new(0),
             ml_line_buf: std::cell::RefCell::new(Vec::new()),
             ml_line_cstr: crate::globals::CloneCell::new(None),
+            ml_spare_page: std::cell::Cell::new(None),
             ml_line_offset: std::cell::Cell::new(0),
             ml_usedchunks: std::cell::Cell::new(0),
         }
@@ -1706,6 +2083,7 @@ pub fn ml_open(buf: &FileBuf) -> bool {
     buf.b_ml.ml_swap_dirty.set(true);
     buf.b_ml.ml_line_lnum.set(0);
     buf.b_ml.ml_line_cstr.set(None);
+    buf.b_ml.ml_spare_page.set(None);
     buf.b_ml.ml_line_offset.set(0);
     buf.b_ml.ml_usedchunks.set(0);
 
@@ -1953,6 +2331,7 @@ pub fn ml_close(buf: &FileBuf, del_file: i32) {
     }
     mf_close(buf.b_ml.ml_mfp.borrow_mut().take(), del_file != 0);
     buf.b_ml.ml_line_cstr.set(None);
+    buf.b_ml.ml_spare_page.set(None);
     buf.b_ml.ml_swap_dirty.set(false);
     *buf.b_ml.ml_chunks.borrow_mut() = Chunks::new();
     *buf.b_ml.ml_line_buf.borrow_mut() = Vec::new();
@@ -3160,15 +3539,15 @@ impl SwapDataBlock {
 
 fn plan_chunk_blocks(
     first_lnum: Linenr,
-    lines: &[LineEntry],
+    lines: impl ExactSizeIterator<Item = LineEntry>,
     page_size: u32,
     deferred: bool,
 ) -> Vec<(Bhdr, PointerEntry)> {
     let mut blocks = Vec::with_capacity(8);
-    let lines: std::sync::Arc<[LineEntry]> = if lines.is_empty() {
+    let lines: std::sync::Arc<[LineEntry]> = if lines.len() == 0 {
         vec![LineEntry::EMPTY].into()
     } else {
-        lines.to_vec().into()
+        lines.collect()
     };
     let mut next = 0;
     while next < lines.len() {
@@ -3217,20 +3596,30 @@ fn plan_chunk_blocks(
 
 /// Update an existing page without reading an evicted copy back from disk.
 /// The line count, pointer entry, block ID and allocation remain unchanged.
-fn refresh_swap_page(mfp: &mut Memfile, id: BhdrId, lines: &[LineEntry]) -> bool {
+fn refresh_swap_page(
+    mfp: &mut Memfile,
+    id: BhdrId,
+    chunk: &LineChunk,
+    range: std::ops::Range<usize>,
+) -> bool {
     let size = mfp.bhdr(id).bh_page_count as usize * mfp.mf_page_size as usize;
     let used = HEADER_SIZE
-        + lines
-            .iter()
-            .map(|line| INDEX_SIZE + line.text().to_bytes_with_nul().len())
+        + chunk
+            .line_range(range.clone())
+            .map(|(bytes, _)| INDEX_SIZE + bytes.len() + 1)
             .sum::<usize>();
     if used > size {
         return false;
     }
 
     let recipe = SwapDataBlock {
-        lines: lines.into(),
-        range: 0..lines.len(),
+        lines: chunk
+            .lines()
+            .skip(range.start)
+            .take(range.len())
+            .map(|line| LineEntry::new(line.snapshot(), line.marked))
+            .collect(),
+        range: 0..range.len(),
     };
     let deferred = mfp.mf_fd >= 0;
     let hp = mfp.bhdr_mut(id);
@@ -3267,7 +3656,7 @@ fn ml_sync_swap_blocks(buf: &FileBuf) {
         let fits = ch.dirty_pages.iter().all(|&(page, first)| {
             let (entry, id) = ch.swap_blocks[page];
             let len = entry.pe_line_count as usize;
-            refresh_swap_page(&mut mfp, id, &ch.lines()[first..first + len])
+            refresh_swap_page(&mut mfp, id, ch, first..first + len)
         });
         if fits {
             ch.dirty_pages.clear();
@@ -3372,7 +3761,13 @@ fn ml_sync_swap_blocks(buf: &FileBuf) {
                 continue;
             }
 
-            let blocks = plan_chunk_blocks(first_lnum, ch.lines(), page_size, mfp.mf_fd >= 0);
+            let blocks = plan_chunk_blocks(
+                first_lnum,
+                ch.lines()
+                    .map(|line| LineEntry::new(line.snapshot(), line.marked)),
+                page_size,
+                mfp.mf_fd >= 0,
+            );
 
             for (bhdr, mut pe) in blocks {
                 let (db_id, db_bnum) = crate::memfile::mf_insert_new_bhdr(&mut mfp, bhdr);
@@ -3499,39 +3894,122 @@ pub fn ml_preserve(buf: &FileBuf, message: bool, do_fsync: bool) {
     }
 }
 
+/// A line of a buffer, held without borrowing its memline.
+///
+/// Lines read from a file share pages. Holding a packed line takes the
+/// memline's spare handle to its page, and dropping the line returns the
+/// handle, so reading the lines of a page in turn does not update the page's
+/// shared reference count once per line. Unlike an enum, separate fields let
+/// the compiler keep a held line in registers.
+pub struct HeldLine<'a> {
+    ml: &'a Memline,
+    /// The page of a packed line, whose bytes are `start..end`, counting the NUL.
+    page: Option<std::sync::Arc<[u8]>>,
+    start: u32,
+    end: u32,
+    /// The text of any other line.
+    text: RcCStr,
+}
+
+impl<'a> HeldLine<'a> {
+    #[inline(always)]
+    fn other(ml: &'a Memline, text: RcCStr) -> Self {
+        Self {
+            ml,
+            page: None,
+            start: 0,
+            end: 0,
+            text,
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_bytes(&self) -> &[u8] {
+        match &self.page {
+            Some(page) => &page[self.start as usize..self.end as usize - 1],
+            None => self.text.to_bytes(),
+        }
+    }
+
+    #[inline(always)]
+    fn to_bytes_with_nul(&self) -> &[u8] {
+        match &self.page {
+            Some(page) => &page[self.start as usize..self.end as usize],
+            None => self.text.to_bytes_with_nul(),
+        }
+    }
+
+    /// The line as a snapshot that may outlive the buffer's current text.
+    #[inline]
+    pub fn into_shared(mut self) -> RcCStr {
+        match self.page.take() {
+            Some(page) => RcCStr::Packed(PackedText::new(page, self.start, self.end), 0),
+            None => std::mem::replace(&mut self.text, RcCStr::EMPTY),
+        }
+    }
+}
+
+impl Drop for HeldLine<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(page) = self.page.take() {
+            self.ml.ml_spare_page.set(Some(page));
+        }
+    }
+}
+
 /// The stored text of line `lnum` in `buf`, or `None` when there is no such
 /// line or it is being edited in the line buffer.
 #[inline(always)]
-fn stored_line(buf: &FileBuf, lnum: Linenr) -> Option<crate::option_vars::RcCStr> {
-    let editing = buf.b_ml.ml_line_lnum.get() == lnum
-        && (buf.b_ml.ml_flags.get() & (ML_LINE_DIRTY | ML_LINE_INPLACE)) != 0;
-    if lnum < 1
-        || lnum > buf.b_ml.ml_line_count.get()
-        || editing
-        || buf.b_ml.ml_mfp.borrow().is_none()
-    {
+fn stored_line(buf: &FileBuf, lnum: Linenr) -> Option<HeldLine<'_>> {
+    let ml = &buf.b_ml;
+    let editing = ml.ml_line_lnum.get() == lnum
+        && (ml.ml_flags.get() & (ML_LINE_DIRTY | ML_LINE_INPLACE)) != 0;
+    if lnum < 1 || lnum > ml.ml_line_count.get() || editing || ml.ml_mfp.borrow().is_none() {
         return None;
     }
-    buf.b_ml
-        .ml_chunks
-        .borrow()
-        .line(lnum)
-        .map(|e| e.text().clone())
+    let chunks = ml.ml_chunks.borrow();
+    Some(match chunks.line(lnum)?.parts() {
+        Ok((page, start, end)) => {
+            let page = ml
+                .ml_spare_page
+                .take()
+                .filter(|spare| std::sync::Arc::ptr_eq(spare, page))
+                .unwrap_or_else(|| page.clone());
+            HeldLine {
+                ml,
+                page: Some(page),
+                start,
+                end,
+                text: RcCStr::EMPTY,
+            }
+        }
+        Err(text) => HeldLine::other(ml, text.clone()),
+    })
+}
+
+/// The text of line `lnum` in `buf`. Unlike `ml_get_buf()`, it does not
+/// change the line loaded for editing.
+pub fn ml_get_buf_held(buf: &FileBuf, lnum: Linenr) -> HeldLine<'_> {
+    stored_line(buf, lnum).unwrap_or_else(|| {
+        HeldLine::other(
+            &buf.b_ml,
+            with_ml_buf_bytes_with_nul(buf, lnum, RcCStr::from_bytes),
+        )
+    })
 }
 
 /// The text of line `lnum` in `buf`, shared with the buffer when possible.
 /// Unlike `ml_get_buf()`, it does not change the line loaded for editing.
 pub fn ml_get_buf_shared(buf: &FileBuf, lnum: Linenr) -> crate::option_vars::RcCStr {
-    stored_line(buf, lnum).unwrap_or_else(|| {
-        with_ml_buf_bytes_with_nul(buf, lnum, crate::option_vars::RcCStr::from_bytes)
-    })
+    ml_get_buf_held(buf, lnum).into_shared()
 }
 
 /// Borrow the bytes (excluding NUL) of line `lnum` in `buf` directly from `Memline`.
 #[inline(always)]
 pub fn with_ml_buf_line<R>(buf: &FileBuf, lnum: Linenr, f: impl FnOnce(&[u8]) -> R) -> R {
-    if let Some(cstr) = stored_line(buf, lnum) {
-        return f(cstr.to_bytes());
+    if let Some(line) = stored_line(buf, lnum) {
+        return f(line.to_bytes());
     }
     if !ml_load_line(buf, lnum, LineAccess::Read) {
         return f(&[]);
@@ -3549,8 +4027,8 @@ pub fn with_ml_buf_line<R>(buf: &FileBuf, lnum: Linenr, f: impl FnOnce(&[u8]) ->
 /// Borrow the NUL-terminated bytes (including trailing NUL) of line `lnum` in `buf`.
 #[inline(always)]
 pub fn with_ml_buf_bytes_with_nul<R>(buf: &FileBuf, lnum: Linenr, f: impl FnOnce(&[u8]) -> R) -> R {
-    if let Some(cstr) = stored_line(buf, lnum) {
-        return f(cstr.to_bytes_with_nul());
+    if let Some(line) = stored_line(buf, lnum) {
+        return f(line.to_bytes_with_nul());
     }
     if !ml_load_line(buf, lnum, LineAccess::Read) {
         return f(b"\0");
@@ -3670,7 +4148,7 @@ pub fn ml_get_buf_len(buf: &FileBuf, lnum: Linenr) -> Colnr {
             .ml_chunks
             .borrow()
             .line(lnum)
-            .map(|e| e.text().to_bytes().len());
+            .map(|e| e.bytes().len());
         if let Some(len) = len {
             return len as Colnr;
         }
@@ -3756,12 +4234,11 @@ fn ml_load_line(buf: &FileBuf, mut lnum: Linenr, access: LineAccess) -> bool {
     if buf.b_ml.ml_line_lnum.get() != lnum {
         ml_flush_line(buf, false);
 
-        let cstr_opt = buf
-            .b_ml
-            .ml_chunks
-            .borrow()
-            .line(lnum)
-            .map(|e| e.text().clone());
+        // A line of the same page as the previous one takes over its page handle.
+        let cstr_opt = buf.b_ml.ml_chunks.borrow().line(lnum).map(|e| {
+            let mut spare = buf.b_ml.ml_line_cstr.take().and_then(|c| c.into_page());
+            e.snapshot_reusing(&mut spare)
+        });
         let Some(cstr) = cstr_opt else {
             if ml_st(|st| {
                 let r = st.ml_get_recursive.get();
@@ -3929,6 +4406,52 @@ fn ml_append_flush(buf: &FileBuf, lnum: Linenr, line: &[u8], len: Colnr, flags: 
 /// Append a line after `lnum` (may be 0 to insert in front of the file).
 pub fn ml_append(lnum: Linenr, line: &[u8], len: Colnr, newfile: bool) -> bool {
     ml_append_flags(lnum, line, len, if newfile { ML_APPEND_NEW } else { 0 })
+}
+
+/// Publish one read block before the reader next checks interrupts or reports
+/// progress. Each range is one decoded line including its terminating NUL.
+pub(crate) fn ml_append_file_lines(
+    from: Linenr,
+    bytes: &[u8],
+    lines: &[std::ops::Range<usize>],
+) -> usize {
+    let buf = curbuf();
+    if from != buf.b_ml.ml_line_count.get() - 1 || buf.b_ml.ml_mfp.borrow().is_none() {
+        return lines
+            .iter()
+            .enumerate()
+            .take_while(|(i, r)| {
+                ml_append(
+                    from + *i as Linenr,
+                    &bytes[(*r).clone()],
+                    r.len() as Colnr,
+                    true,
+                )
+            })
+            .count();
+    }
+    if buf.b_ml.ml_line_lnum.get() != 0 {
+        ml_flush_line(&buf, false);
+    }
+    {
+        let mut chunks = buf.b_ml.ml_chunks.borrow_mut();
+        chunks.insert_file_lines(bytes, lines);
+        buf.b_ml.ml_usedchunks.set(chunks.len() as i32);
+    }
+    let n = lines.len() as Linenr;
+    ml_st(|st| {
+        if st.lowest_marked.get() > from {
+            st.lowest_marked.set(from + 1);
+        }
+    });
+    buf.b_ml.ml_flags.set(buf.b_ml.ml_flags.get() & !ML_EMPTY);
+    let old_count = buf.b_ml.ml_line_count.get();
+    if buf.b_prev_line_count.get() == 0 {
+        buf.b_prev_line_count.set(old_count);
+    }
+    buf.b_ml.ml_line_count.set(old_count + n);
+    buf.b_ml.mark_swap_dirty();
+    lines.len()
 }
 
 /// Append a line after `lnum` using `ML_APPEND_` flags.
@@ -4267,9 +4790,7 @@ pub fn ml_setmarked(lnum: Linenr) {
         }
     });
 
-    if let Some(entry) = cb.b_ml.ml_chunks.borrow_mut().line_mut(lnum) {
-        entry.marked = true;
-    }
+    cb.b_ml.ml_chunks.borrow_mut().mark(lnum);
 }
 
 /// Find the first line with its `DB_MARKED` flag set.
@@ -4340,13 +4861,14 @@ pub fn ml_try_mark_global_lines(
                     && let Some((regstart, mt, reg_ic)) = nfa.fast_literal_params(rmm_ic)
                 {
                     for (first_lnum, ch) in slice {
-                        for (lnum, entry) in (*first_lnum..).zip(ch.lines_mut()) {
+                        let count = ch.lines().len();
+                        for (lnum, i) in (*first_lnum..).zip(0..count) {
                             if lnum < line1 || lnum > line2 {
                                 continue;
                             }
-                            let line_bytes = entry.text().to_bytes();
+                            let line_bytes = ch.line(i).bytes();
                             let matched = if let Some(off) =
-                                crate::regexp::cstrchr_ic(line_bytes, regstart, reg_ic)
+                                crate::regexp::find_regstart(line_bytes, regstart, reg_ic)
                             {
                                 let mut mcol = off as Colnr;
                                 crate::regexp::find_match_text_in_bytes(
@@ -4357,7 +4879,7 @@ pub fn ml_try_mark_global_lines(
                                 false
                             };
                             if matched != invert {
-                                entry.marked = true;
+                                ch.set_mark(i, true);
                                 ndone += 1;
                                 if lowest == 0 {
                                     lowest = lnum;
@@ -4368,13 +4890,14 @@ pub fn ml_try_mark_global_lines(
                     return Ok((ndone, lowest));
                 }
                 for (first_lnum, ch) in slice {
-                    for (lnum, entry) in (*first_lnum..).zip(ch.lines_mut()) {
+                    let count = ch.lines().len();
+                    for (lnum, i) in (*first_lnum..).zip(0..count) {
                         if lnum < line1 || lnum > line2 {
                             continue;
                         }
                         let matched = crate::regexp::nfa_match_line_slice(
                             nfa,
-                            entry.text().to_bytes(),
+                            ch.line(i).bytes(),
                             0,
                             rmm_ic,
                             rmm_maxcol,
@@ -4382,7 +4905,7 @@ pub fn ml_try_mark_global_lines(
                         )?
                         .is_some();
                         if matched != invert {
-                            entry.marked = true;
+                            ch.set_mark(i, true);
                             ndone += 1;
                             if lowest == 0 {
                                 lowest = lnum;
@@ -4430,8 +4953,9 @@ pub fn ml_try_mark_global_lines(
             }
             Err(_) => {
                 for (_, ch) in active_chunks {
-                    for entry in ch.lines_mut() {
-                        entry.marked = false;
+                    let count = ch.lines().len();
+                    for i in 0..count {
+                        ch.set_mark(i, false);
                     }
                 }
                 None
@@ -4482,7 +5006,7 @@ pub fn ml_try_vimgrep_lines(
             let mut matches = [0u32; crate::fuzzy::FUZZY_MATCH_MAX_LEN];
             'outer: for &(first_lnum, ch) in slice {
                 for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
-                    let str_bytes = entry.text().to_bytes();
+                    let str_bytes = entry.bytes();
                     let mut offset = 0;
                     while let Some(span) =
                         env.vimgrep_span(&str_bytes[offset..], spat_bytes, &mut matches)
@@ -4492,7 +5016,7 @@ pub fn ml_try_vimgrep_lines(
                             end_lnum: 0,
                             col: (offset + span.start) as Colnr + 1,
                             end_col: 0,
-                            text: entry.text().clone(),
+                            text: entry.snapshot(),
                         });
                         if out.len() >= limit {
                             break 'outer;
@@ -4534,12 +5058,12 @@ pub fn ml_try_vimgrep_lines(
             {
                 'outer_lit: for &(first_lnum, ch) in slice {
                     for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
-                        let line_bytes = entry.text().to_bytes();
+                        let line_bytes = entry.bytes();
                         let linelen = line_bytes.len() as Colnr;
                         let mut col: Colnr = 0;
                         loop {
                             let start_off = (col as usize).min(line_bytes.len());
-                            let Some(off) = crate::regexp::cstrchr_ic(
+                            let Some(off) = crate::regexp::find_regstart(
                                 &line_bytes[start_off..],
                                 regstart,
                                 reg_ic,
@@ -4557,7 +5081,7 @@ pub fn ml_try_vimgrep_lines(
                                 end_lnum: lnum,
                                 col: mcol + 1,
                                 end_col: e_col + 1,
-                                text: entry.text().clone(),
+                                text: entry.snapshot(),
                             });
                             if out.len() >= limit {
                                 break 'outer_lit;
@@ -4576,7 +5100,7 @@ pub fn ml_try_vimgrep_lines(
             }
             'outer: for &(first_lnum, ch) in slice {
                 for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
-                    let str_bytes = entry.text().to_bytes();
+                    let str_bytes = entry.bytes();
                     let linelen = str_bytes.len() as Colnr;
                     let mut col: Colnr = 0;
                     while let Some((s_col, e_col)) = crate::regexp::nfa_match_line_slice(
@@ -4587,7 +5111,7 @@ pub fn ml_try_vimgrep_lines(
                             end_lnum: lnum,
                             col: s_col + 1,
                             end_col: e_col + 1,
-                            text: entry.text().clone(),
+                            text: entry.snapshot(),
                         });
                         if out.len() >= limit {
                             break 'outer;
@@ -5296,7 +5820,7 @@ pub fn ml_find_line_or_offset(
         let Some((first_lnum, mut size, lines)) = chunks.chunk_at_byte(target, extra) else {
             return -1;
         };
-        for (curline, entry) in (first_lnum..).zip(lines) {
+        for (curline, entry) in (first_lnum..).zip(lines.lines()) {
             let total_line_bytes = i64::from(entry.size()) + extra;
             if target <= size + total_line_bytes {
                 if target == size + total_line_bytes {
@@ -5441,6 +5965,123 @@ mod tests {
     }
 
     #[test]
+    fn packed_file_snapshots_survive_edits_and_swap_sync() {
+        let _editor = crate::main_init::test_editor();
+        let buf = curbuf();
+        assert!(ml_replace_buf_cstr(
+            &buf,
+            1,
+            RcCStr::from_static(c"actual tail")
+        ));
+        ml_setmarked(1);
+        let mut bytes = Vec::new();
+        let ranges: Vec<_> = (0..1000)
+            .map(|i| {
+                let start = bytes.len();
+                bytes.extend_from_slice(format!("packed line {i}").as_bytes());
+                bytes.push(0);
+                start..bytes.len()
+            })
+            .collect();
+        for batch in ranges.chunks(397) {
+            let from = buf.b_ml.ml_line_count.get() - 1;
+            assert_eq!(ml_append_file_lines(from, &bytes, batch), batch.len());
+        }
+        assert_eq!(ml_firstmarked(), 1001);
+        assert_eq!(ml_get_buf(&buf, 1001).to_bytes(), b"actual tail");
+        assert!(ml_delete_buf(&buf, 1001, false));
+        ml_sync_swap_blocks(&buf);
+        let untouched = buf.b_ml.ml_chunks.borrow()[1].swap_blocks.clone();
+        let first = ml_get_buf_shared(&buf, 1);
+        let second = ml_get_buf_shared(&buf, 2);
+        assert_eq!(
+            first
+                .to_bytes_with_nul()
+                .as_ptr()
+                .wrapping_add(first.to_bytes_with_nul().len()),
+            second.to_bytes().as_ptr()
+        );
+        let api = NvimString::from(first.clone());
+        assert_eq!(api.as_bytes().as_ptr(), first.to_bytes().as_ptr());
+        let mut suffix = first.slice(7).into_bytes_slice();
+        let mut whole = first.to_bytes_slice();
+        let mut other = second.to_bytes_slice();
+        assert_eq!(suffix.offset_from(&whole), 7);
+        assert!(!whole.shares_buf(&other));
+        suffix.mutate_in_place(&mut [&mut whole, &mut other], true, |s| s[0] = b'L');
+        assert_eq!(whole.as_bytes(), b"packed Line 0");
+        assert_eq!(other.as_bytes(), b"packed line 1");
+        with_ml_buf_line(&buf, 1, |old| {
+            assert!(ml_replace_buf(&buf, 1, b"dirty", true, false));
+            with_ml_buf_bytes_with_nul(&buf, 1, |dirty| {
+                assert!(ml_replace_buf_cstr(
+                    &buf,
+                    1,
+                    RcCStr::from_static(c"replacement")
+                ));
+                assert_eq!(dirty, b"dirty\0");
+            });
+            assert_eq!(old, api.as_bytes());
+        });
+        assert_eq!(api.as_bytes(), b"packed line 0");
+        ml_sync_swap_blocks(&buf);
+        let chunks = buf.b_ml.ml_chunks.borrow();
+        assert_eq!(
+            chunks[1]
+                .swap_blocks
+                .iter()
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>(),
+            untouched.iter().map(|(_, id)| id).collect::<Vec<_>>()
+        );
+        chunks.assert_invariants();
+    }
+
+    #[test]
+    fn held_lines_read_their_own_pages() {
+        let _editor = crate::main_init::test_editor();
+        let buf = curbuf();
+        assert!(ml_replace_buf_cstr(&buf, 1, RcCStr::from_static(c"tail")));
+        let mut bytes = Vec::new();
+        let ranges: Vec<_> = (0..1000)
+            .map(|i| {
+                let start = bytes.len();
+                bytes.extend_from_slice(format!("line {i}").as_bytes());
+                bytes.push(0);
+                start..bytes.len()
+            })
+            .collect();
+        for batch in ranges.chunks(397) {
+            let from = buf.b_ml.ml_line_count.get() - 1;
+            assert_eq!(ml_append_file_lines(from, &bytes, batch), batch.len());
+        }
+        let packed = |lnum| {
+            let chunks = buf.b_ml.ml_chunks.borrow();
+            chunks.line(lnum).is_some_and(|line| line.parts().is_ok())
+        };
+        assert!(packed(2) && packed(500));
+        let first = ml_get_buf_held(&buf, 1);
+        with_ml_buf_line(&buf, 500, |line| assert_eq!(line, b"line 499"));
+        with_ml_buf_line(&buf, 2, |line| assert_eq!(line, b"line 1"));
+        assert!(ml_replace_buf_cstr(
+            &buf,
+            3,
+            RcCStr::from_static(c"changed")
+        ));
+        with_ml_buf_line(&buf, 3, |line| assert_eq!(line, b"changed"));
+        with_ml_buf_line(&buf, 4, |line| assert_eq!(line, b"line 3"));
+        assert_eq!(first.to_bytes(), b"line 0");
+        drop(first);
+        for _ in 0..397 {
+            assert!(ml_delete_buf(&buf, 1, false));
+        }
+        with_ml_buf_line(&buf, 1, |line| assert_eq!(line, b"line 397"));
+        assert_eq!(ml_get_buf_shared(&buf, 2).to_bytes(), b"line 398");
+        assert_eq!(ml_get_buf(&buf, 3).to_bytes(), b"line 399");
+        assert_eq!(ml_get_buf(&buf, 4).to_bytes(), b"line 400");
+    }
+
+    #[test]
     fn scratch_mutation_does_not_count_deleted_bytes() {
         let _guard = crate::globals::TEST_GLOBAL_LOCK
             .lock()
@@ -5551,7 +6192,7 @@ mod tests {
             1,
             crate::option_vars::RcCStr::from_static(c"marked tail"),
         ));
-        buf.b_ml.ml_chunks.borrow_mut().line_mut(1).unwrap().marked = true;
+        buf.b_ml.ml_chunks.borrow_mut().mark(1);
         buf.b_prev_line_count.set(0);
 
         let mut expected: Vec<Vec<u8>> = Vec::new();
@@ -5589,11 +6230,11 @@ mod tests {
             let chunks = buf.b_ml.ml_chunks.borrow();
             for (i, text) in expected.iter().enumerate() {
                 let line = chunks.line(i as Linenr + 1).unwrap();
-                assert_eq!(line.text().to_bytes(), text);
+                assert_eq!(line.bytes(), text);
                 assert!(!line.marked);
             }
             let tail = chunks.line(expected.len() as Linenr + 1).unwrap();
-            assert_eq!(tail.text().to_bytes(), b"marked tail");
+            assert_eq!(tail.bytes(), b"marked tail");
             assert!(tail.marked);
         }
 
@@ -5762,7 +6403,7 @@ mod tests {
             LineEntry::EMPTY,
             LineEntry::new(RcCStr::from_bytes(b"a\nb"), false),
         ];
-        let mut blocks = plan_chunk_blocks(42, &lines, 4096, true);
+        let mut blocks = plan_chunk_blocks(42, lines.iter().cloned(), 4096, true);
         assert_eq!(blocks.len(), 1);
         let (hp, pe) = &mut blocks[0];
         assert_eq!(

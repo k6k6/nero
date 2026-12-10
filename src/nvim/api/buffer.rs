@@ -1778,13 +1778,13 @@ pub fn buf_collect_lines(
 ) {
     for i in 0..n {
         let lnum = start + (i as Linenr);
-        let line = crate::memline::ml_get_buf_shared(buf, lnum);
         let idx = start_idx + i as i32;
         if lstate.is_null() {
+            let line = crate::memline::ml_get_buf_shared(buf, lnum);
             push_linestr(lstate, l, line.into(), idx, replace_nl);
         } else {
-            // Lua owns its copy. Keep the shared line alive during allocation,
-            // but don't copy a file-backed view into an intermediate API string.
+            // Lua copies the text: hold the line without taking a snapshot.
+            let line = crate::memline::ml_get_buf_held(buf, lnum);
             push_lua_linestr(lstate, line.to_bytes(), idx, replace_nl);
         }
     }

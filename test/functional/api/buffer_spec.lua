@@ -2948,7 +2948,7 @@ describe('path sep in ffname/sfname #39382,', function()
 
   local sfname_eq = function(expected, nr)
     command(('buffer %s'):format(nr or ''))
-    eq(expected, api.nvim_eval_statusline('%f', {}).str)
+    eq(expected, api.nvim_eval_statusline('%f', { maxwidth = fn.strdisplaywidth(expected) }).str)
   end
 
   setup(function()
@@ -2992,9 +2992,11 @@ describe('path sep in ffname/sfname #39382,', function()
   end)
 
   it('normalizes bufadd() arguments', function()
-    local n = fn.bufadd(files[1])
-    eq(('%s/Xtest/file1'):format(expected_cwd), api.nvim_buf_get_name(n))
-    sfname_eq(('%s/Xtest/file1'):format(expected_cwd), n)
+    local name = ('f'):rep(81)
+    local n = fn.bufadd(([[%s\Xtest\%s]]):format(cwd, name))
+    local expected = ('%s/Xtest/%s'):format(expected_cwd, name)
+    eq(expected, api.nvim_buf_get_name(n))
+    sfname_eq(expected, n)
   end)
 
   it('normalizes bufnr() arguments', function()

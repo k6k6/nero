@@ -28,8 +28,9 @@ use crate::event::r#loop::uv_strerror;
 use crate::ex_docmd::{Exarg, UNDO_HASH_SIZE, expr_map_locked};
 use crate::ex_getln::{text_locked, text_locked_msg};
 use crate::extmark::{
-    ExtmarkMove, ExtmarkSplice, ExtmarkUndoObject, ExtmarkUndoVec, K_EXTMARK_MOVE, K_EXTMARK_NOOP,
-    K_EXTMARK_SPLICE, K_EXTMARK_UNDO, UndoObjectType, extmark_apply_undo, extmark_splice_cols,
+    ExtmarkMove, ExtmarkReorder, ExtmarkSplice, ExtmarkUndoObject, ExtmarkUndoVec, K_EXTMARK_MOVE,
+    K_EXTMARK_NOOP, K_EXTMARK_SPLICE, K_EXTMARK_UNDO, UndoObjectType, extmark_apply_undo,
+    extmark_splice_cols,
 };
 #[cfg(unix)]
 use crate::fileio::getuid;
@@ -982,7 +983,7 @@ fn serialize_uhp(bi: &mut Bufinfo, uhp: usize) -> bool {
     undo_write_bytes(bi, UF_ENTRY_END_MAGIC as u64, 2);
 
     let extmarks_ok = with_uhp(&buf, uhp, |h| {
-        for &item in &h.uh_extmark {
+        for item in &h.uh_extmark {
             if !serialize_extmark(bi, item) {
                 return false;
             }
@@ -1076,9 +1077,11 @@ fn unserialize_uhp(bi: &mut Bufinfo, file_name: &CStr) -> Option<(UHeader, [i32;
     Some((uhp, seqs))
 }
 
-fn serialize_extmark(bi: &mut Bufinfo, extup: ExtmarkUndoObject) -> bool {
+fn serialize_extmark(bi: &mut Bufinfo, extup: &ExtmarkUndoObject) -> bool {
     match extup {
-        ExtmarkUndoObject::Splice(splice) => {
+        // Undo files record a reorder as the splice that `on_bytes` reports.
+        ExtmarkUndoObject::Splice(splice)
+        | ExtmarkUndoObject::Reorder(ExtmarkReorder { splice, .. }) => {
             undo_write_bytes(bi, UF_ENTRY_MAGIC as u64, 2);
             undo_write_bytes(bi, K_EXTMARK_SPLICE as u64, 4);
             let bytes = splice.to_ne_bytes();
@@ -2556,12 +2559,12 @@ fn u_undoredo(undo: bool, do_buf_event: bool) {
     );
 
     if undo {
-        for &item in curhead.uh_extmark.iter().rev() {
-            extmark_apply_undo(item, undo);
+        for item in curhead.uh_extmark.iter().rev() {
+            extmark_apply_undo(item.clone(), undo);
         }
     } else {
-        for &item in &curhead.uh_extmark {
-            extmark_apply_undo(item, undo);
+        for item in &curhead.uh_extmark {
+            extmark_apply_undo(item.clone(), undo);
         }
     }
     if (curhead.uh_flags & UH_RELOAD) != 0 {

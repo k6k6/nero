@@ -939,6 +939,178 @@ describe('API/extmarks', function()
     check_undo_redo(ns, marks[1], 3, 0, 1, 0)
   end)
 
+  describe('when using :sort and :uniq', function()
+    local function get_marks()
+      local rv = {}
+      for _, m in ipairs(get_extmarks(ns, 0, -1, { details = true })) do
+        rv[m[1]] = { m[2], m[3], m[4].end_row, m[4].end_col, m[4].invalid }
+      end
+      return rv
+    end
+
+    local function check_cmd(cmd, lines, after)
+      local before = get_marks()
+      command(cmd)
+      eq(lines, api.nvim_buf_get_lines(0, 0, -1, false))
+      eq(after, get_marks())
+      feed('u')
+      eq(before, get_marks())
+      feed('<c-r>')
+      eq(after, get_marks())
+    end
+
+    it('marks move with their lines #233', function()
+      api.nvim_buf_set_lines(0, 0, -1, false, { 'delta', 'alpha', 'charlie', 'bravo', 'echo' })
+      set_extmark(ns, 1, 3, 1, { virt_text = { { 'VT', 'Error' } } })
+      set_extmark(ns, 2, 0, 1, { end_row = 0, end_col = 4, hl_group = 'Search' })
+      -- The end of a whole-line range belongs to its line.
+      set_extmark(ns, 3, 1, 0, { end_row = 2, end_col = 0, hl_group = 'Search' })
+      set_extmark(ns, 4, 4, 2, {})
+      -- Each end of a range follows its own line, as with :move.
+      set_extmark(ns, 5, 0, 2, { end_row = 2, end_col = 3 })
+      check_cmd('sort', { 'alpha', 'bravo', 'charlie', 'delta', 'echo' }, {
+        { 1, 1 },
+        { 3, 1, 3, 4 },
+        { 0, 0, 1, 0 },
+        { 4, 2 },
+        { 3, 2, 2, 3 },
+      })
+      check_cmd('2,4sort!', { 'alpha', 'delta', 'charlie', 'bravo', 'echo' }, {
+        { 3, 1 },
+        { 1, 1, 1, 4 },
+        { 0, 0, 1, 0 },
+        { 4, 2 },
+        { 1, 2, 2, 3 },
+      })
+    end)
+
+    it('marks on removed duplicates move as if the lines were deleted', function()
+      api.nvim_buf_set_lines(0, 0, -1, false, { 'b', 'a', 'a', 'c' })
+      set_extmark(ns, 1, 0, 0, {})
+      set_extmark(ns, 2, 1, 0, {})
+      set_extmark(ns, 3, 2, 1, {})
+      set_extmark(ns, 4, 2, 0, { end_row = 2, end_col = 1, invalidate = true })
+      set_extmark(ns, 5, 2, 0, { invalidate = true, undo_restore = false })
+      set_extmark(ns, 6, 3, 0, {})
+      command('sort u')
+      eq({ 'a', 'b', 'c' }, api.nvim_buf_get_lines(0, 0, -1, false))
+      local after = get_marks()
+      eq({ { 1, 0 }, { 0, 0 }, { 2, 0 }, true, nil, { 2, 0 } }, {
+        after[1],
+        after[2],
+        after[3],
+        after[4][5],
+        after[5],
+        after[6],
+      })
+      feed('u')
+      eq({ { 0, 0 }, { 1, 0 }, { 2, 1 }, { 2, 0, 2, 1 }, [6] = { 3, 0 } }, get_marks())
+      feed('<c-r>')
+      eq(after, get_marks())
+    end)
+
+    it('marks after the range move up by the removed duplicates', function()
+      api.nvim_buf_set_lines(0, 0, -1, false, { 'b', 'a', 'a', 'c', 'xyz' })
+      set_extmark(ns, 1, 4, 1, {})
+      set_extmark(ns, 2, 4, 2, { end_row = 4, end_col = 3 })
+      check_cmd('1,4sort u', { 'a', 'b', 'c', 'xyz' }, { { 3, 1 }, { 3, 2, 3, 3 } })
+    end)
+
+    -- Applies each on_bytes event to a copy of the text, which must then
+    -- match the buffer.
+    local function attach_shadow()
+      exec_lua(function()
+        local function text()
+          return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n') .. '\n'
+        end
+        _G.shadow = text()
+        _G.text = text
+        vim.api.nvim_buf_attach(0, false, {
+          on_bytes = function(_, _, _, _, _, start, _, _, old, _, _, new)
+            local now = text()
+            _G.shadow = _G.shadow:sub(1, start)
+              .. now:sub(start + 1, start + new)
+              .. _G.shadow:sub(start + old + 1)
+          end,
+        })
+      end)
+    end
+
+    local function check_shadow(steps)
+      for _, keys in ipairs(steps) do
+        feed(keys)
+        eq(true, exec_lua('return _G.shadow == _G.text()'), keys)
+      end
+    end
+
+    it('on_bytes describes the change, its undo and its redo', function()
+      api.nvim_buf_set_lines(0, 0, -1, false, { 'x', 'b', 'a', 'a', 'c', 'y' })
+      attach_shadow()
+      check_shadow({ ':2,5sort u<cr>', 'u', '<c-r>', 'u', ':2,5sort!<cr>', 'u' })
+    end)
+
+    it('marks on lines that :uniq keeps stay on them #441', function()
+      local function setup()
+        api.nvim_buf_clear_namespace(0, ns, 0, -1)
+        api.nvim_buf_set_lines(0, 0, -1, false, { 'a', 'a', 'b', 'c', 'c', 'd' })
+        for row = 0, 5 do
+          set_extmark(ns, row + 1, row, 0)
+        end
+        set_extmark(ns, 7, 2, 1, { end_row = 5, end_col = 1 })
+        set_extmark(ns, 8, 1, 0, { end_row = 2, end_col = 0, hl_group = 'Search' })
+        set_extmark(ns, 9, 3, 1, { end_row = 4, end_col = 1, invalidate = true })
+        command('let &undolevels = &undolevels')
+      end
+      -- The marks move as when the repeated lines are deleted.
+      setup()
+      command('5d | 2d')
+      local want = get_marks()
+      setup()
+      check_cmd('uniq', { 'a', 'b', 'c', 'd' }, want)
+      setup()
+      check_cmd('1,5uniq', { 'a', 'b', 'c', 'd' }, want)
+    end)
+
+    it('marks on lines that :uniq removes move as if the lines were deleted', function()
+      api.nvim_buf_set_lines(0, 0, -1, false, { 'a', 'a', 'b' })
+      set_extmark(ns, 1, 1, 0, { end_row = 1, end_col = 1, invalidate = true })
+      set_extmark(ns, 2, 1, 0, { invalidate = true, undo_restore = false })
+      set_extmark(ns, 3, 2, 0, {})
+      command('uniq')
+      eq({ 'a', 'b' }, api.nvim_buf_get_lines(0, 0, -1, false))
+      local after = get_marks()
+      eq({ true, nil, { 1, 0 } }, { after[1][5], after[2], after[3] })
+      feed('u')
+      eq({ { 1, 0, 1, 1 }, [3] = { 2, 0 } }, get_marks())
+      feed('<c-r>')
+      eq(after, get_marks())
+    end)
+
+    it('on_bytes describes :uniq, its undo and its redo #441', function()
+      local lines = { 'x', '1a', '2a', 'A', 'a', 'a', 'b', 'c', 'c', 'y' }
+      api.nvim_buf_set_lines(0, 0, -1, false, lines)
+      attach_shadow()
+      check_shadow({
+        ':2,9uniq<cr>',
+        'u',
+        '<c-r>',
+        'u',
+        ':uniq i<cr>',
+        'u',
+        ':uniq u<cr>',
+        'u',
+        ':uniq!<cr>',
+        'u',
+        ':uniq /\\d/<cr>',
+        'u',
+        ':uniq r /\\a/<cr>',
+        'u',
+        ':3,8uniq! u<cr>',
+        'u',
+      })
+    end)
+  end)
+
   it('undo and redo of set and unset marks', function()
     -- Force a new undo head
     feed('o<esc>')

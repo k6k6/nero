@@ -434,13 +434,11 @@ fn compose_line(row: Integer, mut startcol: Integer, mut endcol: Integer, mut fl
     startcol = startcol.max(0);
     let mut skipstart: i32 = 0;
     let mut skipend: i32 = 0;
-    if startcol > 0 && (flags & K_LINE_FLAG_INVALID) != 0 {
+    if startcol > 0 {
         startcol -= 1;
         skipstart = 1;
     }
-    if endcol < (screen_state().default_grid.cols.get() as Integer)
-        && (flags & K_LINE_FLAG_INVALID) != 0
-    {
+    if endcol < (screen_state().default_grid.cols.get() as Integer) {
         endcol += 1;
         skipend = 1;
     }

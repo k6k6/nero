@@ -478,6 +478,7 @@ const E_FUNCDICT: &CStr = c"E717: Dictionary entry already exists";
 const E_FUNCREF: &CStr = c"E718: Funcref required";
 const E_NOFUNC: &CStr = c"E130: Unknown function: %s";
 const E_FUNCTION_LIST_WAS_MODIFIED: &CStr = c"E454: Function list was modified";
+const E_TOO_MANY_ARGUMENTS_FOR_FUNCTION: &CStr = c"E740: Too many arguments for function %s";
 const E_FUNCTION_NESTING_TOO_DEEP: &CStr = c"E1058: Function nesting too deep";
 const E_NO_WHITE_SPACE_ALLOWED_BEFORE_STR_STR: &CStr =
     c"E1068: No white space allowed before '%s': %s";
@@ -1054,7 +1055,7 @@ pub fn get_func_tv(
         }
     } else if !aborting() && evaluate {
         if argcount == MAX_FUNC_ARGS as i32 {
-            emsg_funcname(c"E740: Too many arguments for function %s", name);
+            emsg_funcname(E_TOO_MANY_ARGUMENTS_FOR_FUNCTION, name);
         } else {
             emsg_funcname(c"E116: Invalid arguments for function %s", name);
         }
@@ -3945,10 +3946,13 @@ fn ex_defer_inner(
     let mut r = get_func_arguments(
         arg,
         Some(evalarg),
-        0,
+        partial_argc,
         &mut argvars[partial_argc as usize..],
         &mut argcount,
     );
+    if !r && argcount == MAX_FUNC_ARGS as i32 - partial_argc && !aborting() {
+        emsg_funcname(E_TOO_MANY_ARGUMENTS_FOR_FUNCTION, name);
+    }
     argcount += partial_argc;
 
     let name_cstr = bytes_to_cstring(name);

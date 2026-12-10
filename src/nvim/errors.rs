@@ -360,6 +360,7 @@ def_err!(
     E_CANNOT_CHANGE_ARGLIST_RECURSIVELY,
     b"E1156: Cannot change the argument list recursively\0"
 );
+def_err!(E_EMPTY_FUNCTION_NAME, b"E1192: Empty function name\0");
 def_err!(
     E_RESULTING_TEXT_TOO_LONG,
     b"E1240: Resulting text too long\0"

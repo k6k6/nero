@@ -1112,8 +1112,13 @@ describe('TUI :connect', function()
     tt.feed_data((':connect %s\013'):format(new_pipename()))
     screen1:expect({ any = 'E6102: Cannot connect to' })
     -- Relative to CWD.
+    local address = t.fix_slashes(fn.fnamemodify('bogus', ':p'))
     tt.feed_data(':connect bogus\013')
-    screen1:expect({ any = 'E6102: Cannot connect to .*bogus' })
+    retry(nil, nil, function()
+      -- The resolved address can wrap across terminal rows.
+      local text = table.concat(api.nvim_buf_get_lines(0, 0, -1, false))
+      t.matches(vim.pesc('E6102: Cannot connect to ' .. address .. ':'), text)
+    end)
 
     tt.feed_data('iThis is server 1.\027')
     screen1:expect({ any = vim.pesc('This is server 1^.') })

@@ -8,17 +8,17 @@ use crate::cursor::{Colnr, Linenr, Lpos, lt};
 use crate::errors::*;
 use crate::eval::eval_to_string;
 use crate::eval::typval::{
-    TvList, TypVal, VarType, tv_clear, tv_list_alloc, tv_list_alloc_static, tv_list_free_contents,
-    tv_list_init_static10, tv_set_string, unref_var_list,
+    TvList, TvValue, TypVal, VarType, tv_clear, tv_list_alloc, tv_list_alloc_static,
+    tv_list_free_contents, tv_list_init_static10, tv_set_string, unref_var_list,
 };
 use crate::eval::userfunc::{Funcexe, UserFunc};
 use crate::globals::*;
 use crate::keycodes::{BS, CAR, ESC, K_SPECIAL, NL, NUL, TAB};
 use crate::mark::mark_get;
 use crate::mbyte::{
-    CaseMap, GraphemeState, mb_get_class_tab, mb_ptr2char_adv, mb_strnicmp, mb_tolower, mb_toupper,
-    utf_char2bytes, utf_char2len, utf_composinglike, utf_fold, utf_iscomposing_legacy,
-    utf_ptr2char, utf_ptr2len, utf_slice2legal_char, utf_strnicmp, utfc_ptr2len,
+    CaseMap, GraphemeState, mb_get_class_tab, mb_ptr2char_adv, mb_tolower, mb_toupper,
+    utf_char2bytes, utf_char2len, utf_fold, utf_iscomposing_legacy, utf_ptr2char, utf_ptr2len,
+    utf_slice2legal_char, utf_strnicmp, utfc_ptr2len,
 };
 use crate::memline::ml_get_buf_len;
 use crate::message::{emsg, iemsg, internal_error, msg_puts, semsg, verbose_enter, verbose_leave};
@@ -67,7 +67,6 @@ pub(super) const CTRL_V_CONST: i32 = 0x16;
 pub(super) const MAXCOL: Colnr = 0x7fffffff;
 pub(super) const NUMBUFLEN: usize = 65;
 pub(super) const MB_MAXBYTES: i32 = 30;
-pub(super) const MAX_MCO: usize = 6;
 pub(super) const GRAPHEME_STATE_INIT: GraphemeState = 0;
 pub(super) const K_MARK_BUF_LOCAL: i32 = 0;
 pub(super) const K_CPO_LITERAL: i32 = b'l' as i32;
@@ -103,6 +102,11 @@ pub(super) enum RegAction {
     Break,
     Match,
     NoMatch,
+}
+
+enum ReplayError {
+    Mismatch,
+    Interrupted,
 }
 
 pub(super) const CLASS_ALNUM: i32 = 0;
@@ -846,29 +850,47 @@ impl Default for NfaPim {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Arrival {
+    AtInput,
+    /// Keep a whole-character transition in priority order while a sibling visits the marks.
+    AfterCharacter {
+        capture_col: i32,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ThreadTarget {
+    pub state: usize,
+    pub arrival: Arrival,
+}
+
+impl ThreadTarget {
+    pub(super) const fn at_input(state: usize) -> Self {
+        Self {
+            state,
+            arrival: Arrival::AtInput,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NfaThread {
-    pub state: Option<usize>,
-    pub count: i32,
+    pub target: ThreadTarget,
+    pub skip_end: Lpos,
     pub pim: NfaPim,
     pub subs: Regsubs,
 }
 
 impl NfaThread {
     #[inline(always)]
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(target: ThreadTarget) -> Self {
         Self {
-            state: None,
-            count: 0,
+            target,
+            skip_end: Lpos::new(),
             pim: NfaPim::new(),
             subs: Regsubs::new(),
         }
-    }
-}
-
-impl Default for NfaThread {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -2822,55 +2844,55 @@ impl Regexec<'_> {
         true
     }
 
-    /// Matches the text from line `start_lnum`, column `start_col` to line `end_lnum`, column
-    /// `end_col` at the current position, for a backreference in buffer lines; `bytelen` is
-    /// set to the length matched in the last line.
-    pub(super) fn match_with_backref(
-        &mut self,
-        start_lnum: Linenr,
-        start_col: Colnr,
-        end_lnum: Linenr,
-        end_col: Colnr,
-        bytelen: &mut i32,
-    ) -> RegAction {
-        let mut clnum = start_lnum;
-        let mut ccol = start_col;
-
-        *bytelen = 0;
+    /// Returns the end of the replay without moving the engine's cursor or its other NFA threads.
+    fn replay_end(&self, mut capture: Lpos, end: Lpos) -> Result<Lpos, ReplayError> {
+        let mut replay = self.cur_pos();
+        let mut text = self.line.clone();
         loop {
-            let line = self
-                .getline(clnum)
-                .expect("a backreference is in a line the match has read");
-            let mut len = if clnum == end_lnum {
-                end_col - ccol
+            let line = self.getline(capture.lnum).ok_or(ReplayError::Mismatch)?;
+            let sub = line
+                .bytes()
+                .get(capture.col as usize..)
+                .ok_or(ReplayError::Mismatch)?;
+            let input = text
+                .bytes()
+                .get(replay.col as usize..)
+                .ok_or(ReplayError::Mismatch)?;
+            let mut len = if capture.lnum == end.lnum {
+                end.col - capture.col
             } else {
-                self.getline_len(clnum) - ccol
+                sub.len() as i32
             };
-
-            let sub = line.bytes().get(ccol as usize..).unwrap_or(&[]);
-            let input = self.rest();
-            if (!self.reg_ic && self.cstrncmp(sub, input, &mut len) != 0)
-                || (self.reg_ic && mb_strnicmp(sub, input, len as usize) != 0)
+            if self.cstrncmp(sub, input, &mut len) != 0 {
+                return Err(ReplayError::Mismatch);
+            }
+            if capture.lnum == end.lnum {
+                replay.col = replay
+                    .col
+                    .saturating_add(len)
+                    .clamp(0, text.bytes().len() as i32);
+                return Ok(replay);
+            }
+            if capture.lnum > end.lnum
+                || len as usize != input.len()
+                || replay.lnum >= self.reg_maxline
             {
-                return RegAction::NoMatch;
+                return Err(ReplayError::Mismatch);
             }
-            *bytelen += len;
-            if clnum == end_lnum {
-                break;
-            }
-            if self.lnum >= self.reg_maxline {
-                return RegAction::NoMatch;
-            }
-
-            self.nextline();
-            *bytelen = 0;
-            clnum += 1;
-            ccol = 0;
+            self.breakcheck();
             if self.got_int() {
-                return RegAction::Fail;
+                return Err(ReplayError::Interrupted);
             }
+            capture = Lpos {
+                lnum: capture.lnum + 1,
+                col: 0,
+            };
+            replay = Lpos {
+                lnum: replay.lnum + 1,
+                col: 0,
+            };
+            text = self.getline(replay.lnum).ok_or(ReplayError::Mismatch)?;
         }
-        RegAction::Match
     }
 }
 pub(super) fn re_mult_next(what: &std::ffi::CStr) -> bool {
@@ -2882,25 +2904,86 @@ pub(super) fn re_mult_next(what: &std::ffi::CStr) -> bool {
     true
 }
 
-fn mb_decompose(c: i32, c1: &mut i32, c2: &mut i32, c3: &mut i32) {
+fn mb_decompose(c: i32) -> (i32, i32, i32) {
     if (0xfb20..=0xfb4f).contains(&c) {
         let d = DECOMP_TABLE[(c - 0xfb20) as usize];
-        *c1 = d.a;
-        *c2 = d.b;
-        *c3 = d.c;
+        (d.a, d.b, d.c)
     } else {
-        *c1 = c;
-        *c2 = 0;
-        *c3 = 0;
+        (c, 0, 0)
     }
 }
 
+fn codepoints(mut bytes: &[u8]) -> impl Iterator<Item = i32> + Clone + '_ {
+    std::iter::from_fn(move || {
+        (!bytes.is_empty()).then(|| crate::mbyte::mb_cslice2char_adv(&mut bytes))
+    })
+}
+
+/// After matching the first codepoint, only its combining marks may be reordered or
+/// omitted from the pattern. Each subsequent structural codepoint starts its own mark group.
+fn cluster_tail_matches(
+    pattern: impl Iterator<Item = i32>,
+    text: &[u8],
+    ignore_marks: bool,
+    ignore_case: bool,
+) -> bool {
+    let mut input = codepoints(text);
+    for wanted in pattern {
+        if utf_iscomposing_legacy(wanted) {
+            if !ignore_marks
+                && !input
+                    .clone()
+                    .take_while(|&c| utf_iscomposing_legacy(c))
+                    .any(|c| c == wanted)
+            {
+                return false;
+            }
+        } else {
+            let Some(actual) = input.find(|&c| !utf_iscomposing_legacy(c)) else {
+                return false;
+            };
+            if actual != wanted && !(ignore_case && utf_fold(actual) == utf_fold(wanted)) {
+                return false;
+            }
+        }
+    }
+    input.all(utf_iscomposing_legacy)
+}
+
 impl Regexec<'_> {
+    /// With `\Z` the bases decide equality, but the match consumes the complete input characters.
+    fn composing_prefix_len(&self, mut pattern: &[u8], mut text: &[u8]) -> Option<usize> {
+        let start = text.len();
+        let same = |a, b| a == b || (self.reg_ic && utf_fold(a) == utf_fold(b));
+        while !pattern.is_empty() {
+            if text.is_empty() {
+                return None;
+            }
+            let a = mb_ptr2char_adv(&mut pattern);
+            let b = mb_ptr2char_adv(&mut text);
+            if !same(a, b) && !same(mb_decompose(a).0, mb_decompose(b).0) {
+                return None;
+            }
+        }
+        Some(start - text.len())
+    }
+
     /// Compares at most `*n` bytes of `s1` and `s2`, strings without NUL, ignoring case when
     /// `reg_ic` is set; on a match ignoring case `*n` is set to the length matched in `s2`. A
     /// negative `*n` is a huge length, as upstream's conversion to `size_t` makes it.
     pub(super) fn cstrncmp(&self, s1_b: &[u8], s2_b: &[u8], n: &mut i32) -> i32 {
-        let mut result = if !self.reg_ic {
+        if self.reg_icombine
+            && let Some(pattern) = s1_b.get(..*n as usize)
+        {
+            return match self.composing_prefix_len(pattern, s2_b) {
+                Some(len) => {
+                    *n = len as i32;
+                    0
+                }
+                None => 1,
+            };
+        }
+        let result = if !self.reg_ic {
             let max_n = *n as usize;
             if s1_b.len() < max_n && s1_b.len() == s2_b.len() {
                 s1_b.cmp(s2_b) as i32
@@ -2944,33 +3027,14 @@ impl Regexec<'_> {
         };
 
         if result != 0 && self.reg_icombine {
-            let mut rem1 = s1_b;
-            let mut rem2 = s2_b;
-            let mut c1: i32 = 0;
-            let mut c2: i32 = 0;
-            let mut c11: i32 = 0;
-            let mut c12: i32 = 0;
-            let mut junk: i32 = 0;
-            let mut junk2: i32 = 0;
-
-            // Both strings can end before "*n" bytes, and neither advances past its end.
-            while ((s1_b.len() - rem1.len()) as i32) < *n && !(rem1.is_empty() && rem2.is_empty()) {
-                c1 = mb_ptr2char_adv(&mut rem1);
-                c2 = mb_ptr2char_adv(&mut rem2);
-
-                if c1 != c2 && (!self.reg_ic || utf_fold(c1) != utf_fold(c2)) {
-                    mb_decompose(c1, &mut c11, &mut junk, &mut junk2);
-                    mb_decompose(c2, &mut c12, &mut junk, &mut junk2);
-                    c1 = c11;
-                    c2 = c12;
-                    if c11 != c12 && (!self.reg_ic || utf_fold(c11) != utf_fold(c12)) {
-                        break;
-                    }
-                }
+            // A reversed capture has a negative length and compares no composing characters.
+            if *n < 0 {
+                *n = 0;
+                return 0;
             }
-            result = c2 - c1;
-            if result == 0 {
-                *n = (s2_b.len() - rem2.len()) as i32;
+            if self.composing_prefix_len(s1_b, s2_b) == Some(s2_b.len()) {
+                *n = s2_b.len() as i32;
+                return 0;
             }
         }
 
@@ -2983,8 +3047,35 @@ impl Regexec<'_> {
     }
 }
 
+/// A literal cannot finish before a legacy composing mark, even after a control
+/// character which has a grapheme break before that mark.
+#[inline]
+fn at_literal_end(text: &[u8], end: usize) -> bool {
+    let Some(rest) = text.get(end..) else {
+        return false;
+    };
+    rest.first().is_none_or(u8::is_ascii)
+        || (!utf_iscomposing_legacy(crate::mbyte::utf_slice2char(rest))
+            && crate::mbyte::utf_head_off_slice(text, end) == 0)
+}
+
+/// A byte hit is only a possible match start. An interior hit excludes its entire
+/// character, not the next character (which may start with the same codepoint).
+#[inline]
+pub(crate) fn find_regstart(mut text: &[u8], c: i32, reg_ic: bool) -> Option<usize> {
+    let len = text.len();
+    loop {
+        let at = cstrchr_ic(text, c, reg_ic)?;
+        let next = crate::mbyte::ceil_cluster_boundary(text, at);
+        if next == at {
+            return Some(len - text.len() + at);
+        }
+        text = &text[next..];
+    }
+}
+
 #[inline(always)]
-pub(crate) fn cstrchr_ic(s_bytes: &[u8], c: i32, reg_ic: bool) -> Option<usize> {
+fn cstrchr_ic(s_bytes: &[u8], c: i32, reg_ic: bool) -> Option<usize> {
     if !reg_ic {
         return crate::strings::vim_strchr_pos(s_bytes, c);
     }
@@ -3246,7 +3337,12 @@ fn vim_regsub_both(
                 fe_basetv: None,
                 fe_found_var: false,
             };
-            if expr.var_type() == VarType::VarFunc {
+            if matches!(&expr.value, TvValue::Func(None))
+                || matches!(&expr.value, TvValue::Partial(partial) if partial.is_null())
+            {
+                emsg(tr(E_EMPTY_FUNCTION_NAME));
+                rettv.value = TvValue::Unknown;
+            } else if expr.var_type() == VarType::VarFunc {
                 let s_bytes = expr.value.string_bytes();
                 call_func(s_bytes, -1, &mut rettv, 1, &mut argv, &mut funcexe);
             } else if expr.var_type() == VarType::VarPartial {
@@ -3919,7 +4015,7 @@ fn dfa_regmatch(rmp: &mut Regmatch, line: &[u8], col: Colnr) -> Option<i32> {
             return Some(0);
         }
         if nfa.regstart != NUL as i32 {
-            match cstrchr_ic(&line[col..], nfa.regstart, reg_ic) {
+            match find_regstart(&line[col..], nfa.regstart, reg_ic) {
                 Some(off) => col += off,
                 None => return Some(0),
             }
@@ -4037,7 +4133,7 @@ fn exec_regmmatch_multi(
                     let reg_icombine = (nfa.regflags & RF_ICOMBINE) != 0;
                     let pre = crate::memline::with_ml_buf_line(buf, lnum, |line_bytes| {
                         let start_off = (col as usize).min(line_bytes.len());
-                        let off = cstrchr_ic(&line_bytes[start_off..], nfa.regstart, reg_ic)?;
+                        let off = find_regstart(&line_bytes[start_off..], nfa.regstart, reg_ic)?;
                         let mut mcol = col + off as Colnr;
                         if let Some(ref mt) = nfa.match_text
                             && !mt.as_bytes().is_empty()
@@ -4128,14 +4224,14 @@ fn dfa_lines(
         return None;
     }
     let reg_ic = nfa_reg_ic(nfa.regflags, rmp.rmm_ic);
-    let line = crate::memline::ml_get_buf(buf, lnum);
+    let line = crate::memline::ml_get_buf_held(buf, lnum);
     let text = line.to_bytes();
     if rmp.rmm_maxcol > 0 && text.len() >= rmp.rmm_maxcol as usize {
         return None;
     }
     let mut start = usize::try_from(col).ok().filter(|&c| c <= text.len())?;
     if nfa.regstart != NUL as i32 {
-        match cstrchr_ic(&text[start..], nfa.regstart, reg_ic) {
+        match find_regstart(&text[start..], nfa.regstart, reg_ic) {
             Some(off) => start += off,
             None => return Some(None),
         }
@@ -4421,6 +4517,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regstart_preserves_flag_parity_far_from_ascii() {
+        let a = '\u{1f1e6}';
+        let b = '\u{1f1e7}';
+        for n in [1, 2, 15, 16, 17, 32, 33] {
+            let prefix = format!(" {}\u{301}", a.to_string().repeat(n));
+            let text = format!("{prefix}{b} {b}");
+            // A mark breaks the run of adjacent indicators before the first B.
+            assert_eq!(
+                find_regstart(text.as_bytes(), b as i32, false),
+                Some(prefix.len())
+            );
+
+            let prefix = format!(" {}", a.to_string().repeat(n));
+            let text = format!("{prefix}{b} {b}");
+            let at = if n % 2 == 0 {
+                prefix.len()
+            } else {
+                text.len() - b.len_utf8()
+            };
+            assert_eq!(find_regstart(text.as_bytes(), b as i32, false), Some(at));
+        }
+    }
+
+    #[test]
     fn magic_helpers_round_trip() {
         let c = b'*' as i32;
         let m = magic_fn(c);
@@ -4508,6 +4628,34 @@ mod tests {
             );
         })
         .expect("expected automatic pure NFA program");
+    }
+
+    #[test]
+    fn substitute_rejects_null_function_values() {
+        use crate::eval::typval::{PartialId, TvValue};
+        use crate::eval::vars::{VV_ERRMSG, get_vim_var_str, set_vim_var_string};
+
+        let _editor = crate::main_init::test_editor();
+        let _silent = ScopedCellDeltaGuard::new(&msg_state().emsg_silent, 1);
+        let mut rm = Regmatch::new();
+        rm.set_prog(vim_regcomp(b"a", RE_MAGIC + RE_STRING));
+        assert!(vim_regexec(&mut rm, b"a", 0));
+
+        for value in [TvValue::NULL_FUNC, TvValue::Partial(PartialId::NULL)] {
+            let expr = TypVal {
+                value,
+                ..TypVal::new()
+            };
+            set_vim_var_string(VV_ERRMSG, Some(c""), -1);
+            let mut out = Vec::new();
+            assert!(vim_regsub(&rm, b"a", b"", Some(&expr), 0, &mut out));
+            assert!(out.is_empty());
+            assert_eq!(get_vim_var_str(VV_ERRMSG), E_EMPTY_FUNCTION_NAME);
+            assert_eq!(RE_STATE.with(|s| s.regsub_nesting.get()), 0);
+            assert!(RE_STATE.with(|s| s.rsm.get()).is_none());
+            msg_state().did_emsg.set(0);
+        }
+        rm.free_prog();
     }
 
     #[test]

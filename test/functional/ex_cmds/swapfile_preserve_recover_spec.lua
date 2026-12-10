@@ -195,6 +195,39 @@ describe("preserve and (R)ecover with custom 'directory'", function()
     test_recover(path, rows)
   end)
 
+  it('recovers edits to lines read from the file after incremental preserves', function()
+    local rows = {}
+    for i = 1, 1500 do
+      rows[i] = ('record %04d %s'):format(i, ('a'):rep(90))
+    end
+    write_file(testfile, table.concat(rows, '\n') .. '\n')
+    finally(function()
+      os.remove(testfile)
+    end)
+    exec(init)
+    command('edit! ' .. testfile)
+    exec('redir => g:swapname | silent swapname | redir END')
+    local path = eval('g:swapname'):match('[^\n]*$')
+    eq(rows, api.nvim_buf_get_lines(0, 0, -1, true))
+    command('preserve')
+    -- Replacements only: the changed swap pages are rewritten in place.
+    for _, i in ipairs({ 11, 12, 1499 }) do
+      rows[i] = 'updated ' .. i
+      api.nvim_buf_set_lines(0, i - 1, i, true, { rows[i] })
+    end
+    command('preserve')
+    table.insert(rows, 406, 'inserted after 405')
+    api.nvim_buf_set_lines(0, 405, 405, true, { rows[406] })
+    table.remove(rows, 1100)
+    api.nvim_buf_set_lines(0, 1099, 1100, true, {})
+    command('preserve')
+    rows[800] = ('b'):rep(5000)
+    api.nvim_buf_set_lines(0, 799, 800, true, { rows[800] })
+    command('preserve')
+    eq(0, uv.kill(eval('getpid()'), 'sigkill'))
+    test_recover(path, rows)
+  end)
+
   it('closing stdio channel without :preserve #22096', function()
     local swappath1 = setup_swapname()
     nvim0:close()

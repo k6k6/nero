@@ -3676,7 +3676,7 @@ fn save_orig_extmarks() {
 
 fn restore_orig_extmarks() {
     let extmarks = COMPL_ORIG_EXTMARKS.with(|c| c.borrow().clone());
-    for &undo_info in extmarks.iter().rev() {
+    for undo_info in extmarks.into_iter().rev() {
         extmark_apply_undo(undo_info, true);
     }
 }

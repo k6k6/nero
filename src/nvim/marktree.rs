@@ -2524,6 +2524,118 @@ pub fn marktree_move_region(
     }
 }
 
+/// Moves the marks of rows `start_row..start_row + rows.len()` to the rows
+/// that `rows` gives, relative to `start_row`. Each row takes its marks like
+/// [`marktree_move_region`] moving that row alone would.
+pub fn marktree_reorder_rows(b: &mut MarkTree, start_row: i32, rows: &[i32]) {
+    let end = MTPos {
+        row: start_row + rows.len() as i32,
+        col: 0,
+    };
+    let mut itr = MarkTreeIter::new();
+    reorder_rows_itr(b, start_row, &mut itr);
+    let mut saved: Vec<MTKey> = Vec::new();
+    while itr.x.is_some() {
+        let mut k = marktree_itr_current(b, &itr);
+        if !in_reordered_rows(k, end) {
+            break;
+        }
+        let pos = marktree_reorder_pos(k.pos, mt_right(k), start_row, rows);
+        if pos == k.pos {
+            marktree_itr_next(b, &mut itr);
+            continue;
+        }
+        k.pos = pos;
+        saved.push(k);
+        marktree_del_itr(b, &mut itr, false);
+    }
+
+    // Inserting in position order keeps the path to the next leaf cached.
+    // The sort is stable, so marks that tie keep the order they had.
+    saved.sort_by_key(|k| (k.pos.row, k.pos.col));
+    for item in saved {
+        marktree_put_key(b, item);
+        if mt_paired(item) {
+            marktree_restore_pair(b, item);
+        }
+    }
+}
+
+/// Whether [`marktree_reorder_rows`] would find a mark in `rows` rows from
+/// `start_row`.
+pub fn marktree_rows_have_marks(b: &MarkTree, start_row: i32, rows: i32) -> bool {
+    let mut itr = MarkTreeIter::new();
+    reorder_rows_itr(b, start_row, &mut itr);
+    itr.x.is_some()
+        && in_reordered_rows(
+            marktree_itr_current(b, &itr),
+            MTPos {
+                row: start_row + rows,
+                col: 0,
+            },
+        )
+}
+
+/// Whether any mark is at a position from `start` to `end`, both included.
+pub fn marktree_has_marks_between(b: &MarkTree, start: MTPos, end: MTPos) -> bool {
+    let mut itr = MarkTreeIter::new();
+    marktree_itr_get_ext(b, start, &mut itr, false, false, None, None);
+    itr.x.is_some() && pos_leq(marktree_itr_current(b, &itr).pos, end)
+}
+
+/// Starts `itr` at the first mark of row `start_row`, after the left gravity
+/// marks at its start, which belong to the row before.
+fn reorder_rows_itr(b: &MarkTree, start_row: i32, itr: &mut MarkTreeIter) {
+    marktree_itr_get_ext(
+        b,
+        MTPos {
+            row: start_row,
+            col: 0,
+        },
+        itr,
+        false,
+        true,
+        None,
+        None,
+    );
+}
+
+/// Whether a mark reached by [`reorder_rows_itr`] belongs to a row before
+/// `end`. A left gravity mark at `end` belongs to the row before it, and
+/// sorts before the right gravity marks there.
+fn in_reordered_rows(k: MTKey, end: MTPos) -> bool {
+    pos_leq(k.pos, end) && !(k.pos == end && mt_right(k))
+}
+
+/// Returns where [`marktree_reorder_rows`] moves a mark at `pos`. A left
+/// gravity mark at the start of a row belongs to the row before it.
+pub fn marktree_reorder_pos(
+    pos: MTPos,
+    right_gravity: bool,
+    start_row: i32,
+    rows: &[i32],
+) -> MTPos {
+    let after_row = pos.col == 0 && !right_gravity;
+    let row = pos.row - i32::from(after_row);
+    let Some(&to) = usize::try_from(row - start_row)
+        .ok()
+        .and_then(|i| rows.get(i))
+    else {
+        return pos;
+    };
+    if after_row {
+        MTPos {
+            row: start_row + to + 1,
+            col: 0,
+        }
+    } else {
+        MTPos {
+            row: start_row + to,
+            col: pos.col,
+        }
+    }
+}
+
 /// Returns where [`marktree_splice`] moves a mark at `pos`.
 pub fn marktree_splice_pos(
     pos: MTPos,
@@ -2674,6 +2786,26 @@ impl RowStarts {
         self.splice(start, extent, empty, &mut |part: Self| {
             part.splice(new, empty, extent, &mut *emit);
         });
+    }
+
+    /// Moves the marks like [`marktree_reorder_rows`], passing each mark on a
+    /// reordered row to `emit` alone and the others in up to two parts.
+    pub fn reorder(self, start_row: i32, rows: &[i32], emit: &mut impl FnMut(Self)) {
+        let first = |row| self.first_from(MTPos { row, col: 0 });
+        let inside = first(start_row);
+        let after = first(start_row + rows.len() as i32).max(inside);
+        if let Some(before) = self.part(0, inside) {
+            emit(before);
+        }
+        for i in inside..after {
+            emit(Self {
+                start: marktree_reorder_pos(self.pos(i), true, start_row, rows),
+                len: 1,
+            });
+        }
+        if let Some(after) = self.part(after, self.len) {
+            emit(after);
+        }
     }
 
     /// Sorts `parts` and joins the ones that overlap or adjoin. The parts

@@ -535,6 +535,42 @@ describe('regexp engine', function()
     end
   end)
 
+  for _, engine in ipairs({ 1, 2 }) do
+    it('replaces only the requested joined characters in engine ' .. engine, function()
+      local p = [[\%#=]] .. engine
+      local woman, girl, boy, join = '👩', '👧', '👦', n.fn.nr2char(0x200d)
+      local short = woman .. join .. girl
+      local family, other = short .. join .. boy, woman .. join .. boy .. join .. girl
+      local file = n.fn.tempname()
+      t.finally(function()
+        os.remove(file)
+      end)
+      n.command('edit ' .. n.fn.fnameescape(file))
+      local function replace(atom, expected)
+        n.api.nvim_buf_set_lines(0, 0, -1, false, { family, other, short, 'x', family .. family })
+        n.command('silent %s/' .. p .. atom .. '/YES/ge')
+        n.command('write')
+        eq(expected, n.fn.readfile(file))
+      end
+      replace(family, { 'YES', other, short, 'x', 'YESYES' })
+      replace('[' .. family .. 'x]', { 'YES', other, short, 'YES', 'YESYES' })
+      replace('[^' .. family .. 'x]', { family, 'YES', 'YES', 'x', family .. family })
+      replace('[' .. family .. [[x]\+]], { 'YES', other, short, 'YES', 'YES' })
+      replace('[' .. short .. ']', { family, other, 'YES', 'x', family .. family })
+
+      local acute, tilde = n.fn.nr2char(0x301), n.fn.nr2char(0x303)
+      local function joined(before, after)
+        return woman .. before .. join .. girl .. after
+      end
+      local pat = p .. '[' .. joined(acute .. tilde, '') .. ']'
+      local right = joined(tilde .. acute .. acute, '')
+      eq({ right, 1, 1 + #right }, n.fn.matchstrpos('!' .. right, pat))
+      eq('', n.fn.matchstr(joined(tilde, acute), pat))
+      -- Explicit \Z literals compare bases, as in the pinned engines.
+      eq(other, n.fn.matchstr(other, p .. [[\Z]] .. family))
+    end)
+  end
+
   it('limits a look-behind to its character count in both engines', function()
     for _, engine in ipairs({ 1, 2 }) do
       eq(
@@ -571,6 +607,266 @@ describe('regexp engine', function()
             prev_line_too_long = searchpos({ 'xéé', 'b' }, [[\(xéé\n\)\@2<=b]]),
           }
         end, [[\%#=]] .. engine)
+      )
+    end
+  end)
+
+  it('does not start a literal search inside a joined character', function()
+    local join = n.fn.nr2char(0x200d)
+    local pair = '👩' .. join .. '👧'
+    local family = '👨' .. join .. pair
+    local a, b, c = n.fn.nr2char(0x1f1e6), n.fn.nr2char(0x1f1e7), n.fn.nr2char(0x1f1e8)
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine
+      for _, row in ipairs({ { family, pair }, { family, '👧' }, { a .. b .. c .. a, b .. c } }) do
+        local whole, target = unpack(row)
+        local line = whole .. ' ' .. target
+        for _, suffix in ipairs({ '', [[\+]] }) do
+          local pat = p .. target .. suffix
+          n.api.nvim_buf_set_lines(0, 0, -1, false, { whole, line })
+          n.command('silent %s/' .. pat .. '/YES/ge')
+          n.command('write')
+          eq({ whole, whole .. ' YES' }, n.fn.readfile(file))
+          eq({ target, #whole + 1, #line }, n.fn.matchstrpos(line, pat))
+        end
+      end
+      -- An explicitly supplied byte start can select the suffix as its own search subject.
+      eq({ pair, 7, #family }, n.fn.matchstrpos(family, p .. pair, 7))
+    end
+  end)
+
+  it('does not end a literal search in the middle of a family or flag', function()
+    local join = n.fn.nr2char(0x200d)
+    local a, b = n.fn.nr2char(0x1f1e6), n.fn.nr2char(0x1f1e7)
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      for _, row in ipairs({ { '👩', '👩' .. join .. '👧' }, { a, a .. b } }) do
+        local target, whole = unpack(row)
+        local pat = [[\%#=]] .. engine .. 'x' .. target
+        n.api.nvim_buf_set_lines(0, 0, -1, false, { 'x' .. whole .. ' x' .. target })
+        n.command('silent %s/' .. pat .. '/YES/ge')
+        n.command('write')
+        eq({ 'x' .. whole .. ' YES' }, n.fn.readfile(file))
+      end
+    end
+  end)
+
+  it('keeps the explicit composing atom after a control character', function()
+    local mark = n.fn.nr2char(0x301)
+    local text = 'x\t' .. mark .. '!'
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine
+      eq('', n.fn.matchstr(text, p .. 'x\t'))
+      eq({ '\t' .. mark, 1, 4 }, n.fn.matchstrpos(text, p .. '\t' .. [[\%C]]))
+    end
+  end)
+
+  it('uses the same literal boundaries in parallel global and vimgrep', function()
+    eq(
+      { 1, { { 9000, 3 } } },
+      n.exec_lua(function()
+        local lines = vim.fn['repeat']({ 'filler' }, 9000)
+        lines[1] = '👩' .. vim.fn.nr2char(0x200d) .. '👧!'
+        lines[9000] = 'x 👧!'
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+        vim.api.nvim_buf_set_name(0, 'Xregexp_literal_boundary')
+        vim.g.n = 0
+        vim.cmd([[silent g/\%#=2👧!/let g:n += 1]])
+        vim.cmd([[silent vimgrep /\%#=2👧!/j %]])
+        return {
+          vim.g.n,
+          vim.tbl_map(function(e)
+            return { e.lnum, e.col }
+          end, vim.fn.getqflist()),
+        }
+      end)
+    )
+  end)
+
+  it('repeats a joined literal without cutting another character in two', function()
+    local join, acute, tilde = n.fn.nr2char(0x200d), n.fn.nr2char(0x301), n.fn.nr2char(0x303)
+    local short = '👩' .. join .. '👧'
+    local long = short .. join .. '👦'
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine
+      for _, repeat_pat in ipairs({ [[\+]], [[\{1,2}]] }) do
+        n.api.nvim_buf_set_lines(0, 0, -1, false, { long, short .. short, short .. long })
+        n.command('silent %s/' .. p .. short .. repeat_pat .. '/YES/ge')
+        n.command('write')
+        eq({ long, 'YES', 'YES' .. long }, n.fn.readfile(file))
+      end
+      local pat = p .. '👩' .. acute .. join .. '👧'
+      local marked = '👩' .. tilde .. acute .. join .. '👧'
+      eq(marked, n.fn.matchstr(marked, pat))
+      eq('', n.fn.matchstr(short .. acute, pat))
+    end
+  end)
+
+  it('matches all requested marks on a literal in any order', function()
+    local acute, tilde = n.fn.nr2char(0x301), n.fn.nr2char(0x303)
+    local marked = 'e' .. tilde .. acute
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine
+      for _, pattern in ipairs({ 'e' .. acute, 'e' .. acute .. tilde }) do
+        eq({ marked, 1, 1 + #marked }, n.fn.matchstrpos('!' .. marked, p .. pattern))
+        eq(
+          '[' .. marked .. marked .. '!]',
+          n.fn.substitute(marked .. marked .. '!', p .. pattern .. [[\+!]], '[&]', '')
+        )
+      end
+      eq(
+        '[' .. marked .. ']!',
+        n.fn.substitute(marked .. '!', p .. [[\(e]] .. acute .. [[\)!]], [[[\1]!]], '')
+      )
+      eq('', n.fn.matchstr('e' .. acute .. 'x' .. tilde, p .. 'e' .. acute .. tilde))
+      eq('', n.fn.matchstr('o' .. tilde .. acute, p .. 'e' .. acute))
+      eq('', n.fn.matchstr(marked, p .. 'e'))
+    end
+  end)
+
+  it('replaces an accented literal without leaving extra marks in the file', function()
+    local acute, tilde = n.fn.nr2char(0x301), n.fn.nr2char(0x303)
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      local missing = 'menu: cafe' .. tilde .. '!'
+      n.api.nvim_buf_set_lines(
+        0,
+        0,
+        -1,
+        false,
+        { 'header', 'menu: cafe' .. tilde .. acute .. '!', missing }
+      )
+      n.api.nvim_win_set_cursor(0, { 1, 0 })
+      local pat = [[\%#=]] .. engine .. 'cafe' .. acute .. '!'
+      eq({ 2, 7 }, n.fn.searchpos(pat, 'W'))
+      n.command('%s/' .. pat .. '/tea!/')
+      n.command('write')
+      eq({ 'header', 'menu: tea!', missing }, n.fn.readfile(file))
+    end
+  end)
+
+  it('does not finish a look-around or atomic group inside an accented character', function()
+    local accented = 'xe' .. n.fn.nr2char(0x301)
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine
+      eq('', n.fn.matchstr(accented, p .. [[xe\@=]]))
+      eq('x', n.fn.matchstr(accented, p .. [[xe\@!]]))
+      eq('', n.fn.matchstr(accented, p .. [[x\(e\)\@>]]))
+      eq('', n.fn.matchstr(accented, p .. [[xe\@=e\%C]]))
+      eq(accented, n.fn.matchstr(accented, p .. [[xe\@!e\%C]]))
+      eq('x', n.fn.matchstr(accented, p .. [[x\(e\%C\)\@=]]))
+      eq('x', n.fn.matchstr('xe', p .. [[xe\@=]]))
+    end
+  end)
+
+  it('does not replace text based on a partial-character look-ahead', function()
+    local accented = 'id=xe' .. n.fn.nr2char(0x301)
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      n.api.nvim_buf_set_lines(0, 0, -1, false, { '---', accented, 'id=xe' })
+      n.api.nvim_win_set_cursor(0, { 1, 0 })
+      local pat = [[\%#=]] .. engine .. [[xe\@=]]
+      eq({ 3, 4 }, n.fn.searchpos(pat, 'W'))
+      n.command('%s/' .. pat .. '/X/g')
+      n.command('write')
+      eq({ '---', accented, 'id=Xe' }, n.fn.readfile(file))
+    end
+  end)
+
+  it('keeps NFA alternatives and new searches on character boundaries', function()
+    local acute = n.fn.nr2char(0x301)
+    local e = 'e' .. acute
+    local p = [[\%#=2]]
+    for _, pat in ipairs({ [[e\|.]], [[.\|e]], [[\(e\)\|\(.\)]] }) do
+      eq({ e, 0, #e }, n.fn.matchstrpos(e .. 'x', p .. pat))
+    end
+    eq({ e .. 'x', 0, #e + 1 }, n.fn.matchstrpos(e .. 'x', p .. [[e\|[e]x]]))
+    eq('', n.fn.matchstr(e .. 'x', p .. 'e.'))
+    eq(e .. 'x', n.fn.matchstr(e .. 'x', p .. [[\Ze.]]))
+    eq({ acute, 1, #e }, n.fn.matchstrpos(e, p .. [[e\zs\%C]]))
+    eq('[' .. acute .. ']', n.fn.substitute(e .. 'x', p .. [[e\(\%C\)x]], '[\\1]', ''))
+    eq('<' .. e .. '>/<>', n.fn.substitute(e, p .. [[\(.\)\|\(e\%C\)]], '<\\1>/<\\2>', ''))
+    eq('<' .. e .. '>/<>', n.fn.substitute(e, p .. [[\(e\%C\)\|\(.\)]], '<\\1>/<\\2>', ''))
+  end)
+
+  it('leaves accented values intact when substituting a plain letter and dot', function()
+    local accented = 'id=e' .. n.fn.nr2char(0x301) .. 'x'
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      n.api.nvim_buf_set_lines(0, 0, -1, false, { '---', accented, 'id=ex' })
+      n.api.nvim_win_set_cursor(0, { 1, 0 })
+      local pat = [[\%#=]] .. engine .. 'e.'
+      eq({ 3, 4 }, n.fn.searchpos(pat, 'W'))
+      n.command('%s/' .. pat .. '/X/g')
+      n.command('write')
+      eq({ '---', accented, 'id=X' }, n.fn.readfile(file))
+    end
+  end)
+
+  it('keeps uncaptured marks when rewriting repeated fields in a file', function()
+    local mark = n.fn.nr2char(0x301)
+    local marked = 'source:fin|copy:fin' .. mark .. '!'
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      n.api.nvim_buf_set_lines(0, 0, -1, true, { 'header', marked, 'source:fin|copy:fin!' })
+      local pattern = [[silent %s/\%#=]] .. engine .. [[source:\(fin\)|copy:\1]]
+      n.command(pattern .. [[!/changed/e]])
+      n.command('write')
+      eq({ 'header', marked, 'changed' }, n.fn.readfile(file))
+
+      n.command(pattern .. [[\(\%C\)!/[\2]/e]])
+      n.command('write')
+      eq({ 'header', '[' .. mark .. ']', 'changed' }, n.fn.readfile(file))
+    end
+  end)
+
+  it('resumes a backreference at its measured byte endpoint', function()
+    local acute, grave = n.fn.nr2char(0x301), n.fn.nr2char(0x300)
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine .. [[source:\(.\+\)|copy:]]
+      for _, captured in ipairs({ 'n', 'fin', 'n' .. acute }) do
+        local text = 'source:' .. captured .. '|copy:' .. captured .. grave .. '!'
+        eq(text, n.fn.substitute(text, p .. [[\1!]], 'changed', ''))
+        eq('[' .. grave .. ']', n.fn.substitute(text, p .. [[\1\(\%C\)!]], '[\\2]', ''))
+      end
+      local text = 'source:n|copy:n' .. grave .. '!'
+      eq(
+        '<' .. grave .. '>/<>',
+        n.fn.substitute(text, p .. [[\%(\1\(\%C\)\|\(.\)\)!]], [[<\2>/<\3>]], '')
+      )
+      eq(
+        '<n' .. grave .. '>/<>',
+        n.fn.substitute(text, p .. [[\%(\(.\)\|\1\(\%C\)\)!]], [[<\2>/<\3>]], '')
       )
     end
   end)
@@ -668,6 +964,174 @@ describe('regexp engine', function()
     end
   end)
 
+  it('folds the base of an accented NFA literal and collection', function()
+    local acute, grave = n.fn.nr2char(0x301), n.fn.nr2char(0x300)
+    local text = 'e' .. acute
+    for _, atom in ipairs({ 'E' .. acute, '[E' .. acute .. ']' }) do
+      eq(text, n.fn.matchstr(text, [[\%#=2\c]] .. atom))
+      eq('', n.fn.matchstr(text, [[\%#=2\C]] .. atom))
+      eq('', n.fn.matchstr('e' .. grave, [[\%#=2\c]] .. atom))
+      eq(text .. grave, n.fn.matchstr(text .. grave, [[\%#=2\c]] .. atom))
+    end
+    eq('e' .. grave, n.fn.matchstr('e' .. grave, [[\%#=2\c\ZE]] .. acute))
+    local word = n.fn.nr2char(0x212a) .. acute .. 'x' -- Kelvin sign folds to one-byte "k".
+    eq({ word, 1, 1 + #word }, n.fn.matchstrpos('!' .. word, [[\%#=2\ck]] .. acute .. 'x'))
+  end)
+
+  it('finds and replaces both cases of an accented letter with ignorecase', function()
+    local acute = n.fn.nr2char(0x301)
+    local grave = n.fn.nr2char(0x300)
+    local lines = { 'menu', 'cafe' .. acute, 'CAFE' .. acute, 'cafe' .. grave, 'cafe' }
+    n.api.nvim_buf_set_lines(0, 0, -1, true, lines)
+    n.command('set ignorecase nosmartcase')
+    local pattern = [[\%#=2E]] .. acute
+    eq({ 2, 4 }, n.fn.searchpos(pattern, 'W'))
+    n.command('silent %s/' .. pattern .. '/X/g')
+    eq(
+      { 'menu', 'cafX', 'CAFX', 'cafe' .. grave, 'cafe' },
+      n.api.nvim_buf_get_lines(0, 0, -1, true)
+    )
+  end)
+
+  it('consumes complete characters when ignoring composing marks', function()
+    local acute, grave = n.fn.nr2char(0x301), n.fn.nr2char(0x300)
+    local e = 'e' .. acute
+    local kelvin = n.fn.nr2char(0x212a) .. grave
+    for _, engine in ipairs({ 1, 2 }) do
+      local p = [[\%#=]] .. engine .. [[\Z]]
+      for _, case in ipairs({
+        { '!' .. e .. grave, 'e' },
+        { '!' .. e .. e, [[e\+]] },
+        { '!' .. e .. e, 'e*' },
+        { '!' .. e .. e .. 'x', [[e\+x]] },
+        { '!' .. kelvin, [[\ck]] },
+        { '!' .. e .. '-e' .. grave, [[\(e\)-\1]] },
+        { '!e-e' .. grave, [[\(e\)-\1]] },
+      }) do
+        -- Start the search after the sentinel (e* could also match zero bytes there).
+        eq({ case[1]:sub(2), 1, #case[1] }, n.fn.matchstrpos(case[1], p .. case[2], 1))
+      end
+      eq('', n.fn.matchstr('x' .. acute, p .. 'e'))
+      eq('', n.fn.matchstr('e' .. grave, p .. acute))
+      eq(e, n.fn.matchstr(e, p .. acute))
+    end
+  end)
+
+  it('does not leave composing marks on a replacement with \\Z', function()
+    local acute = n.fn.nr2char(0x301)
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    n.api.nvim_buf_set_lines(0, 0, -1, true, { 'item=cafe' .. acute, 'item=cafe', 'other=tea' })
+    n.command([[silent %s/\%#=1\Zcafe/tea/g]])
+    n.command('write')
+    eq({ 'item=tea', 'item=tea', 'other=tea' }, n.fn.readfile(file))
+  end)
+
+  it('consumes marks at the end of a multiline backreference with \\Z', function()
+    local acute = n.fn.nr2char(0x301)
+    for _, engine in ipairs({ 1, 2 }) do
+      n.api.nvim_buf_set_lines(0, 0, -1, true, {
+        'source:cafe',
+        'e|copy:cafe',
+        'e' .. acute .. '!',
+        'end',
+      })
+      n.command([[silent %s/\%#=]] .. engine .. [[\Zsource:\(.\+\n.\+\)|copy:\1!/equal/e]])
+      eq({ 'equal', 'end' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end
+  end)
+
+  for _, engine in ipairs({ 1, 2 }) do
+    it('matches accented collection alternatives independently in engine ' .. engine, function()
+      local acute, grave = n.fn.nr2char(0x301), n.fn.nr2char(0x300)
+      local e, other = 'e' .. acute, 'e' .. grave
+      local p = [[\%#=]] .. engine
+      local function sub(text, pat)
+        return n.fn.substitute(text, p .. pat, '[&]', 'g')
+      end
+      for _, pat in ipairs({ '[' .. e .. 'x]', '[x' .. e .. ']' }) do
+        eq('[x][' .. e .. ']e' .. other, sub('x' .. e .. 'e' .. other, pat))
+        eq('e[' .. e .. 'x]e', sub('e' .. e .. 'xe', pat .. [[\+]]))
+      end
+      local folded = 'E' .. acute
+      eq('[X][' .. folded .. ']E', sub('X' .. folded .. 'E', [[\c[]] .. e .. 'x]'))
+      eq('X' .. folded .. '[E]', sub('X' .. folded .. 'E', [[\c[^x]] .. e .. ']'))
+      eq('[x]' .. e .. '[e]', sub('x' .. e .. 'e', '[^' .. e .. ']'))
+      eq('[ex]' .. e .. '[y]', sub('ex' .. e .. 'y', '[^' .. e .. [[]\+]]))
+      for _, alt in ipairs({ '0-9', '[:digit:]', '!-?', '!-@' }) do
+        eq('[2][' .. e .. ']e', sub('2' .. e .. 'e', '[' .. e .. alt .. ']'))
+      end
+      eq('[e][' .. e .. ']', sub('e' .. e, '[' .. e .. 'e]'))
+      eq(
+        '[' .. other .. '] [' .. e .. '] e',
+        sub(other .. ' ' .. e .. ' e', '[' .. other .. e .. ']')
+      )
+      n.api.nvim_buf_set_lines(0, 0, -1, true, { 'index', 'caf' .. e, 'cafe', 'boxes' })
+      local pat = p .. '[' .. e .. 'x]'
+      eq({ 1, 5 }, n.fn.searchpos(pat, 'W'))
+      n.command('silent %s/' .. pat .. '/X/g')
+      eq({ 'indeX', 'cafX', 'cafe', 'boXes' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+  end
+
+  it('requires each captured newline when replacing a multiline backreference', function()
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    local kelvin = n.fn.nr2char(0x212a)
+    local acute = n.fn.nr2char(0x301)
+    for _, engine in ipairs({ 1, 2 }) do
+      local function replay(pattern, lines, result)
+        n.api.nvim_buf_set_lines(0, 0, -1, true, lines)
+        n.command([[silent %s/\%#=]] .. engine .. pattern .. '/same/e')
+        n.command('write')
+        eq(result or lines, n.fn.readfile(file))
+      end
+      local pattern = [[source:\(.*\n.*\)|copy:\1!]]
+      replay(pattern, { 'source:cafe', 'fin|copy:cafeteria', 'fin!tail' })
+      replay(pattern, { 'source:cafe', 'fin|copy:cafe', 'fin!tail' }, { 'sametail' })
+      replay(pattern, { 'source:', 'fin|copy:', 'fin!tail' }, { 'sametail' })
+      replay(pattern, { 'source:', 'fin|copy:extra', 'fin!tail' })
+      replay([[\c]] .. pattern, { 'source:k', 'fin|copy:' .. kelvin, 'FIN!tail' }, { 'sametail' })
+      replay(
+        [[\c\Z]] .. pattern,
+        { 'source:k', 'fin|copy:' .. kelvin .. acute, 'FIN!tail' },
+        { 'sametail' }
+      )
+      local three = [[source:\(.*\n\n.*\)|copy:\1!]]
+      replay(three, { 'source:x', '', 'z|copy:x', 'extra', 'z!' })
+      replay(three, { 'source:x', '', 'z|copy:x', '', 'z!' }, { 'same' })
+    end
+  end)
+
+  it('preserves other paths while testing a multiline backreference', function()
+    for _, engine in ipairs({ 1, 2 }) do
+      n.api.nvim_buf_set_lines(0, 0, -1, true, { 'source:cafe', 'fin|copy:cafe', 'other?' })
+      n.command(
+        [[silent %s/\%#=]] .. engine .. [[source:\(.*\n.*\)|copy:\%(\1!\|cafe\nother?\)/ok/e]]
+      )
+      eq({ 'ok' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end
+  end)
+
+  it('resumes a multiline replay before uncaptured composing marks', function()
+    local acute = n.fn.nr2char(0x301)
+    for _, engine in ipairs({ 1, 2 }) do
+      local lines = { 'source:cafe', 'e|copy:cafe', 'e' .. acute .. '!' }
+      n.api.nvim_buf_set_lines(0, 0, -1, true, lines)
+      local p = [[silent %s/\%#=]] .. engine .. [[source:\(.*\n.*\)|copy:\1]]
+      n.command(p .. [[!/changed/e]])
+      eq(lines, n.api.nvim_buf_get_lines(0, 0, -1, true))
+      n.command(p .. [[\(\%C\)!/[\2]/e]])
+      eq({ '[' .. acute .. ']' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end
+  end)
+
   it('matches case-folded letters in and after repeats in both engines', function()
     local kelvin = '\226\132\170' -- KELVIN SIGN, which folds to "k"
     for _, engine in ipairs({ 1, 2 }) do
@@ -734,6 +1198,21 @@ describe('regexp engine', function()
           }
         end, [[\%#=]] .. engine)
       )
+    end
+  end)
+
+  it('substitutes every complete flag in a run of adjacent flags', function()
+    local flag = n.fn.nr2char(0x1f1e6) .. n.fn.nr2char(0x1f1e7)
+    local file = n.fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    n.command('edit ' .. n.fn.fnameescape(file))
+    for _, engine in ipairs({ 1, 2 }) do
+      n.api.nvim_buf_set_lines(0, 0, -1, false, { flag:rep(3), flag .. ' ' .. flag })
+      n.command('silent %s/' .. [[\%#=]] .. engine .. flag .. '/X/g')
+      n.command('write')
+      eq({ 'XXX', 'X X' }, n.fn.readfile(file))
     end
   end)
 

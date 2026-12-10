@@ -155,6 +155,17 @@ impl Vimconv {
             vc_fail: false,
         }
     }
+
+    /// Convert one complete value, not one chunk of a stream.
+    pub(crate) fn convert_complete(self, src: &[u8]) -> Option<Vec<u8>> {
+        let mut len = src.len();
+        let mut bytes = string_convert(&self, src, Some(&mut len))?;
+        if self.vc_type == CONV_ICONV {
+            len += finish_iconv(self.vc_fd? as isize, &mut bytes, len).ok()?;
+        }
+        bytes.truncate(len);
+        Some(bytes)
+    }
 }
 
 impl Default for Vimconv {
@@ -2984,6 +2995,27 @@ pub fn utf_head_off(base: &[u8], idx: usize) -> i32 {
     utf_head_off_slice(base, idx)
 }
 
+/// Rounds a candidate byte offset up to a character boundary in this subject.
+pub(crate) fn ceil_cluster_boundary(text: &[u8], at: usize) -> usize {
+    let (prefix, rest) = text.split_at(at);
+    if prefix.is_empty() || rest.first().is_none_or(u8::is_ascii) {
+        return at;
+    }
+
+    // An ASCII byte is a known head. Probe only a cache line for one:
+    // on long non-ASCII lines, seek by grapheme context, not line length.
+    let from = at.saturating_sub(64);
+    let mut pos = match prefix[from..].iter().rposition(u8::is_ascii) {
+        Some(i) => from + i,
+        None if from == 0 => 0,
+        None => at - utf_head_off_slice(text, at) as usize,
+    };
+    while pos < at {
+        pos += utfc_slice2len(&text[pos..]).max(1);
+    }
+    pos
+}
+
 pub fn utf_cluster_info_impl<'a>(base: StrCharInfo<'a>, max_len: &mut i32) -> ClusterInfo<'a> {
     let (mut cells, first_compose, mut prev_bc, mut prev_icb) = if base.chr.value < 0 {
         (4, false, UTF8PROC_BOUNDCLASS_OTHER, 0)
@@ -3583,6 +3615,66 @@ pub fn my_iconv_open(to: &[u8], from: &[u8]) -> Option<usize> {
     (fd != -1).then_some(fd as usize)
 }
 
+pub(crate) struct FileIconv(isize);
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum IconvError {
+    Incomplete,
+    OutputFull,
+    Failed,
+}
+
+impl FileIconv {
+    pub(crate) fn open(to: &[u8], from: &[u8]) -> Option<Self> {
+        my_iconv_open(to, from).map(|fd| Self(fd as isize))
+    }
+
+    pub(crate) fn convert(
+        &mut self,
+        from: &mut &[u8],
+        to: &mut &mut [u8],
+    ) -> Result<(), IconvError> {
+        iconv_status(call_iconv(self.0, Some(from), to))
+    }
+
+    /// Emit the pending characters or shift sequence and return to the initial state.
+    pub(crate) fn finish(&mut self, buf: &mut Vec<u8>, start: usize) -> Result<usize, IconvError> {
+        finish_iconv(self.0, buf, start)
+    }
+}
+
+fn iconv_status(result: usize) -> Result<(), IconvError> {
+    if result != usize::MAX {
+        return Ok(());
+    }
+    Err(match os_errno() {
+        ICONV_EINVAL => IconvError::Incomplete,
+        ICONV_E2BIG => IconvError::OutputFull,
+        _ => IconvError::Failed,
+    })
+}
+
+fn finish_iconv(fd: isize, buf: &mut Vec<u8>, start: usize) -> Result<usize, IconvError> {
+    let mut pos = start;
+    loop {
+        let len = buf.len();
+        let mut out = &mut buf[pos..];
+        let status = iconv_status(call_iconv(fd, None, &mut out));
+        pos = len - out.len();
+        match status {
+            Ok(()) => return Ok(pos - start),
+            Err(IconvError::OutputFull) => buf.resize(len + (len - start).max(16), 0),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl Drop for FileIconv {
+    fn drop(&mut self) {
+        call_iconv_close(self.0);
+    }
+}
+
 fn iconv_string(
     vcp: &Vimconv,
     src: &[u8],
@@ -3592,7 +3684,7 @@ fn iconv_string(
     let mut len = 0usize;
     let mut done = 0usize;
     let mut result_vec: Vec<u8> = Vec::new();
-    let fd = vcp.vc_fd.unwrap_or(usize::MAX) as isize;
+    let fd = vcp.vc_fd? as isize;
 
     let mut from_rem = src;
     loop {
@@ -3660,8 +3752,8 @@ pub fn f_iconv(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData) 
 
     if vimconv.vc_type == CONV_NONE {
         crate::eval::typval::tv_set_string(rettv, Some(&str_));
-    } else if let Some(conv_bytes) = string_convert(&vimconv, str_.to_bytes(), None) {
-        crate::eval::typval::tv_set_string(rettv, Some(crate::memory::bytes_as_cstr(&conv_bytes)));
+    } else if let Some(bytes) = vimconv.convert_complete(str_.to_bytes()) {
+        crate::eval::typval::tv_set_bytes(rettv, crate::memory::bytes_until_nul(&bytes));
     }
 }
 

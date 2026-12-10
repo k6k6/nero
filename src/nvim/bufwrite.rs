@@ -28,16 +28,15 @@ use crate::ex_docmd::{CMOD_LOCKMARKS, Exarg, UNDO_HASH_SIZE};
 use crate::ex_eval::{aborting, should_abort};
 use crate::fileio::{
     EOL_DOS, EOL_UNIX, FIO_ENDIAN_L, FIO_LATIN1, FIO_NOCONVERT, FIO_UCS2, FIO_UCS4, FIO_UTF8,
-    FIO_UTF16, ICONV_EINVAL, K_SHM_OVER, WRITEBUFSIZE, add_quoted_fname, buf_store_file_info,
-    call_iconv, call_iconv_close, filemess_bufwrite, fname_msg_id, get_fio_flags, iconv_t,
-    match_file_list, modname, msg_add_fileformat, msg_add_lines, need_conversion, set_rw_fname,
-    slow_io_ns, time_differs, vim_rename, vim_tempname, write_eintr,
+    FIO_UTF16, K_SHM_OVER, WRITEBUFSIZE, add_quoted_fname, buf_store_file_info, filemess_bufwrite,
+    fname_msg_id, get_fio_flags, match_file_list, modname, msg_add_fileformat, msg_add_lines,
+    need_conversion, set_rw_fname, slow_io_ns, time_differs, vim_rename, vim_tempname, write_eintr,
 };
 #[cfg(not(windows))]
 use crate::fileio::{getgid, getuid};
 use crate::globals::IOSIZE;
 use crate::globals::*;
-use crate::mbyte::{enc_canonize, my_iconv_open, utf_ptr2char, utf_ptr2len_len};
+use crate::mbyte::{FileIconv, IconvError, enc_canonize, utf_ptr2char, utf_ptr2len_len};
 use crate::memline::{
     get_file_in_dir, make_percent_swname, ml_preserve, ml_timestamp, with_ml_buf_bytes_with_nul,
 };
@@ -46,7 +45,7 @@ use crate::option::{copy_option_part, get_bkc_flags, get_fileformat_force, short
 use crate::option_vars::*;
 use crate::os::fs::{
     FileInfo, MAXPATHL, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW, O_TRUNC, O_WRONLY, VimAcl, os_close,
-    os_copy, os_copy_xattr, os_errno, os_file_is_writable, os_fileinfo, os_fileinfo_hardlinks,
+    os_copy, os_copy_xattr, os_file_is_writable, os_fileinfo, os_fileinfo_hardlinks,
     os_fileinfo_id_equal, os_fileinfo_link, os_free_acl, os_fsync, os_get_acl, os_getperm,
     os_isdir, os_mkdir_recurse, os_nodetype, os_open, os_path_exists, os_remove, os_set_acl,
     os_setperm,
@@ -109,12 +108,11 @@ struct BwInfo {
     /// Number of bytes at the start of `bw_buf` waiting to be written.
     bw_len: usize,
     bw_flags: i32,
-    bw_first: i32,
     bw_conv_buf: Vec<u8>,
     bw_conv_error: i32,
     bw_conv_error_lnum: Linenr,
     bw_start_lnum: Linenr,
-    bw_iconv_fd: iconv_t,
+    encoder: Option<FileIconv>,
 }
 
 /// Convert a Unicode character to bytes.
@@ -236,14 +234,10 @@ fn buf_write_convert_with_iconv(ip: &mut BwInfo, len: usize) -> Option<(usize, S
     let mut from: &[u8] = &ip.bw_buf[..len];
     let mut to: &mut [u8] = &mut ip.bw_conv_buf[..];
 
-    if ip.bw_first != 0 {
-        let _ = call_iconv(ip.bw_iconv_fd, None, &mut to);
-        ip.bw_first = 0;
-    }
-
-    if call_iconv(ip.bw_iconv_fd, Some(&mut from), &mut to) == usize::MAX
-        && os_errno() != ICONV_EINVAL
-    {
+    if !matches!(
+        ip.encoder.as_mut()?.convert(&mut from, &mut to),
+        Ok(()) | Err(IconvError::Incomplete)
+    ) {
         ip.bw_conv_error = 1;
         return None;
     }
@@ -260,7 +254,7 @@ fn buf_write_convert(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
     let flags = ip.bw_flags;
     if (flags & (FIO_UCS4 | FIO_UTF16 | FIO_UCS2 | FIO_LATIN1)) == 0 {
         // iconv is only opened for an encoding without a built-in conversion.
-        return if ip.bw_iconv_fd == -1 {
+        return if ip.encoder.is_none() {
             Some((len, Staged::WriteBuf(len)))
         } else {
             buf_write_convert_with_iconv(ip, len)
@@ -1186,12 +1180,11 @@ pub fn buf_write(
         bw_buf: vec![0; WRITEBUFSIZE],
         bw_len: 0,
         bw_flags: 0,
-        bw_first: 0,
         bw_conv_buf: Vec::new(),
         bw_conv_error: 0,
         bw_conv_error_lnum: 0,
         bw_start_lnum: 0,
-        bw_iconv_fd: -1,
+        encoder: None,
     };
 
     if buf.b_ffname.get().is_none()
@@ -1463,11 +1456,9 @@ pub fn buf_write(
                 }
 
                 if converted && wb_flags == 0 {
-                    write_info.bw_iconv_fd =
-                        my_iconv_open(fenc.to_bytes(), b"utf-8").map_or(-1, |fd| fd as iconv_t);
-                    if write_info.bw_iconv_fd != -1 {
+                    write_info.encoder = FileIconv::open(fenc.to_bytes(), b"utf-8");
+                    if write_info.encoder.is_some() {
                         write_info.bw_conv_buf = vec![0; WRITEBUFSIZE * ICONV_MULT];
-                        write_info.bw_first = 1;
                     } else if crate::eval::typval::Callback::raw_cb_type(&opt_vars().p_ccv)
                         != K_CALLBACK_NONE_CONST
                     {
@@ -1487,7 +1478,7 @@ pub fn buf_write(
                 let mut notconverted = false;
                 if converted
                     && wb_flags == 0
-                    && write_info.bw_iconv_fd == -1
+                    && write_info.encoder.is_none()
                     && wfname_owned.is_none()
                 {
                     if !forceit {
@@ -1740,6 +1731,27 @@ pub fn buf_write(
                         write_info.bw_conv_error = 1;
                         write_info.bw_conv_error_lnum = end;
                         end = 0;
+                    }
+
+                    if end != 0
+                        && let Some(encoder) = &mut write_info.encoder
+                    {
+                        match encoder.finish(&mut write_info.bw_conv_buf, 0) {
+                            Ok(n) if !checking_conversion && n > 0 => {
+                                let tail = &write_info.bw_conv_buf[..n];
+                                if usize::try_from(write_eintr(write_info.bw_fd, tail)).ok()
+                                    != Some(n)
+                                {
+                                    end = 0;
+                                }
+                            }
+                            Ok(_) => (),
+                            Err(_) => {
+                                write_info.bw_conv_error = 1;
+                                write_info.bw_conv_error_lnum = end;
+                                end = 0;
+                            }
+                        }
                     }
 
                     if !buf.b_p_fixeol.get() && buf.b_p_eof.get() {
@@ -2090,9 +2102,6 @@ pub fn buf_write(
     }
 
     drop(backup);
-    if write_info.bw_iconv_fd != -1 {
-        let _ = call_iconv_close(write_info.bw_iconv_fd);
-    }
     os_free_acl(acl);
 
     if err.msg.is_some() {

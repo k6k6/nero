@@ -291,18 +291,13 @@ func Test_timer_getchar_zero()
   if has('win32') && !has('gui_running')
     throw 'Skipped: cannot feed low-level input'
   endif
-  CheckFunction reltimefloat
-
-  " Measure the elapsed time to avoid a hang when it fails.
-  let start = reltime()
   let id = timer_start(20, {-> feedkeys('x', 'L')})
-  let c = 0
-  while c == 0 && reltimefloat(reltime(start)) < 0.2
-    let c = getchar(0)
-    sleep 10m
-  endwhile
-  call assert_equal('x', nr2char(c))
-  call timer_stop(id)
+  try
+    call WaitFor({-> empty(timer_info(id))})
+    call assert_equal('x', nr2char(getchar(0)))
+  finally
+    call timer_stop(id)
+  endtry
 endfunc
 
 func Test_timer_ex_mode()

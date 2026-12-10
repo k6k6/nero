@@ -57,6 +57,36 @@ describe('fileio', function()
   end)
 
   local args = { '--clean', '--cmd', 'set nofsync directory=Xtest_startup_swapdir' }
+
+  it('keeps decoded lines and undo across first edits of a loaded file', function()
+    clear()
+    local path = 'Xtest_startup_file1'
+    local lines = {}
+    for i = 1, 1500 do
+      lines[i] = ('%04d'):format(i) .. string.rep('x', 90)
+    end
+    lines[400], lines[800], lines[1200] = '', 'a\0b', string.rep('z', 70000)
+    local file = assert(io.open(path, 'wb'))
+    file:write(table.concat(lines, '\r\n'))
+    file:close()
+    command('edit ' .. path)
+    eq('dos', n.eval('&fileformat'))
+    eq(lines, api.nvim_buf_get_lines(0, 0, -1, true))
+    for _, edit in ipairs({
+      { 399, 400, { 'replaced' } },
+      { 799, 799, { 'inserted', '' } },
+      { 1198, 1201, {} },
+    }) do
+      api.nvim_buf_set_lines(0, edit[1], edit[2], true, edit[3])
+      eq(edit[3], api.nvim_buf_get_lines(0, edit[1], edit[1] + #edit[3], true))
+      command('undo')
+      eq(lines, api.nvim_buf_get_lines(0, 0, -1, true))
+    end
+    command('setlocal nofixendofline')
+    command('write! Xtest_startup_file2')
+    eq(read_file(path), read_file('Xtest_startup_file2'))
+  end)
+
   --- Starts a new nvim session and returns an attached screen.
   local function startup()
     local argv = vim.iter({ args, '--embed' }):flatten():totable()
@@ -70,6 +100,90 @@ describe('fileio', function()
     })
     return screen
   end
+
+  it('applies ++bad to the incomplete tail of a converted file', function()
+    clear()
+    local file = fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    for _, case in ipairs({
+      { 'cp932', 'ab\130', '\130' },
+      { 'utf-16le', 'a\0b\0c', 'c' },
+      { 'utf-8', 'ab\195', '\195' },
+    }) do
+      local f = assert(io.open(file, 'wb'))
+      f:write(case[2])
+      f:close()
+      for _, policy in ipairs({ { '_', '_' }, { 'drop', '' }, { 'keep', case[3] } }) do
+        command(('edit! ++enc=%s ++bad=%s %s'):format(case[1], policy[1], fn.fnameescape(file)))
+        eq({ 'ab' .. policy[2] }, api.nvim_buf_get_lines(0, 0, -1, false))
+        eq(case[1], api.nvim_get_option_value('fileencoding', { buf = 0 }))
+        eq(
+          case[1] ~= 'utf-8' or policy[1] ~= 'keep',
+          api.nvim_get_option_value('readonly', { buf = 0 })
+        )
+      end
+    end
+    eq(0, fn.writefile({ 'ab\130' }, file, 'b'))
+    command('set fileencodings=cp932,latin1')
+    command('edit! ' .. fn.fnameescape(file))
+    eq('latin1', api.nvim_get_option_value('fileencoding', { buf = 0 }))
+    eq({ 'ab' .. fn.nr2char(0x82) }, api.nvim_buf_get_lines(0, 0, -1, false))
+  end)
+
+  it('keeps the final decoded character of a CP1255 file', function()
+    clear()
+    local file = fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    command('set nobackup backupskip=')
+    for _, backup in ipairs({ 'nowritebackup', 'writebackup' }) do
+      command('set ' .. backup)
+      for _, eol in ipairs({ false, true }) do
+        local bytes = eol and { '\224', '' } or { '\224' }
+        eq(0, fn.writefile(bytes, file, 'b'))
+        command('edit! ++enc=cp1255 ' .. fn.fnameescape(file))
+        eq('cp1255', api.nvim_get_option_value('fileencoding', { buf = 0 }))
+        eq({ fn.nr2char(0x5d0) }, api.nvim_buf_get_lines(0, 0, -1, false))
+        eq(eol, api.nvim_get_option_value('endofline', { buf = 0 }))
+        command('setlocal nofixeol')
+        command('write')
+        eq(bytes, fn.readfile(file, 'b'))
+      end
+    end
+  end)
+
+  it('finishes UTF-7 on each write pass, not between chunks', function()
+    clear()
+    local file = fn.tempname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    local prefix = string.rep('x', 8191)
+    local bytes = { prefix .. '+AKM-' }
+    -- Read only ASCII: macOS libiconv decodes a final "+AKM-" as "£-".
+    eq(0, fn.writefile({ prefix }, file, 'b'))
+    command('set nobackup backupskip=')
+    command('edit ++enc=utf-7 ' .. fn.fnameescape(file))
+    local enc = api.nvim_get_option_value('fileencoding', { buf = 0 })
+    if skip(is_os('win') and enc == '', 'Windows backend does not support UTF-7 (#240)') then
+      return
+    end
+    eq('utf-7', enc)
+    api.nvim_buf_set_lines(0, 0, -1, false, { prefix .. fn.nr2char(0xa3) })
+    command('setlocal nofixeol')
+    for _, backup in ipairs({ 'nowritebackup', 'writebackup' }) do
+      command('set ' .. backup)
+      command('write')
+      eq(bytes, fn.readfile(file, 'b'))
+    end
+    command('set nowritebackup')
+    api.nvim_buf_set_lines(0, 0, -1, false, { prefix .. '\195' })
+    matches('E513:', pcall_err(command, 'write'))
+    eq(bytes, fn.readfile(file, 'b'))
+  end)
 
   it("fsync() with 'nofsync' #8304", function()
     clear({ args = { '--cmd', 'set nofsync directory=Xtest_startup_swapdir' } })
@@ -437,8 +551,13 @@ describe('tmpdir', function()
     return tmproot
   end
 
+  local function clear_with_tmpdir(dir)
+    -- The test-ID socket might not fit under this TMPDIR. These tests use stdio.
+    clear({ args_rm = { '--listen' }, env = { NVIM_LOG_FILE = testlog, TMPDIR = dir } })
+  end
+
   it('failure modes', function()
-    clear({ env = { NVIM_LOG_FILE = testlog, TMPDIR = os_tmpdir } })
+    clear_with_tmpdir(os_tmpdir)
     assert_nolog('tempdir is not a directory', testlog)
     assert_nolog('tempdir has invalid permissions', testlog)
 
@@ -450,7 +569,7 @@ describe('tmpdir', function()
     expect_exit(command, ':qall!')
     rmdir(tmproot)
     write_file(tmproot, '') -- Not a directory, vim_mktempdir() should skip it.
-    clear({ env = { NVIM_LOG_FILE = testlog, TMPDIR = os_tmpdir } })
+    clear_with_tmpdir(os_tmpdir)
     matches(tmproot_pat, fn.stdpath('run')) -- Tickle vim_mktempdir().
     -- Assert that broken tmpdir root was handled.
     assert_log('tempdir root not a directory', testlog, 100)
@@ -461,7 +580,7 @@ describe('tmpdir', function()
     os.remove(tmproot)
     mkdir(tmproot)
     fn.setfperm(tmproot, 'rwxr--r--') -- Invalid permissions, vim_mktempdir() should skip it.
-    clear({ env = { NVIM_LOG_FILE = testlog, TMPDIR = os_tmpdir } })
+    clear_with_tmpdir(os_tmpdir)
     matches(tmproot_pat, fn.stdpath('run')) -- Tickle vim_mktempdir().
     -- Assert that broken tmpdir root was handled.
     assert_log('tempdir root has invalid permissions', testlog, 100)
@@ -470,14 +589,14 @@ describe('tmpdir', function()
   it('too long', function()
     local bigname = ('%s/%s'):format(os_tmpdir, ('x'):rep(666))
     mkdir(bigname)
-    clear({ env = { NVIM_LOG_FILE = testlog, TMPDIR = bigname } })
+    clear_with_tmpdir(bigname)
     matches(tmproot_pat, fn.stdpath('run')) -- Tickle vim_mktempdir().
     local len = (fn.tempname()):len()
     ok(len > 4 and len < 256, '4 < len < 256', tostring(len))
   end)
 
   it('disappeared #1432', function()
-    clear({ env = { NVIM_LOG_FILE = testlog, TMPDIR = os_tmpdir } })
+    clear_with_tmpdir(os_tmpdir)
     assert_nolog('tempdir disappeared', testlog)
 
     local function rm_tmpdir()

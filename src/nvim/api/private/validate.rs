@@ -73,6 +73,7 @@ pub enum NvimStringData {
     Static(&'static [u8]),
     Inline([u8; NVIM_STRING_INLINE_CAP + 1]),
     SharedCStr(std::sync::Arc<std::ffi::CStr>),
+    Packed(crate::option_vars::PackedText),
     Owned(Rc<Vec<u8>>),
 }
 
@@ -91,8 +92,13 @@ pub struct NvimString {
 
 impl From<crate::option_vars::RcCStr> for NvimString {
     fn from(s: crate::option_vars::RcCStr) -> Self {
+        use crate::option_vars::RcCStr;
         match s {
-            crate::option_vars::RcCStr::Shared(rc, 0) if !rc.is_empty() => Self {
+            RcCStr::Packed(line, 0) => Self {
+                size: line.bytes_with_nul().len() - 1,
+                data: NvimStringData::Packed(line),
+            },
+            RcCStr::Shared(rc, 0) if !rc.is_empty() => Self {
                 size: rc.to_bytes().len(),
                 data: NvimStringData::SharedCStr(rc),
             },
@@ -260,6 +266,7 @@ impl NvimString {
     #[inline]
     pub fn is_nul_terminated(&self) -> bool {
         match &self.data {
+            NvimStringData::Packed(line) => line.bytes_with_nul().len() - 1 == self.size,
             NvimStringData::Null => false,
             NvimStringData::Static(s) => s.get(self.size) == Some(&0),
             NvimStringData::Inline(b) => b.get(self.size) == Some(&0),
@@ -276,6 +283,10 @@ impl NvimString {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.data {
+            NvimStringData::Packed(line) => {
+                let b = line.bytes_with_nul();
+                &b[..self.size.min(b.len() - 1)]
+            }
             NvimStringData::Null => b"",
             NvimStringData::Static(s) => &s[..self.size.min(s.len())],
             NvimStringData::Inline(b) => &b[..self.size.min(b.len())],
@@ -290,6 +301,9 @@ impl NvimString {
     #[inline(always)]
     pub fn to_rc_cstr_if_clean(&self) -> Option<crate::option_vars::RcCStr> {
         match &self.data {
+            NvimStringData::Packed(line) if line.bytes_with_nul().len() - 1 == self.size => {
+                Some(crate::option_vars::RcCStr::Packed(line.clone(), 0))
+            }
             NvimStringData::Static(s) if self.size == 0 && *s == b"\0" => {
                 Some(crate::option_vars::RcCStr::EMPTY)
             }
@@ -322,8 +336,12 @@ impl NvimString {
                 self.data = NvimStringData::Owned(Rc::new(v));
             }
         }
-        if let NvimStringData::SharedCStr(c) = &self.data {
-            let s = c.to_bytes_with_nul();
+        let shared = match &self.data {
+            NvimStringData::SharedCStr(c) => Some(c.to_bytes_with_nul()),
+            NvimStringData::Packed(line) => Some(line.bytes_with_nul()),
+            _ => None,
+        };
+        if let Some(s) = shared {
             let mut v = vec![0u8; (self.size + 1).max(s.len())];
             v[..s.len()].copy_from_slice(s);
             self.data = NvimStringData::Owned(Rc::new(v));
@@ -381,6 +399,10 @@ impl NvimString {
     #[inline]
     pub fn as_opt_cstr(&self) -> Option<&std::ffi::CStr> {
         let raw: &[u8] = match &self.data {
+            NvimStringData::Packed(line) => {
+                let b = line.bytes_with_nul();
+                &b[..(self.size + 1).min(b.len())]
+            }
             NvimStringData::Null => return None,
             NvimStringData::Static(s) => s,
             NvimStringData::Inline(b) => &b[..(self.size + 1).min(b.len())],

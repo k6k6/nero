@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::ops::Range;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
 use crate::buffer::{FileBuf, K_EXTMARK_NO_UNDO, MAXLNUM};
 use crate::buffer_updates::buf_updates_send_splice;
@@ -15,12 +15,14 @@ use crate::globals::*;
 use crate::marktree::{
     DECOR_HIGHLIGHT_INLINE_INIT, DecorInlineData, MT_FLAG_DECOR_HL, MT_FLAG_DECOR_SIGNTEXT,
     MT_FLAG_EXTERNAL_MASK, MT_FLAG_INVALID, MTKey, MTPair, MTPos, MarkTreeIter, RowStarts,
-    marktree_clear, marktree_del_itr, marktree_get_alt, marktree_get_altpos, marktree_itr_current,
-    marktree_itr_get, marktree_itr_get_ext, marktree_itr_get_overlap, marktree_itr_next,
-    marktree_itr_step_overlap, marktree_lookup, marktree_lookup_ns, marktree_move,
-    marktree_move_region, marktree_move_region_pos, marktree_put, marktree_revise_meta,
-    marktree_splice, marktree_splice_pos, mt_decor, mt_decor_any, mt_end, mt_flags, mt_invalid,
-    mt_invalidate, mt_lookup_id, mt_lookup_key, mt_no_undo, mt_paired, mt_right, mtpair_from,
+    marktree_clear, marktree_del_itr, marktree_get_alt, marktree_get_altpos,
+    marktree_has_marks_between, marktree_itr_current, marktree_itr_get, marktree_itr_get_ext,
+    marktree_itr_get_overlap, marktree_itr_next, marktree_itr_step_overlap, marktree_lookup,
+    marktree_lookup_ns, marktree_move, marktree_move_region, marktree_move_region_pos,
+    marktree_put, marktree_reorder_pos, marktree_reorder_rows, marktree_revise_meta,
+    marktree_rows_have_marks, marktree_splice, marktree_splice_pos, mt_decor, mt_decor_any, mt_end,
+    mt_flags, mt_invalid, mt_invalidate, mt_lookup_id, mt_lookup_key, mt_no_undo, mt_paired,
+    mt_right, mtpair_from,
 };
 use crate::mcursor::{mc_ns_cleared, mc_ns_clearing, mc_on_extmark_set};
 use crate::memline::ml_find_line_or_offset;
@@ -194,11 +196,102 @@ pub struct ExtmarkSavePos {
     pub invalidated: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ExtmarkUndoObject {
     Splice(ExtmarkSplice),
     Move(ExtmarkMove),
     SavePos(ExtmarkSavePos),
+    Reorder(ExtmarkReorder),
+}
+
+/// How `:sort` and `:uniq` rearrange the whole rows of a range.
+pub struct RowOrder {
+    /// Rows deleted first, relative to the range, as sorted ranges that
+    /// neither overlap nor touch.
+    removed: Vec<Range<i32>>,
+    /// The row, counted among the rows that remain, that each row of the
+    /// result comes from. Empty when the remaining rows keep their order.
+    sources: Box<[i32]>,
+}
+
+impl RowOrder {
+    /// `sources[i]` is the row of the range that becomes row `i` of the
+    /// result. Rows of the range that `sources` omits are deleted.
+    pub fn new(old_rows: i32, mut sources: Vec<i32>) -> Self {
+        let mut removed: Vec<Range<i32>> = Vec::new();
+        if sources.windows(2).all(|pair| pair[0] < pair[1]) {
+            // The remaining rows keep their order, and the rows between them
+            // are removed.
+            let mut next = 0;
+            for &row in sources.iter().chain([&old_rows]) {
+                if row > next {
+                    removed.push(next..row);
+                }
+                next = row + 1;
+            }
+            return Self {
+                removed,
+                sources: Box::default(),
+            };
+        }
+        if sources.len() < old_rows as usize {
+            let mut remaining: Vec<Option<i32>> = vec![None; old_rows as usize];
+            for &row in &sources {
+                remaining[row as usize] = Some(0);
+            }
+            let mut count = 0;
+            for (row, slot) in (0..).zip(&mut remaining) {
+                if slot.is_some() {
+                    *slot = Some(count);
+                    count += 1;
+                } else {
+                    match removed.last_mut() {
+                        Some(run) if run.end == row => run.end += 1,
+                        _ => removed.push(row..row + 1),
+                    }
+                }
+            }
+            for row in &mut sources {
+                *row = remaining[*row as usize].expect("a source row remains");
+            }
+        }
+        debug_assert!(
+            {
+                let mut seen = vec![false; sources.len()];
+                sources.iter().all(|&row| {
+                    usize::try_from(row)
+                        .ok()
+                        .and_then(|row| seen.get_mut(row))
+                        .is_some_and(|seen| !std::mem::replace(seen, true))
+                })
+            },
+            "each remaining row must go to exactly one row of the result"
+        );
+        if (0..).zip(&sources).all(|(i, &row)| i == row) {
+            sources.clear();
+        }
+        Self {
+            removed,
+            sources: sources.into_boxed_slice(),
+        }
+    }
+
+    /// The row of the result that each remaining row moves to.
+    fn destinations(&self) -> Box<[i32]> {
+        let mut rows = vec![0; self.sources.len()].into_boxed_slice();
+        for (to, &row) in (0..).zip(&self.sources) {
+            rows[row as usize] = to;
+        }
+        rows
+    }
+}
+
+/// A [`RowOrder`] change, recorded for undo.
+#[derive(Clone)]
+pub struct ExtmarkReorder {
+    /// The change as `on_bytes` reports it, and as undo files record it.
+    pub splice: ExtmarkSplice,
+    order: Rc<RowOrder>,
 }
 
 /// Records a raw mark's position in the open undo block, for `extmark_apply_undo()` to replay.
@@ -847,6 +940,9 @@ pub fn extmark_apply_undo(undo_info: ExtmarkUndoObject, undo: bool) {
                 extmark_setraw(&curbuf(), pos.mark, pos.redo_row, pos.redo_col, true);
             }
         }
+        ExtmarkUndoObject::Reorder(reorder) => {
+            reorder_rows(&curbuf(), &reorder, !undo, None);
+        }
         ExtmarkUndoObject::Move(move_) => {
             if undo {
                 extmark_move_region(
@@ -1001,24 +1097,19 @@ pub fn extmark_splice_impl(
         buf.b_prev_line_count.set(0);
     }
 
-    buf.with_marktree_mut(|mt| {
-        marktree_splice(mt, start_row, start_col, old_row, old_col, new_row, new_col);
-    });
-    move_tracked(
+    splice_tree(
         buf,
-        Edit::Splice {
-            start: MTPos {
-                row: start_row,
-                col: start_col,
-            },
-            old_extent: MTPos {
-                row: old_row,
-                col: old_col,
-            },
-            new_extent: MTPos {
-                row: new_row,
-                col: new_col,
-            },
+        MTPos {
+            row: start_row,
+            col: start_col,
+        },
+        MTPos {
+            row: old_row,
+            col: old_col,
+        },
+        MTPos {
+            row: new_row,
+            col: new_col,
         },
     );
 
@@ -1077,6 +1168,215 @@ pub fn extmark_splice_impl(
             }
         });
     }
+}
+
+/// Moves the extmarks and tracked positions for a splice.
+fn splice_tree(buf: &FileBuf, start: MTPos, old_extent: MTPos, new_extent: MTPos) {
+    buf.with_marktree_mut(|mt| {
+        marktree_splice(
+            mt,
+            start.row,
+            start.col,
+            old_extent.row,
+            old_extent.col,
+            new_extent.row,
+            new_extent.col,
+        );
+    });
+    move_tracked(
+        buf,
+        Edit::Splice {
+            start,
+            old_extent,
+            new_extent,
+        },
+    );
+}
+
+/// Reports that `:sort` or `:uniq` replaced rows `start_row..start_row +
+/// old_row` with the `new_row` rows that `order` makes of them, and moves
+/// the extmarks with their rows. A mark on a removed row moves as if the
+/// row had been deleted before the others were reordered.
+pub fn extmark_reorder(
+    buf: &FileBuf,
+    start_row: i32,
+    old_row: i32,
+    old_byte: Bcount,
+    new_row: i32,
+    new_byte: Bcount,
+    order: RowOrder,
+    undo: ExtmarkOp,
+) {
+    let mut offset = ml_find_line_or_offset(buf, start_row + 1, None, true);
+    if offset < 0 && !buf.b_ml.has_chunks() {
+        offset = 0;
+    }
+    let reorder = ExtmarkReorder {
+        splice: ExtmarkSplice {
+            start_row,
+            old_row,
+            new_row,
+            start_byte: offset as Bcount,
+            old_byte,
+            new_byte,
+            ..ExtmarkSplice::new()
+        },
+        order: Rc::new(order),
+    };
+    let mut saved = ExtmarkUndoVec::new();
+    reorder_rows(
+        buf,
+        &reorder,
+        true,
+        (undo == K_EXTMARK_UNDO).then_some(&mut saved),
+    );
+    if undo == K_EXTMARK_UNDO
+        && let Some(uh) = u_force_get_undo_header(buf)
+    {
+        // Undo restores the removed marks after it moves the other marks back.
+        crate::undo::with_uhp_mut(buf, uh, |h| {
+            h.uh_extmark.append(&mut saved);
+            h.uh_extmark.push(ExtmarkUndoObject::Reorder(reorder));
+        });
+    }
+}
+
+/// Reports a [`RowOrder`] change, or its reverse, and moves the extmarks.
+/// `saved` collects the positions of the marks on removed rows for undo.
+fn reorder_rows(
+    buf: &FileBuf,
+    reorder: &ExtmarkReorder,
+    forward: bool,
+    mut saved: Option<&mut ExtmarkUndoVec>,
+) {
+    let s = reorder.splice;
+    let order = &*reorder.order;
+    let (from_rows, to_rows) = if forward {
+        (s.old_row, s.new_row)
+    } else {
+        (s.new_row, s.old_row)
+    };
+    buf.deleted_bytes2.set(0);
+    if forward {
+        buf_updates_send_splice(
+            buf,
+            s.start_row,
+            0,
+            s.start_byte,
+            s.old_row,
+            0,
+            s.old_byte,
+            s.new_row,
+            0,
+            s.new_byte,
+        );
+    } else {
+        buf_updates_send_splice(
+            buf,
+            s.start_row,
+            0,
+            s.start_byte,
+            s.new_row,
+            0,
+            s.new_byte,
+            s.old_row,
+            0,
+            s.old_byte,
+        );
+    }
+
+    let row = |row| MTPos {
+        row: s.start_row + row,
+        col: 0,
+    };
+    // Without marks or tracked positions from the start of the range to its
+    // end, removing rows moves only the marks after it, as removing as many
+    // rows at its end does.
+    let at_end;
+    let removed: &[Range<i32>] = if !order.removed.is_empty()
+        && buf.with_splice_trackers(|trackers| trackers.sets.is_empty())
+        && !buf.with_marktree(|mt| marktree_has_marks_between(mt, row(0), row(from_rows)))
+    {
+        at_end = s.new_row..s.old_row;
+        std::slice::from_ref(&at_end)
+    } else {
+        &order.removed
+    };
+    if forward {
+        let op = if saved.is_some() {
+            K_EXTMARK_UNDO
+        } else {
+            K_EXTMARK_NO_UNDO
+        };
+        for run in removed.iter().rev() {
+            extmark_splice_delete(
+                buf,
+                s.start_row + run.start,
+                0,
+                s.start_row + run.end,
+                0,
+                saved.as_deref_mut(),
+                false,
+                op,
+            );
+        }
+    }
+
+    let lines = buf.b_ml.ml_line_count.get();
+    let prev_lines = match buf.b_prev_line_count.replace(0) {
+        0 => lines - to_rows + from_rows,
+        count => count,
+    };
+    buf_signcols_count_range(
+        buf,
+        s.start_row,
+        (prev_lines - 1).min(s.start_row + from_rows),
+        0,
+        K_TRUE,
+    );
+    let rows = |run: &Range<i32>| MTPos {
+        row: run.end - run.start,
+        col: 0,
+    };
+    if forward {
+        for run in removed.iter().rev() {
+            splice_tree(buf, row(run.start), rows(run), MTPos::default());
+        }
+        reorder_tree(buf, s.start_row, order, true);
+    } else {
+        reorder_tree(buf, s.start_row, order, false);
+        for run in removed {
+            splice_tree(buf, row(run.start), MTPos::default(), rows(run));
+        }
+    }
+    buf_signcols_count_range(
+        buf,
+        s.start_row,
+        (lines - 1).min(s.start_row + to_rows),
+        0,
+        K_NONE,
+    );
+}
+
+/// Moves the extmarks and tracked positions of the rows that `order`
+/// reorders, or moves them back.
+fn reorder_tree(buf: &FileBuf, start_row: i32, order: &RowOrder, forward: bool) {
+    let n = order.sources.len() as i32;
+    if n == 0
+        || !buf.with_marktree(|mt| marktree_rows_have_marks(mt, start_row, n))
+            && buf.with_splice_trackers(|trackers| trackers.sets.is_empty())
+    {
+        return;
+    }
+    let destinations;
+    let rows: &[i32] = if forward {
+        destinations = order.destinations();
+        &destinations
+    } else {
+        &order.sources
+    };
+    buf.with_marktree_mut(|mt| marktree_reorder_rows(mt, start_row, rows));
+    move_tracked(buf, Edit::Reorder { start_row, rows });
 }
 
 pub fn extmark_splice_cols(
@@ -1310,7 +1610,7 @@ impl<const N: usize> Drop for SpliceTracker<N> {
 
 /// A change that moves extmarks.
 #[derive(Clone, Copy)]
-enum Edit {
+enum Edit<'a> {
     Splice {
         start: MTPos,
         old_extent: MTPos,
@@ -1321,9 +1621,13 @@ enum Edit {
         extent: MTPos,
         new: MTPos,
     },
+    Reorder {
+        start_row: i32,
+        rows: &'a [i32],
+    },
 }
 
-impl Edit {
+impl Edit<'_> {
     fn pos(self, pos: MTPos, gravity: Gravity) -> MTPos {
         let right_gravity = gravity == Gravity::Right;
         match self {
@@ -1334,6 +1638,9 @@ impl Edit {
             } => marktree_splice_pos(pos, right_gravity, start, old_extent, new_extent),
             Self::MoveRegion { start, extent, new } => {
                 marktree_move_region_pos(pos, right_gravity, start, extent, new)
+            }
+            Self::Reorder { start_row, rows } => {
+                marktree_reorder_pos(pos, right_gravity, start_row, rows)
             }
         }
     }
@@ -1348,12 +1655,13 @@ impl Edit {
             Self::MoveRegion { start, extent, new } => {
                 starts.move_region(start, extent, new, emit);
             }
+            Self::Reorder { start_row, rows } => starts.reorder(start_row, rows, emit),
         }
     }
 }
 
 /// Moves the positions tracked in `buf` like its extmarks.
-fn move_tracked(buf: &FileBuf, edit: Edit) {
+fn move_tracked(buf: &FileBuf, edit: Edit<'_>) {
     buf.with_splice_trackers_mut(|trackers| {
         for set in &mut trackers.sets {
             set.follow(edit);
@@ -1365,7 +1673,7 @@ impl TrackedSet {
     /// Moves the positions like `edit` moves extmarks. Every splice calls
     /// [`move_tracked`], and few have trackers, so this stays out of line.
     #[inline(never)]
-    fn follow(&mut self, edit: Edit) {
+    fn follow(&mut self, edit: Edit<'_>) {
         for (pos, gravity) in &mut self.points {
             *pos = edit.pos(*pos, *gravity);
         }
@@ -1486,6 +1794,24 @@ mod tests {
     }
 
     #[test]
+    fn row_order_finds_removed_rows_and_sources() {
+        let order = RowOrder::new(6, vec![1, 2, 4]);
+        assert_eq!(order.removed, vec![0..1, 3..4, 5..6]);
+        assert!(order.sources.is_empty());
+
+        let order = RowOrder::new(3, Vec::new());
+        assert_eq!(order.removed, vec![0..3]);
+
+        let order = RowOrder::new(5, vec![4, 1, 3]);
+        assert_eq!(order.removed, vec![0..1, 2..3]);
+        assert_eq!(*order.sources, [2, 0, 1]);
+        assert_eq!(*order.destinations(), [1, 2, 0]);
+
+        let order = RowOrder::new(3, vec![0, 1, 2]);
+        assert!(order.removed.is_empty() && order.sources.is_empty());
+    }
+
+    #[test]
     fn tracked_positions_follow_extmarks() {
         let buf = FileBuf::new_rc();
         let points = grid_points();
@@ -1521,6 +1847,12 @@ mod tests {
         };
 
         check("nothing");
+        reorder_tree(&buf, 1, &RowOrder::new(3, vec![1, 2, 0]), true);
+        check("reorder rows");
+        reorder_tree(&buf, 1, &RowOrder::new(3, vec![1, 2, 0]), false);
+        check("reorder rows back");
+        reorder_tree(&buf, 1, &RowOrder::new(3, vec![1, 2, 0]), true);
+        check("reorder rows again");
         splice(&buf, (1, 1), (0, 0), (0, 2));
         check("insert");
         splice(&buf, (2, 0), (0, 0), (2, 0));
@@ -1539,6 +1871,8 @@ mod tests {
         check("move down");
         move_region(&buf, (2, 1), (1, 2), (0, 2));
         check("move up");
+        reorder_tree(&buf, 0, &RowOrder::new(2, vec![1, 0]), false);
+        check("swap rows");
         splice(&buf, (0, 0), (4, 0), (0, 0));
         check("delete all rows");
     }
