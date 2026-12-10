@@ -32,6 +32,19 @@ func Test_modeline_invalid()
   call delete('Xmodeline')
 endfunc
 
+func Test_modeline_after_long_prefix()
+  let modeline = &g:modeline
+  call writefile([repeat('x', 3000000) .. ' vim: set ts=7:'], 'XModelineLong', 'D')
+  try
+    setglobal modeline
+    edit XModelineLong
+    call assert_equal(7, &l:tabstop)
+  finally
+    bwipe!
+    let &g:modeline = modeline
+  endtry
+endfunc
+
 func Test_modeline_filetype()
   call writefile(['vim: set ft=c :', 'nothing'], 'Xmodeline_filetype')
   let modeline = &modeline

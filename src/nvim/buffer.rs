@@ -5130,7 +5130,9 @@ fn chk_modeline(lnum: Linenr, flags: i32) -> bool {
     let mut retval = true;
 
     let mut prev: i32 = -1;
-    let line_bytes = crate::memline::ml_get_slice(lnum);
+    let line = crate::memline::ml_get_slice(lnum);
+    // Resolve the NUL-terminated line once, not through RcSlice on each byte.
+    let line_bytes = line.as_slice();
     let mut idx = 0usize;
     while idx < line_bytes.len() {
         let rem = &line_bytes[idx..];
