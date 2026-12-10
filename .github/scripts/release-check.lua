@@ -1,0 +1,28 @@
+local version, suffix = assert(vim.env.PACKAGE_VERSION):match('^(%d+%.%d+%.%d+)(.*)$')
+assert(version)
+local major, minor, patch = version:match('^(%d+)%.(%d+)%.(%d+)$')
+local plugin = vim.version()
+assert(
+  plugin.major == tonumber(major)
+    and plugin.minor == tonumber(minor)
+    and plugin.patch == tonumber(patch)
+)
+assert((plugin.prerelease ~= nil) == (suffix ~= ''))
+assert(vim.fn.has('nvim-' .. version) == 1)
+assert(vim.fn.has(('nvim-%s.%s.%d'):format(major, minor, tonumber(patch) + 1)) == 0)
+assert(jit.arch == vim.env.PACKAGE_ARCH, 'unexpected binary architecture: ' .. jit.arch)
+
+local result = vim.system({ vim.v.progpath, '--api-info' }):wait()
+assert(result.code == 0)
+local api = vim.mpack.decode(result.stdout).version
+assert(api.major == plugin.major and api.minor == plugin.minor and api.patch == plugin.patch)
+assert(api.prerelease == (suffix ~= '') and api.api_prerelease == (suffix ~= '' and patch == '0'))
+assert(api.api_level == tonumber(vim.env.API_LEVEL) and api.api_compatible == 0)
+local expected = assert(vim.uv.fs_realpath(vim.env.PACKAGE_RUNTIME))
+assert(vim.uv.fs_realpath(vim.env.VIMRUNTIME) == expected, 'not using the packaged runtime')
+vim.cmd.help('news')
+assert(
+  vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0))
+    == vim.uv.fs_realpath(expected .. '/doc/news.txt')
+)
+assert(vim.treesitter.language.add('lua'))

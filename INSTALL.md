@@ -30,6 +30,10 @@ msiexec /i nero-win64.msi /passive
 Remove-Item nero-win64.msi
 ```
 
+For ARM64, use `nero-win-arm64.msi` instead. Run `nero.exe` from the
+installed `Nero\bin` directory under Program Files, or add that directory
+to your `PATH`.
+
 ### macOS (`arm64` & `x86_64`)
 
 ```bash

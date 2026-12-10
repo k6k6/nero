@@ -149,7 +149,7 @@
   <rect class="frame" x="8" y="8" width="944" height="1078" rx="10"/>
 
   <!-- Header -->
-  <text class="title" x="28" y="38">Head-to-Head Editor Benchmarks: Nero vs. Neovim (neovim@cb48904c49)</text>
+  <text class="title" x="28" y="38">Head-to-Head Editor Benchmarks: Nero vs. Neovim (neovim@16d7f0183c)</text>
   <text class="subtitle" x="28" y="58">Release build execution time (shorter bars = faster; badges show Nero speedup over Neovim).</text>
 
   <!-- Legend -->
@@ -175,23 +175,23 @@
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d1" x="362" y="21" width="36" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b1" x="406" y="30">4.3 ms</text>
+    <rect class="bar d1" x="362" y="21" width="38" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b1" x="408" y="30">4.5 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
     <rect class="bar d1" x="362" y="37" width="385" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b1" x="755" y="46">45.9 ms</text>
+    <text class="val-rw b1" x="755" y="46">46.1 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
-    <rect class="bar d1" x="362" y="53" width="381" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b1" x="751" y="62">45.4 ms</text>
+    <rect class="bar d1" x="362" y="53" width="384" height="11" rx="3" fill="url(#cWinBar)"/>
+    <text class="val-cw b1" x="754" y="62">46.0 ms</text>
 
     <rect class="badge-neutral b1" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-neutral b1" x="873" y="24">Linux: 0.74x</text>
+    <text class="badge-label-neutral b1" x="873" y="24">Linux: 0.77x</text>
     <rect class="badge-neutral b1" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-neutral b1" x="873" y="54">Windows: 0.99x</text>
+    <text class="badge-label-neutral b1" x="873" y="54">Windows: 1.00x</text>
   </g>
   <line class="divider" x1="28" y1="174" x2="932" y2="174"/>
   <!-- Row 2: Screen Layout & Wrapping -->
@@ -201,28 +201,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d2" x="362" y="5" width="194" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b2" x="564" y="14">13.0 s</text>
+    <rect class="bar d2" x="362" y="5" width="198" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b2" x="568" y="14">13.5 s</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d2" x="362" y="21" width="313" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b2" x="683" y="30">21.0 s</text>
+    <rect class="bar d2" x="362" y="21" width="298" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b2" x="668" y="30">20.3 s</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d2" x="362" y="37" width="195" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b2" x="565" y="46">13.1 s</text>
+    <rect class="bar d2" x="362" y="37" width="193" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b2" x="563" y="46">13.1 s</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d2" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b2" x="755" y="62">25.9 s</text>
+    <text class="val-cw b2" x="755" y="62">26.3 s</text>
 
     <rect class="badge-win b2" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b2" x="873" y="24">Linux: 1.62x</text>
+    <text class="badge-label-win b2" x="873" y="24">Linux: 1.50x</text>
     <rect class="badge-win b2" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b2" x="873" y="54">Windows: 1.97x</text>
+    <text class="badge-label-win b2" x="873" y="54">Windows: 2.00x</text>
   </g>
   <line class="divider" x1="28" y1="256" x2="932" y2="256"/>
   <!-- Row 3: Long UTF-8 Line Layout -->
@@ -232,28 +232,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d3" x="362" y="5" width="261" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b3" x="631" y="14">72.1 µs</text>
+    <rect class="bar d3" x="362" y="5" width="282" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b3" x="652" y="14">78.6 µs</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d3" x="362" y="21" width="348" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b3" x="718" y="30">96.2 µs</text>
+    <rect class="bar d3" x="362" y="21" width="333" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b3" x="703" y="30">92.7 µs</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d3" x="362" y="37" width="272" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b3" x="642" y="46">75.1 µs</text>
+    <rect class="bar d3" x="362" y="37" width="252" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b3" x="622" y="46">70.3 µs</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d3" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b3" x="755" y="62">106.4 µs</text>
+    <text class="val-cw b3" x="755" y="62">107.2 µs</text>
 
     <rect class="badge-win b3" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b3" x="873" y="24">Linux: 1.33x</text>
+    <text class="badge-label-win b3" x="873" y="24">Linux: 1.18x</text>
     <rect class="badge-win b3" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b3" x="873" y="54">Windows: 1.42x</text>
+    <text class="badge-label-win b3" x="873" y="54">Windows: 1.52x</text>
   </g>
   <line class="divider" x1="28" y1="338" x2="932" y2="338"/>
   <!-- Row 4: Multi-Core Buffer Search -->
@@ -263,28 +263,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d4" x="362" y="5" width="87" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b4" x="457" y="14">24.6 ms</text>
+    <rect class="bar d4" x="362" y="5" width="86" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b4" x="456" y="14">25.5 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d4" x="362" y="21" width="346" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b4" x="716" y="30">98.0 ms</text>
+    <rect class="bar d4" x="362" y="21" width="348" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b4" x="718" y="30">103.5 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d4" x="362" y="37" width="67" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b4" x="437" y="46">19.0 ms</text>
+    <rect class="bar d4" x="362" y="37" width="69" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b4" x="439" y="46">20.7 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d4" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b4" x="755" y="62">109.0 ms</text>
+    <text class="val-cw b4" x="755" y="62">114.5 ms</text>
 
     <rect class="badge-win b4" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b4" x="873" y="24">Linux: 3.98x</text>
+    <text class="badge-label-win b4" x="873" y="24">Linux: 4.06x</text>
     <rect class="badge-win b4" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b4" x="873" y="54">Windows: 5.75x</text>
+    <text class="badge-label-win b4" x="873" y="54">Windows: 5.54x</text>
   </g>
   <line class="divider" x1="28" y1="420" x2="932" y2="420"/>
   <!-- Row 5: Fuzzy File Finder -->
@@ -294,28 +294,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d5" x="362" y="5" width="190" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b5" x="560" y="14">7.1 ms</text>
+    <rect class="bar d5" x="362" y="5" width="175" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b5" x="545" y="14">7.2 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d5" x="362" y="21" width="286" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b5" x="656" y="30">10.6 ms</text>
+    <rect class="bar d5" x="362" y="21" width="251" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b5" x="621" y="30">10.3 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d5" x="362" y="37" width="246" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b5" x="616" y="46">9.1 ms</text>
+    <rect class="bar d5" x="362" y="37" width="219" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b5" x="589" y="46">9.0 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d5" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b5" x="755" y="62">14.3 ms</text>
+    <text class="val-cw b5" x="755" y="62">15.8 ms</text>
 
     <rect class="badge-win b5" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b5" x="873" y="24">Linux: 1.50x</text>
+    <text class="badge-label-win b5" x="873" y="24">Linux: 1.44x</text>
     <rect class="badge-win b5" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b5" x="873" y="54">Windows: 1.56x</text>
+    <text class="badge-label-win b5" x="873" y="54">Windows: 1.76x</text>
   </g>
   <line class="divider" x1="28" y1="502" x2="932" y2="502"/>
   <!-- Row 6: Side-by-Side Diff Alignment -->
@@ -325,28 +325,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d6" x="362" y="5" width="122" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b6" x="492" y="14">177.4 ms</text>
+    <rect class="bar d6" x="362" y="5" width="121" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b6" x="491" y="14">179.1 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d6" x="362" y="21" width="364" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b6" x="734" y="30">527.6 ms</text>
+    <rect class="bar d6" x="362" y="21" width="360" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b6" x="730" y="30">531.8 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
     <rect class="bar d6" x="362" y="37" width="79" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b6" x="449" y="46">114.5 ms</text>
+    <text class="val-rw b6" x="449" y="46">116.3 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d6" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b6" x="755" y="62">557.6 ms</text>
+    <text class="val-cw b6" x="755" y="62">568.0 ms</text>
 
     <rect class="badge-win b6" x="814" y="8" width="118" height="24" rx="12"/>
     <text class="badge-label-win b6" x="873" y="24">Linux: 2.97x</text>
     <rect class="badge-win b6" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b6" x="873" y="54">Windows: 4.87x</text>
+    <text class="badge-label-win b6" x="873" y="54">Windows: 4.88x</text>
   </g>
   <line class="divider" x1="28" y1="584" x2="932" y2="584"/>
   <!-- Row 7: Regex Search (Backtracking) -->
@@ -356,28 +356,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d7" x="362" y="5" width="133" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b7" x="503" y="14">1.6 ms</text>
+    <rect class="bar d7" x="362" y="5" width="194" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b7" x="564" y="14">2.4 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d7" x="362" y="21" width="188" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b7" x="558" y="30">2.3 ms</text>
+    <rect class="bar d7" x="362" y="21" width="187" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b7" x="557" y="30">2.3 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d7" x="362" y="37" width="169" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b7" x="539" y="46">2.1 ms</text>
+    <rect class="bar d7" x="362" y="37" width="214" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b7" x="584" y="46">2.7 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d7" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b7" x="755" y="62">4.7 ms</text>
+    <text class="val-cw b7" x="755" y="62">4.8 ms</text>
 
-    <rect class="badge-win b7" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b7" x="873" y="24">Linux: 1.41x</text>
+    <rect class="badge-neutral b7" x="814" y="8" width="118" height="24" rx="12"/>
+    <text class="badge-label-neutral b7" x="873" y="24">Linux: 0.96x</text>
     <rect class="badge-win b7" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b7" x="873" y="54">Windows: 2.27x</text>
+    <text class="badge-label-win b7" x="873" y="54">Windows: 1.80x</text>
   </g>
   <line class="divider" x1="28" y1="666" x2="932" y2="666"/>
   <!-- Row 8: Virtual Text Cursor Motion -->
@@ -387,26 +387,26 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d8" x="362" y="5" width="246" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b8" x="616" y="14">42.4 µs</text>
+    <rect class="bar d8" x="362" y="5" width="255" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b8" x="625" y="14">43.0 µs</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d8" x="362" y="21" width="356" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b8" x="726" y="30">61.5 µs</text>
+    <rect class="bar d8" x="362" y="21" width="385" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b8" x="755" y="30">64.9 µs</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d8" x="362" y="37" width="289" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b8" x="659" y="46">49.9 µs</text>
+    <rect class="bar d8" x="362" y="37" width="284" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b8" x="654" y="46">47.8 µs</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
-    <rect class="bar d8" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b8" x="755" y="62">66.4 µs</text>
+    <rect class="bar d8" x="362" y="53" width="378" height="11" rx="3" fill="url(#cWinBar)"/>
+    <text class="val-cw b8" x="748" y="62">63.7 µs</text>
 
     <rect class="badge-win b8" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b8" x="873" y="24">Linux: 1.45x</text>
+    <text class="badge-label-win b8" x="873" y="24">Linux: 1.51x</text>
     <rect class="badge-win b8" x="814" y="38" width="118" height="24" rx="12"/>
     <text class="badge-label-win b8" x="873" y="54">Windows: 1.33x</text>
   </g>
@@ -418,26 +418,26 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d9" x="362" y="5" width="213" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b9" x="583" y="14">7.3 ms</text>
+    <rect class="bar d9" x="362" y="5" width="231" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b9" x="601" y="14">8.2 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d9" x="362" y="21" width="156" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b9" x="526" y="30">5.3 ms</text>
+    <rect class="bar d9" x="362" y="21" width="152" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b9" x="522" y="30">5.4 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
     <rect class="bar d9" x="362" y="37" width="217" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b9" x="587" y="46">7.5 ms</text>
+    <text class="val-rw b9" x="587" y="46">7.7 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d9" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b9" x="755" y="62">13.2 ms</text>
+    <text class="val-cw b9" x="755" y="62">13.7 ms</text>
 
     <rect class="badge-neutral b9" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-neutral b9" x="873" y="24">Linux: 0.73x</text>
+    <text class="badge-label-neutral b9" x="873" y="24">Linux: 0.66x</text>
     <rect class="badge-win b9" x="814" y="38" width="118" height="24" rx="12"/>
     <text class="badge-label-win b9" x="873" y="54">Windows: 1.77x</text>
   </g>
@@ -449,13 +449,13 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d10" x="362" y="5" width="364" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b10" x="734" y="14">15.5 ms</text>
+    <rect class="bar d10" x="362" y="5" width="369" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b10" x="739" y="14">15.7 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d10" x="362" y="21" width="345" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b10" x="715" y="30">14.7 ms</text>
+    <rect class="bar d10" x="362" y="21" width="336" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b10" x="706" y="30">14.3 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
@@ -464,13 +464,13 @@
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
-    <rect class="bar d10" x="362" y="53" width="354" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b10" x="724" y="62">15.1 ms</text>
+    <rect class="bar d10" x="362" y="53" width="371" height="11" rx="3" fill="url(#cWinBar)"/>
+    <text class="val-cw b10" x="741" y="62">15.8 ms</text>
 
     <rect class="badge-neutral b10" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-neutral b10" x="873" y="24">Linux: 0.95x</text>
+    <text class="badge-label-neutral b10" x="873" y="24">Linux: 0.91x</text>
     <rect class="badge-neutral b10" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-neutral b10" x="873" y="54">Windows: 0.92x</text>
+    <text class="badge-label-neutral b10" x="873" y="54">Windows: 0.96x</text>
   </g>
   <line class="divider" x1="28" y1="912" x2="932" y2="912"/>
   <!-- Row 11: Autocommand Event Hooks -->
@@ -480,28 +480,28 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d11" x="362" y="5" width="171" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b11" x="541" y="14">52.4 ms</text>
+    <rect class="bar d11" x="362" y="5" width="174" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b11" x="544" y="14">52.1 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d11" x="362" y="21" width="280" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b11" x="650" y="30">85.7 ms</text>
+    <rect class="bar d11" x="362" y="21" width="288" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b11" x="658" y="30">86.1 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d11" x="362" y="37" width="220" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b11" x="590" y="46">67.4 ms</text>
+    <rect class="bar d11" x="362" y="37" width="233" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b11" x="603" y="46">69.5 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d11" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b11" x="755" y="62">118.0 ms</text>
+    <text class="val-cw b11" x="755" y="62">114.9 ms</text>
 
     <rect class="badge-win b11" x="814" y="8" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b11" x="873" y="24">Linux: 1.63x</text>
+    <text class="badge-label-win b11" x="873" y="24">Linux: 1.65x</text>
     <rect class="badge-win b11" x="814" y="38" width="118" height="24" rx="12"/>
-    <text class="badge-label-win b11" x="873" y="54">Windows: 1.75x</text>
+    <text class="badge-label-win b11" x="873" y="54">Windows: 1.65x</text>
   </g>
   <line class="divider" x1="28" y1="994" x2="932" y2="994"/>
   <!-- Row 12: Editor Option Updates -->
@@ -511,23 +511,23 @@
 
     <text class="row-tag" x="352" y="15">Nero / Linux</text>
     <rect class="track" x="362" y="5" width="385" height="11" rx="3"/>
-    <rect class="bar d12" x="362" y="5" width="199" height="11" rx="3" fill="url(#rustLinuxBar)"/>
-    <text class="val-rl b12" x="569" y="14">116.0 ms</text>
+    <rect class="bar d12" x="362" y="5" width="201" height="11" rx="3" fill="url(#rustLinuxBar)"/>
+    <text class="val-rl b12" x="571" y="14">116.0 ms</text>
 
     <text class="row-tag" x="352" y="31">Neovim / Linux</text>
     <rect class="track" x="362" y="21" width="385" height="11" rx="3"/>
-    <rect class="bar d12" x="362" y="21" width="237" height="11" rx="3" fill="url(#cLinuxBar)"/>
-    <text class="val-cl b12" x="607" y="30">138.0 ms</text>
+    <rect class="bar d12" x="362" y="21" width="239" height="11" rx="3" fill="url(#cLinuxBar)"/>
+    <text class="val-cl b12" x="609" y="30">138.0 ms</text>
 
     <text class="row-tag" x="352" y="47">Nero / Windows</text>
     <rect class="track" x="362" y="37" width="385" height="11" rx="3"/>
-    <rect class="bar d12" x="362" y="37" width="248" height="11" rx="3" fill="url(#rustWinBar)"/>
-    <text class="val-rw b12" x="618" y="46">144.0 ms</text>
+    <rect class="bar d12" x="362" y="37" width="246" height="11" rx="3" fill="url(#rustWinBar)"/>
+    <text class="val-rw b12" x="616" y="46">142.0 ms</text>
 
     <text class="row-tag" x="352" y="63">Neovim / Windows</text>
     <rect class="track" x="362" y="53" width="385" height="11" rx="3"/>
     <rect class="bar d12" x="362" y="53" width="385" height="11" rx="3" fill="url(#cWinBar)"/>
-    <text class="val-cw b12" x="755" y="62">224.0 ms</text>
+    <text class="val-cw b12" x="755" y="62">222.0 ms</text>
 
     <rect class="badge-win b12" x="814" y="8" width="118" height="24" rx="12"/>
     <text class="badge-label-win b12" x="873" y="24">Linux: 1.19x</text>

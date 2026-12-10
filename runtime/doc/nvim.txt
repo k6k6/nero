@@ -11,6 +11,8 @@ Nero is a pure-Rust port of Nvim (which is based on Vim by Bram Moolenaar),
 maintaining 100% compatibility with Nvim's editor, LuaJIT, Msgpack-RPC, and
 Vimscript features. See |vim-differences| for the complete reference.
 
+See |nvim-vision| for the goals of the upstream project.
+
 The executable is `nero`. Nvim API names, |$NVIM_APPNAME|, configuration
 directories, plugin package names, and help tags are retained for compatibility.
 API references to Nvim in this manual describe that shared interface.
@@ -109,5 +111,40 @@ the same Nvim configuration on all of your machines, by creating
 ~/AppData/Local/nvim/init.vim containing just this line: >vim
     source ~/.config/nvim/init.vim
 <
+
+==============================================================================
+Vision of Nvim                                                   *nvim-vision*
+
+Nvim is a refactor, and sometimes redactor, in the tradition of Vim (which
+itself derives from "Stevie"). It is not a rewrite but a continuation and
+extension of Vim. Many clones and derivatives exist, some very clever--but none
+are Vim.
+
+Nvim is for users who want the good parts of Vim, and more.
+
+GOALS
+
+Extensible. Usable. Vim.
+
+- Retain the character of Vim--fast, versatile, quasi-minimal.
+- Enable new contributors, remove barriers to entry.
+- Unblock plugin authors.
+- Deliver a first-class Lua interface, as an alternative to Vimscript.
+- Favor composability (long-term thinking) instead of new, incompatible
+  concepts (short-term thinking).
+- Leverage ongoing Vim development.
+- Optimize "out of the box", for new users but especially regular users.
+- Deliver a consistent cross-platform experience, targeting all
+  libuv-supported platforms.
+- In matters of taste/ambiguity, favor tradition/compatibility...
+- ...but prefer usability if the benefits are extreme.
+
+NON-GOALS
+
+- Support Vim9script
+- Turn Vim into an IDE
+- Limit third-party applications (such as IDEs!) built with Nvim
+- Deprecate Vimscript
+- Conform to POSIX vi
 
  vim:tw=78:ts=8:et:ft=help:norl:

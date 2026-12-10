@@ -582,7 +582,7 @@ fn parse_msgpack(channel: &std::rc::Rc<Channel>, read_buf: &mut &[u8]) {
                         request_id
                     );
                     let message = CStr::from_bytes_with_nul(message.as_bytes()).unwrap();
-                    chan_close_on_err(channel, message, LOGLVL_ERR);
+                    close_on_invalid_peer(channel, message, LOGLVL_ERR);
                     return;
                 };
                 frame.returned.set(true);
@@ -591,7 +591,7 @@ fn parse_msgpack(channel: &std::rc::Rc<Channel>, read_buf: &mut &[u8]) {
             }
             DecodedMessage::Request(request) => handle_request(channel, request),
             DecodedMessage::InvalidArguments => {
-                chan_close_on_err(
+                close_on_invalid_peer(
                     channel,
                     c"msgpack-rpc request args must be an array",
                     LOGLVL_ERR,
@@ -610,8 +610,21 @@ fn parse_msgpack(channel: &std::rc::Rc<Channel>, read_buf: &mut &[u8]) {
         Some(message)
     });
     if let Some(message) = error {
-        chan_close_on_err(channel, &message, LOGLVL_INF);
+        close_on_invalid_peer(channel, &message, LOGLVL_INF);
     }
+}
+
+fn close_on_invalid_peer(channel: &std::rc::Rc<Channel>, message: &CStr, loglevel: i32) {
+    if channel.id == screen_state().ui_client_channel_id.get() {
+        crate::ui_client::ui_client_set_error_exit(
+            1,
+            format!(
+                "Server sent invalid msgpack-rpc: {}",
+                message.to_string_lossy()
+            ),
+        );
+    }
+    chan_close_on_err(channel, message, loglevel);
 }
 
 fn handle_request(channel: &std::rc::Rc<Channel>, mut message: DecodedRequest) {

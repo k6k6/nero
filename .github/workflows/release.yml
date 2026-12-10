@@ -1,282 +1,174 @@
 name: release
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/releases/**'
+      - '.github/scripts/release-*'
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: 'Tag name for release'
-        required: false
-        default: nightly
+      publish_nightly:
+        description: 'Publish the nightly prerelease (default branch only; otherwise just rehearse)'
+        type: boolean
+        default: false
   push:
     tags:
-      - v[0-9]+.[0-9]+.[0-9]+
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
 
-# Build on the oldest supported images, so we have broader compatibility
 jobs:
   setup:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
-      appimage_tag: ${{ steps.build.outputs.appimage_tag }}
-    steps:
-      - if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name != 'nightly')
-        run: echo 'appimage_tag=latest' >> $GITHUB_OUTPUT
-        id: build_release
-      - if: github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name == 'nightly'
-        run: echo 'appimage_tag=nightly' >> $GITHUB_OUTPUT
-        id: build_nightly
-      - name: Export build information
-        id: build
-        env:
-          APPIMAGE_TAG: ${{ steps.build_release.outputs.appimage_tag || steps.build_nightly.outputs.appimage_tag }}
-        run: |
-          printf 'appimage_tag=%s\n' "$APPIMAGE_TAG" >> "$GITHUB_OUTPUT"
-
-  linux:
-    needs: setup
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ ubuntu-24.04, ubuntu-24.04-arm ]
-        include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    outputs:
-      version: ${{ steps.build.outputs.version }}
+      version: ${{ steps.metadata.outputs.version }}
+      api_level: ${{ steps.metadata.outputs.api_level }}
+      commit: ${{ steps.metadata.outputs.commit }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup
-      - run: sudo apt-get install -y zsync
-
-      - name: Build release archive and AppImage
+      - id: metadata
         env:
-          APPIMAGE_TAG: ${{ needs.setup.outputs.appimage_tag }}
-        run: cargo xtask dist
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: nero-appimage-${{ matrix.arch }}
-          path: |
-            target/release/nero-linux-${{ matrix.arch }}.appimage
-            target/release/nero-linux-${{ matrix.arch }}.appimage.zsync
-          retention-days: 1
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: nero-linux-${{ matrix.arch }}
-          path: |
-            target/release/nero-linux-${{ matrix.arch }}.tar.gz
-          retention-days: 1
-
-      - name: Export version
-        id: build
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NIGHTLY: ${{ inputs.publish_nightly }}
         run: |
-          printf 'version<<END\n' >> $GITHUB_OUTPUT
-          ./target/release/nero --version | head -n 3 >> $GITHUB_OUTPUT
-          printf 'END\n' >> $GITHUB_OUTPUT
+          version=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[] | select(.name == "nero") | .version')
+          api_level=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[] | select(.name == "nero") | .metadata.nvim.api_level')
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            [[ $GITHUB_REF_NAME == "v$version" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ $(git rev-parse "$GITHUB_REF^{commit}") == "$(git rev-parse HEAD)" ]]
+            git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
+          elif [[ $NIGHTLY == true ]]; then
+            [[ $GITHUB_REF == "refs/heads/$DEFAULT_BRANCH" ]]
+          fi
+          printf 'version=%s\napi_level=%s\ncommit=%s\n' "$version" "$api_level" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  macos:
+  build:
     needs: setup
     strategy:
       fail-fast: false
       matrix:
-        runner: [ macos-15-intel, macos-15 ]
         include:
-          - runner: macos-15-intel
-            arch: x86_64
-          - runner: macos-15
-            arch: arm64
+          - {runner: ubuntu-24.04, package: nero-linux-x86_64, arch: x64}
+          - {runner: ubuntu-24.04-arm, package: nero-linux-arm64, arch: arm64}
+          - {runner: macos-15-intel, package: nero-macos-x86_64, arch: x64}
+          - {runner: macos-15, package: nero-macos-arm64, arch: arm64}
+          - {runner: windows-2022, package: nero-win64, arch: x64}
+          - {runner: windows-11-arm, package: nero-win-arm64, arch: arm64}
     runs-on: ${{ matrix.runner }}
     env:
-      MACOSX_DEPLOYMENT_TARGET: 11.0
+      PACKAGE: ${{ matrix.package }}
+      PACKAGE_ARCH: ${{ matrix.arch }}
+      PACKAGE_VERSION: ${{ needs.setup.outputs.version }}
+      API_LEVEL: ${{ needs.setup.outputs.api_level }}
+      APPIMAGE_TAG: ${{ inputs.publish_nightly && 'nightly' || 'latest' }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ needs.setup.outputs.commit }}
+          fetch-depth: 0 # Preserve git-describe build metadata, including the annotated release tag.
           persist-credentials: false
       - uses: ./.github/actions/setup
-
-      - name: Build release archive
-        run: cargo xtask dist
-
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y zsync
+      - if: runner.os == 'Windows'
+        run: dotnet tool install --global wix --version 5.0.2
+      - run: cargo xtask dist
+      - name: Test the actual downloads outside the checkout
+        run: python .github/scripts/release-check.py
       - uses: actions/upload-artifact@v7
         with:
-          name: nero-macos-${{ matrix.arch }}
-          path: target/release/nero-macos-${{ matrix.arch }}.tar.gz
-          retention-days: 1
+          name: ${{ matrix.package }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+          retention-days: 7
 
-  windows:
-    needs: setup
-    strategy:
-      matrix:
-        include:
-          - runner: windows-2022
-            arch: x86_64
-            archive_name: nero-win64
-          - runner: windows-11-arm
-            arch: arm64
-            archive_name: nero-win-arm64
-    runs-on: ${{ matrix.runner }}
+  candidate:
+    needs: [setup, build]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
-      - uses: ./.github/actions/setup
-
-      - name: Install WiX
-        shell: pwsh
-        run: dotnet tool install --global wix --version 5.0.2
-
-      - name: Build release archive and MSI
-        shell: pwsh
-        run: cargo xtask dist
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
-          name: nero-win-${{ matrix.arch }}
-          path: |
-            target/release/${{ matrix.archive_name }}.zip
-            target/release/${{ matrix.archive_name }}.msi
-          retention-days: 1
+          pattern: nero-*
+          merge-multiple: true
+          path: candidate
+      - name: Verify the complete manifest and render the GitHub release notes
+        env:
+          RELEASE_VERSION: ${{ needs.setup.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.setup.outputs.commit }}
+          NIGHTLY: ${{ inputs.publish_nightly }}
+        working-directory: candidate
+        run: |
+          files=(nero-linux-{arm64,x86_64}.{tar.gz,appimage,appimage.zsync} nero-macos-{arm64,x86_64}.tar.gz nero-{win64,win-arm64}.{zip,msi})
+          for file in "${files[@]}"; do test -s "$file"; done
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 13 # 12 packages plus version.txt
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_COMMIT"
+          {
+            printf '```\n'; cat version.txt; printf '```\n\n## Release notes\n\n'
+            if [[ $NIGHTLY == true || $RELEASE_VERSION == *-* ]]; then
+              printf 'Development snapshot: [%s](%s/%s/commit/%s).\n' "$RELEASE_COMMIT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_COMMIT"
+            else
+              cat "../.github/releases/v$RELEASE_VERSION.md"
+            fi
+            printf '\n- [News](%s/runtime/doc/news.txt) (`:help news` in Nero)\n' "$base"
+            printf -- '- [Linux and Windows benchmarks](%s/README.md#performance)\n' "$base"
+            printf '\n## Install\n\n'
+            printf -- '- [Windows ZIP or MSI](%s/INSTALL.md#windows-x86_64--arm64)\n' "$base"
+            printf -- '- [macOS tarball](%s/INSTALL.md#macos-arm64--x86_64)\n' "$base"
+            printf -- '- [Linux tarball or AppImage](%s/INSTALL.md#linux-x86_64--arm64)\n' "$base"
+            printf '\nChoose the download for your architecture. Verify its SHA-256 digest against `SHA256SUMS` below.\n'
+          } > notes.md
+          rm version.txt
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-candidate
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    needs: [linux, macos, windows]
-    runs-on: ubuntu-latest
-    env:
-      GH_REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly)
+    needs: [setup, candidate]
+    runs-on: ubuntu-24.04
+    concurrency: release-publication
     permissions:
       contents: write
     steps:
-      # Must perform checkout first, since it deletes the target directory
-      # before running, and would therefore delete the downloaded artifacts
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
       - uses: actions/download-artifact@v8
-
-      - if: github.event_name == 'workflow_dispatch'
+        with:
+          name: release-candidate
+      - name: Publish the verified candidate
         env:
-          TAG_NAME: ${{ github.event.inputs.tag_name }}
-        run: echo "TAG_NAME=${TAG_NAME}" >> $GITHUB_ENV
-
-      - if: github.event_name == 'push'
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.setup.outputs.commit }}
         run: |
-          echo "TAG_NAME=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
-
-      - if: env.TAG_NAME == 'nightly'
-        run: |
-          (echo 'SUBJECT=Nero development (prerelease) build';
-           echo 'PRERELEASE=--prerelease') >> $GITHUB_ENV
-          gh release delete nightly --yes || true
-          git push https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY} :nightly || true
-
-      - if: env.TAG_NAME != 'nightly'
-        run: |
-          (echo 'SUBJECT=Nero release build';
-           echo 'PRERELEASE=') >> $GITHUB_ENV
-          gh release delete stable --yes || true
-          git push https://${GITHUB_ACTOR}:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY} :stable || true
-
-      - name: Publish release
-        env:
-          NVIM_VERSION: ${{ needs.linux.outputs.version }}
-          NVIM_COMMIT: ${{ github.sha }}
-          DEBUG: api
-        run: |
-          cat <<EOF > "$RUNNER_TEMP/notes.md"
-          \`\`\`
-          ${NVIM_VERSION}
-          \`\`\`
-
-          ## Release notes
-
-          - [Changelog](https://github.com/k6k6/nero/commit/${NVIM_COMMIT}) (fixes + features)
-          - [News](./runtime/doc/news.txt) (\`:help news\` in Nero)
-
-          ## Install
-
-          ### Windows
-
-          #### Zip
-
-          1. Download **nero-win64.zip** (or **nero-win-arm64.zip** for ARM)
-          2. Extract the zip
-          3. Run \`bin\\nero.exe\` in your terminal
-
-          #### MSI
-
-          1. Download **nero-win64.msi** (or **nero-win-arm64.msi** for ARM)
-          2. Run the MSI
-          3. Run \`nero.exe\` in your terminal
-
-          Note: On Windows "Server" you may need to [install \`vcruntime*.dll\`](https://neovim.io/doc/install/#windows).
-
-          ### macOS (x86_64)
-
-          1. Download **nero-macos-x86_64.tar.gz**
-          2. Run \`xattr -c ./nero-macos-x86_64.tar.gz\` (to avoid "unknown developer" warning)
-          3. Extract: \`tar xzvf nero-macos-x86_64.tar.gz\`
-          4. Run \`./nero-macos-x86_64/bin/nero\`
-
-          ### macOS (arm64)
-
-          1. Download **nero-macos-arm64.tar.gz**
-          2. Run \`xattr -c ./nero-macos-arm64.tar.gz\` (to avoid "unknown developer" warning)
-          3. Extract: \`tar xzvf nero-macos-arm64.tar.gz\`
-          4. Run \`./nero-macos-arm64/bin/nero\`
-
-          ### Linux (x86_64)
-
-          #### AppImage
-
-          1. Download **nero-linux-x86_64.appimage**
-          2. Run \`chmod u+x nero-linux-x86_64.appimage && ./nero-linux-x86_64.appimage\`
-             - If your system does not have FUSE you can [extract the appimage](https://github.com/AppImage/AppImageKit/wiki/FUSE#type-2-appimage):
-               \`\`\`bash
-               ./nero-linux-x86_64.appimage --appimage-extract
-               ./squashfs-root/usr/bin/nero
-               \`\`\`
-
-          #### Tarball
-
-          1. Download **nero-linux-x86_64.tar.gz**
-          2. Extract: \`tar xzvf nero-linux-x86_64.tar.gz\`
-          3. Run \`./nero-linux-x86_64/bin/nero\`
-
-          ### Linux (arm64)
-
-          #### AppImage
-
-          1. Download **nero-linux-arm64.appimage**
-          2. Run \`chmod u+x nero-linux-arm64.appimage && ./nero-linux-arm64.appimage\`
-             - If your system does not have FUSE you can [extract the appimage](https://github.com/AppImage/AppImageKit/wiki/FUSE#type-2-appimage):
-               \`\`\`bash
-               ./nero-linux-arm64.appimage --appimage-extract
-               ./squashfs-root/usr/bin/nero
-               \`\`\`
-
-          #### Tarball
-
-          1. Download **nero-linux-arm64.tar.gz**
-          2. Extract: \`tar xzvf nero-linux-arm64.tar.gz\`
-          3. Run \`./nero-linux-arm64/bin/nero\`
-
-          ### Other
-
-          - Install by [package manager](https://github.com/k6k6/nero/blob/master/INSTALL.md)
-          EOF
-          if [ "$TAG_NAME" != "nightly" ]; then
-            gh release create stable $PRERELEASE --notes-file "$RUNNER_TEMP/notes.md" --title "$SUBJECT" --target $GITHUB_SHA nero-macos-x86_64/* nero-macos-arm64/* nero-linux-x86_64/* nero-linux-arm64/* nero-appimage-x86_64/* nero-appimage-arm64/* nero-win-x86_64/* nero-win-arm64/*
+          sha256sum --strict -c SHA256SUMS
+          files=(nero-* SHA256SUMS)
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "Nero $GITHUB_REF_NAME" --notes-file notes.md "${files[@]}"
+            alias=stable
+            title='Nero release build'
+            flags=(--latest=false)
+          else
+            alias=nightly
+            title='Nero development (prerelease) build'
+            flags=(--prerelease --latest=false)
           fi
-          gh release create $TAG_NAME $PRERELEASE --notes-file "$RUNNER_TEMP/notes.md" --title "$SUBJECT" --target $GITHUB_SHA nero-macos-x86_64/* nero-macos-arm64/* nero-linux-x86_64/* nero-linux-arm64/* nero-appimage-x86_64/* nero-appimage-arm64/* nero-win-x86_64/* nero-win-arm64/*
+          # Only replace the moving alias, and only after the canonical release succeeded.
+          id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$alias\") | .id")
+          if [[ -n $id ]]; then gh api --method DELETE "repos/$GH_REPO/releases/$id"; fi
+          ref=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$alias" --jq ".[] | select(.ref == \"refs/tags/$alias\") | .ref")
+          if [[ -n $ref ]]; then gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$alias"; fi
+          gh release create "$alias" --target "$RELEASE_COMMIT" "${flags[@]}" --title "$title" --notes-file notes.md "${files[@]}"

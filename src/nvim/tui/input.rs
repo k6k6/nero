@@ -251,6 +251,7 @@ pub fn tinput_stop(input: &mut TermInput) {
 }
 
 pub fn tinput_done_event() {
+    crate::ui_client::ui_client_stop(0);
     os_exit(1);
 }
 

@@ -1801,8 +1801,9 @@ pub fn nvim_load_context(dict: Dict) -> Result<Object, Error> {
     Ok(nil_obj())
 }
 
-/// Gets the current mode. |mode()|
-/// "blocking" is true if Nvim is waiting for input.
+/// Gets the current |mode()|. "blocking" is true if Nvim is waiting for input.
+///
+/// @see |state()|
 ///
 /// @returns Dict { "mode": String, "blocking": Boolean }
 // DLLEXPORT DictAs(get_mode) nvim_get_mode(Arena *arena) FUNC_API_SINCE(2) FUNC_API_FAST;

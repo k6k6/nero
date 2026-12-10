@@ -623,6 +623,47 @@ fn install_prefix(root: &Path, profile_dir: &Path, build_dir: &Path, prefix: &Pa
     }
 }
 
+fn stage_dist_licenses(root: &Path, stage: &Path) -> std::io::Result<()> {
+    let dest = stage.join("share/licenses/nero");
+    for path in [
+        "LICENSE.txt",
+        "src/lpeg/LICENSE",
+        "src/mpack/LICENSE-MIT",
+        "src/nvim/vterm/LICENSE",
+        "src/xdiff/COPYING",
+        "src/xtask/UNICODE-LICENSE.txt",
+    ] {
+        let out = dest.join(path);
+        fs::create_dir_all(out.parent().unwrap())?;
+        fs::copy(root.join(path), out)?;
+    }
+
+    // Externally supplied dependencies may not have a bundled source tree.
+    let sources = default_deps_prefix(root).join("../build/src");
+    if sources.is_dir() {
+        for component in fs::read_dir(sources)? {
+            let component = component?;
+            if !component.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(component.path())? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if entry.file_type()?.is_file()
+                    && ["LICENSE", "COPYING", "COPYRIGHT", "NOTICE"]
+                        .iter()
+                        .any(|prefix| name.to_string_lossy().starts_with(prefix))
+                {
+                    let dir = dest.join(component.file_name());
+                    fs::create_dir_all(&dir)?;
+                    fs::copy(entry.path(), dir.join(name))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn create_symlink_or_junction(src: &Path, dst: &Path) {
     if dst.exists() || dst.symlink_metadata().is_ok() {
         if dst.is_dir() {
@@ -1420,6 +1461,36 @@ fn run_startup_benchmark(root: &Path, nvim_bin: &Path) {
     );
 }
 
+fn appimage_update_info(repository: &str, tag: &str, appimage: &str) -> Option<String> {
+    let (owner, name) = repository.split_once('/')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    };
+    if !valid(owner) || !valid(name) {
+        return None;
+    }
+    Some(format!(
+        "gh-releases-zsync|{owner}|{name}|{tag}|{appimage}.zsync"
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn appimage_update_info_uses_the_packaging_repository() {
+    assert_eq!(
+        appimage_update_info("k6k6/nero", "latest", "nero-linux-x86_64.appimage").as_deref(),
+        Some("gh-releases-zsync|k6k6|nero|latest|nero-linux-x86_64.appimage.zsync")
+    );
+    assert_eq!(
+        appimage_update_info("example/example-editor", "nightly", "editor.appimage").as_deref(),
+        Some("gh-releases-zsync|example|example-editor|nightly|editor.appimage.zsync")
+    );
+    assert!(appimage_update_info("not/a/repository", "latest", "nero.appimage").is_none());
+}
+
 fn main() -> ExitCode {
     let root = repo_root();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1621,6 +1692,7 @@ fn main() -> ExitCode {
             }
             let tmp_build = out_dir.join("_stage_build");
             install_prefix(&root, &profile_dir, &tmp_build, &stage_root);
+            stage_dist_licenses(&root, &stage_root).expect("stage distribution licenses");
             let _ = fs::remove_dir_all(&tmp_build);
 
             if cfg!(target_os = "windows") {
@@ -1826,9 +1898,14 @@ fn main() -> ExitCode {
                     if let Ok(tag) = env::var("APPIMAGE_TAG")
                         && !tag.is_empty()
                     {
-                        let update_info = format!(
-                            "gh-releases-zsync|freddiehaddad|nero|{tag}|{appimage_name}.zsync"
-                        );
+                        let repository = env::var("GITHUB_REPOSITORY")
+                            .unwrap_or_else(|_| "k6k6/nero".to_owned());
+                        let Some(update_info) =
+                            appimage_update_info(&repository, &tag, &appimage_name)
+                        else {
+                            eprintln!("GITHUB_REPOSITORY must be a GitHub owner/name");
+                            return ExitCode::FAILURE;
+                        };
                         ld_cmd.env("UPDATE_INFORMATION", &update_info);
                         ld_cmd.env("LDAI_UPDATE_INFORMATION", &update_info);
                     }

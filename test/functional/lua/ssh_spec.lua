@@ -299,8 +299,8 @@ describe('remote-ssh', function()
     }, progress)
     local msg = 'Connect to ssh://user@test-server\n'
       .. '- Installs Nero (if needed) to ~/.local/share/nvim-remote/\n'
-    local choices = n.exec_lua('return vim.version().prerelease') and '&Yes\n&Update Nero\n&No'
-      or '&Yes\n&No'
+    local prerelease = n.exec_lua('return vim.version().prerelease ~= nil')
+    local choices = prerelease and '&Yes\n&Update Nero\n&No' or '&Yes\n&No'
     eq({ { msg, choices, 1, 'Question' } }, n.exec_lua('return _G.confirm_log'))
     t.matches('Connected to ssh://user@test%-server', t.read_file(logfile))
     local tunnel_args = t.read_file(fake_dir .. '/tunnel.args')

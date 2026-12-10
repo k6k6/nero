@@ -568,7 +568,7 @@ fn next_type(
             && tok.r#type == MpackTokenType::MpackTokenBin)
         || (expected == MpackTokenType::MpackTokenSint
             && tok.r#type == MpackTokenType::MpackTokenUint);
-    if result != 0 || !valid_type {
+    if result != 0 || tok.length > i32::MAX as u32 || !valid_type {
         p.state = -1;
         return false;
     }
@@ -602,7 +602,10 @@ pub fn unpacker_parse_redraw(p: &mut Unpacker, read_buf: &mut &[u8]) -> bool {
             return false;
         }
         let str_len = tok.length as usize;
-        if str_len > buf.len() {
+        if str_len > 100 {
+            p.state = -1;
+            return false;
+        } else if str_len > buf.len() {
             return false;
         }
 
@@ -668,11 +671,18 @@ pub fn unpacker_parse_redraw(p: &mut Unpacker, read_buf: &mut &[u8]) -> bool {
                 return false;
             }
             let cellsize = tok.length as usize;
-            if cellsize > buf.len() {
+            if cellsize >= crate::api::ui::MAX_SCHAR_SIZE {
+                p.state = -1;
+                return false;
+            } else if cellsize > buf.len() {
                 return false;
             }
 
             let cell_bytes = &buf[..cellsize];
+            if cell_bytes.first() == Some(&0xff) || cell_bytes.contains(&0) {
+                p.state = -1;
+                return false;
+            }
             buf = &buf[cellsize..];
 
             if cellarrsize >= 2 {

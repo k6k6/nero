@@ -948,18 +948,8 @@ fn terminfo_disable(tui: &mut TUIData) {
     flush_buf(tui, FlushBufFinish::FlushBufFinal);
 }
 
-fn terminfo_stop(tui: &mut TUIData) {
-    if screen_state().ui_client_exit_status.get() == 0
-        && screen_state().ui_client_error_exit.get() > 0
-    {
-        screen_state()
-            .ui_client_exit_status
-            .set(screen_state().ui_client_error_exit.get());
-    }
-
-    if screen_state().ui_client_exit_status.get()
-        == screen_state().ui_client_error_exit.get().max(0)
-    {
+fn terminfo_stop(tui: &mut TUIData, keep_altscreen: bool) {
+    if !keep_altscreen {
         cursor_goto(tui, tui.height - 1, 0);
         terminfo_out(tui, K_TERM_EXIT_CA_MODE);
     }
@@ -989,7 +979,7 @@ fn tui_terminal_after_startup(tui: &mut TUIData) {
     flush_buf(tui, FlushBufFinish::FlushBufFinal);
 }
 
-pub fn tui_stop() {
+pub fn tui_stop(keep_altscreen: bool) {
     let bail = crate::ui_client::with_tui_mut(|tui| {
         if tui.sync_out.is_closing() {
             if min_log_level() <= LOGLVL_ERR {
@@ -1049,7 +1039,7 @@ pub fn tui_stop() {
         }
         tui.stopped.set(true);
 
-        tui_terminal_stop(tui);
+        tui_terminal_stop(tui, keep_altscreen);
         stream_set_blocking(tui.input.in_fd, true);
         tinput_destroy(&mut tui.input);
         if let Some(watcher) = tui.winch_handle.take() {
@@ -1064,9 +1054,9 @@ fn tui_stop_cb(tui: &mut TUIData) {
     tui.stopped.set(true);
 }
 
-fn tui_terminal_stop(tui: &mut TUIData) {
+fn tui_terminal_stop(tui: &mut TUIData, keep_altscreen: bool) {
     tinput_stop(&mut tui.input);
-    terminfo_stop(tui);
+    terminfo_stop(tui, keep_altscreen);
 }
 
 pub fn tui_is_stopped(tui: &TUIData) -> bool {
@@ -2094,7 +2084,7 @@ pub fn tui_suspend(tui: &mut TUIData) {
 #[cfg(unix)]
 fn tui_suspend_cb(tui: &mut TUIData) {
     let in_fd = tui.input.in_fd;
-    tui_terminal_stop(tui);
+    tui_terminal_stop(tui, false);
     stream_set_blocking(in_fd, true);
 
     os_suspend_process();

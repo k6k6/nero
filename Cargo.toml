@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "nero"
-version = "0.13.0-dev"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.88"
 

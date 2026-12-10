@@ -5952,8 +5952,7 @@ fn ins_compl_next(allow_get_expansion: bool, count: i32, insert_match: bool) -> 
                     .is_some_and(meta_at_original_text);
             ins_compl_insert(compl_preinsert || preinsert_longest, preinsert_longest);
         } else {
-            debug_assert!(!INSEXPAND.with(|s| s.compl_leader.get()).data.is_null());
-            let lead_str = INSEXPAND.with(|s| s.compl_leader.get());
+            let lead_str = ins_compl_leader_str();
             let lead_b = lead_str.as_bytes();
             let skip = (get_compl_len().max(0) as usize).min(lead_b.len());
             ins_compl_insert_bytes(&lead_b[skip..], -1);

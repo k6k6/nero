@@ -50,7 +50,7 @@ struct UiClientState {
     tui_width: std::cell::Cell<i32>,
     tui_height: std::cell::Cell<i32>,
     tui_rgb: std::cell::Cell<bool>,
-    detached_addr: std::cell::RefCell<Option<std::ffi::CString>>,
+    exit_msg: std::cell::RefCell<Option<String>>,
     restart_args: crate::api::private::validate::CloneCell<Array>,
     restart_pending: std::cell::Cell<bool>,
     restart_args_after_crash_exit: crate::api::private::validate::CloneCell<Array>,
@@ -65,7 +65,7 @@ impl UiClientState {
             tui_width: std::cell::Cell::new(0),
             tui_height: std::cell::Cell::new(0),
             tui_rgb: std::cell::Cell::new(false),
-            detached_addr: std::cell::RefCell::new(None),
+            exit_msg: std::cell::RefCell::new(None),
             restart_args: crate::api::private::validate::CloneCell::new(ARRAY_INIT),
             restart_pending: std::cell::Cell::new(false),
             restart_args_after_crash_exit: crate::api::private::validate::CloneCell::new(
@@ -317,17 +317,19 @@ pub fn ui_client_run(server_addr: Option<&CStr>) -> ! {
     }
 }
 
-pub fn ui_client_stop() {
+pub fn ui_client_stop(status: i32) -> i32 {
     screen_state().ui_client_attached.set(false);
     if !with_tui(tui_is_stopped) {
-        tui_stop();
+        // Keep a crashed server's stderr visible on the alternate screen.
+        tui_stop(status != 0 && status != screen_state().ui_client_error_exit.get().max(0));
     }
-    if let Some(addr) = UIC_STATE.with(|s| s.detached_addr.borrow_mut().take()) {
-        let addr_lossy = addr.to_string_lossy();
-        eprintln!(
-            "Detached from: {addr_lossy}\nTo reattach run :connect or {} +\"connect <address>\"",
-            crate::branding::EXECUTABLE_NAME,
-        );
+    if let Some(message) = UIC_STATE.with(|s| s.exit_msg.borrow_mut().take()) {
+        eprintln!("{message}");
+    }
+    if status != 0 {
+        status
+    } else {
+        screen_state().ui_client_error_exit.get().max(0)
     }
 }
 
@@ -517,18 +519,17 @@ pub fn channel_connect_event(server_addr: std::ffi::CString) {
             &server_addr,
             err_cstr,
         );
-        ui_client_stop(); // Leave the alternate screen, so the message is visible.
+        ui_client_stop(0); // Leave the alternate screen and print the detach hint.
         eprintln!(
             "Cannot connect to server {}: {}",
             server_addr.to_string_lossy(),
             err_cstr.to_string_lossy()
         );
         drop(server_addr);
-        screen_state().ui_client_exit_status.set(1);
         os_exit(1);
     }
 
-    UIC_STATE.with(|s| *s.detached_addr.borrow_mut() = None); // Attached to the new server instead.
+    UIC_STATE.with(|s| *s.exit_msg.borrow_mut() = None);
     screen_state().ui_client_channel_id.set(chan);
     set_chan_addr(&server_addr);
     let term = UIC_TUI_TERM.with(|t| t.borrow().clone());
@@ -622,9 +623,7 @@ pub fn ui_client_attach_to_restarted_server(error_restart: bool) {
                 argv.push(CString::default());
             }
         }
-        let id = ui_client_start_server(first_arg.as_cstr(), &argv);
-        screen_state().ui_client_error_exit.set(-1);
-        id
+        ui_client_start_server(first_arg.as_cstr(), &argv)
     } else {
         let first_arg_cstr = first_arg.as_cstr();
         let is_tcp = socket_address_tcp_host_end(first_arg_cstr.to_bytes()).is_some();
@@ -654,6 +653,8 @@ pub fn ui_client_attach_to_restarted_server(error_restart: bool) {
     };
 
     screen_state().ui_client_channel_id.set(chan_id);
+    screen_state().ui_client_error_exit.set(-1);
+    UIC_STATE.with(|s| *s.exit_msg.borrow_mut() = None);
     let term = UIC_TUI_TERM.with(|t| t.borrow().clone());
     ui_client_attach(
         UIC_STATE.with(|s| s.tui_width.get()),
@@ -675,6 +676,11 @@ pub fn ui_client_attach_to_restarted_server(error_restart: bool) {
     cleanup();
 }
 
+pub fn ui_client_set_error_exit(status: i32, message: String) {
+    screen_state().ui_client_error_exit.set(status);
+    UIC_STATE.with(|s| *s.exit_msg.borrow_mut() = Some(message));
+}
+
 pub fn ui_client_event_error_exit(args: Array) {
     let [Object::Integer(status), ..] = args.as_slice() else {
         logmsg!(
@@ -688,20 +694,26 @@ pub fn ui_client_event_error_exit(args: Array) {
         return;
     };
     screen_state().ui_client_error_exit.set(*status as i32);
-    let detached_addr = args
+    let message = args
         .as_slice()
         .get(1)
         .and_then(Object::as_string)
         .filter(|value| value.size > 0)
-        .map(|value| value.to_cstring());
-    UIC_STATE.with(|s| *s.detached_addr.borrow_mut() = detached_addr);
+        .map(|value| {
+            format!(
+                "Detached from: {}\nTo reattach run :connect or {} +\"connect <address>\"",
+                value.as_cstr().to_string_lossy(),
+                crate::branding::EXECUTABLE_NAME,
+            )
+        });
+    UIC_STATE.with(|s| *s.exit_msg.borrow_mut() = message);
 }
 
 pub fn ui_client_free_all_mem() {
     let tui = UIC_STATE.with(|s| s.tui.borrow_mut().take());
     tui_free_all_mem(tui);
     UIC_STATE.with(|s| {
-        *s.detached_addr.borrow_mut() = None;
+        *s.exit_msg.borrow_mut() = None;
         let _ = std::mem::take(&mut *s.grid_line_buf_char.borrow_mut());
         let _ = std::mem::take(&mut *s.grid_line_buf_attr.borrow_mut());
     });

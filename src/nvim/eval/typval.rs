@@ -2905,7 +2905,7 @@ fn item_compare(si1: &ListSortItem, si2: &ListSortItem, keep_zero: bool, info: &
             -1
         };
         if res == 0 && !keep_zero {
-            res = if si1.idx > si2.idx { 1 } else { -1 };
+            res = si1.idx.cmp(&si2.idx) as i32;
         }
         return res;
     }
@@ -2929,7 +2929,7 @@ fn item_compare(si1: &ListSortItem, si2: &ListSortItem, keep_zero: bool, info: &
             crate::math::float_sort_order(v1, v2) as i32
         };
         if res == 0 && !keep_zero {
-            res = if si1.idx > si2.idx { 1 } else { -1 };
+            res = si1.idx.cmp(&si2.idx) as i32;
         }
         return res;
     }
@@ -2946,7 +2946,7 @@ fn item_compare(si1: &ListSortItem, si2: &ListSortItem, keep_zero: bool, info: &
             -1
         };
         if res == 0 && !keep_zero {
-            res = if si1.idx > si2.idx { 1 } else { -1 };
+            res = si1.idx.cmp(&si2.idx) as i32;
         }
         return res;
     }
@@ -2992,7 +2992,7 @@ fn item_compare(si1: &ListSortItem, si2: &ListSortItem, keep_zero: bool, info: &
     }
 
     if res == 0 && !keep_zero {
-        res = if si1.idx > si2.idx { 1 } else { -1 };
+        res = si1.idx.cmp(&si2.idx) as i32;
     }
     res
 }
@@ -3053,7 +3053,7 @@ fn item_compare2(
     tv_clear(&mut rettv);
 
     if res == 0 && !keep_zero {
-        res = if si1.idx > si2.idx { 1 } else { -1 };
+        res = si1.idx.cmp(&si2.idx) as i32;
     }
 
     res
@@ -6356,6 +6356,65 @@ mod tests {
             tv_heap.string_cstr().unwrap().to_bytes_with_nul(),
             b"1234567890123456789012\0"
         );
+    }
+
+    #[test]
+    fn sort_comparators_keep_equal_indices_equal() {
+        let _editor = crate::main_init::test_editor();
+        let mut value = tv_initial_value();
+        let list = tv_list_alloc_ret(&mut value, 1);
+        tv_list_append_number(&list, 42);
+        let mut first = ListSortItem {
+            item: list.first_opt().unwrap(),
+            idx: 0,
+            key: ListSortKey::Int(42),
+        };
+        let mut second = ListSortItem {
+            item: first.item.clone(),
+            idx: 1,
+            key: first.key,
+        };
+        for mode in ["", "i", "l", "n", "N", "f"] {
+            let mut info = Sortinfo::new();
+            info.item_compare_ic = mode == "i";
+            info.item_compare_lc = mode == "l";
+            info.item_compare_numeric = mode == "n";
+            info.item_compare_numbers = mode == "N";
+            info.item_compare_float = mode == "f";
+            first.item.tv_mut().value = if mode == "N" {
+                TvValue::Number(42)
+            } else if mode == "f" {
+                TvValue::Float(42.0)
+            } else {
+                TvValue::from_cstr(c"42")
+            };
+            for cached in [false, true] {
+                info.item_compare_keys_ready = cached;
+                first.key = if mode == "N" {
+                    ListSortKey::Int(42)
+                } else {
+                    ListSortKey::Float(42.0)
+                };
+                second.key = first.key;
+                assert_eq!(item_compare(&first, &first, false, &info), 0, "{mode}");
+                assert_eq!(item_compare(&first, &second, false, &info), -1, "{mode}");
+                assert_eq!(item_compare(&second, &first, false, &info), 1, "{mode}");
+                assert_eq!(item_compare(&first, &second, true, &info), 0, "{mode}");
+            }
+        }
+
+        crate::ex_docmd::do_cmdline_cmd(b"func SyncCompare(a, b)\nreturn 0\nendfunc");
+        let mut info = Sortinfo {
+            item_compare_func: Some(c"SyncCompare".to_owned()),
+            ..Sortinfo::new()
+        };
+        assert_eq!(item_compare2(&first, &first, false, &mut info), 0);
+        assert_eq!(item_compare2(&first, &second, false, &mut info), -1);
+        assert_eq!(item_compare2(&second, &first, false, &mut info), 1);
+        assert_eq!(item_compare2(&first, &second, true, &mut info), 0);
+        assert!(!info.item_compare_func_err);
+        crate::ex_docmd::do_cmdline_cmd(b"delfunc SyncCompare");
+        tv_clear(&mut value);
     }
 
     #[test]

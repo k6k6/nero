@@ -855,10 +855,7 @@ pub fn os_exit(mut r: i32) -> ! {
     signal_reject_deadly();
 
     if screen_state().ui_client_channel_id.get() != 0 {
-        ui_client_stop();
-        if r == 0 {
-            r = screen_state().ui_client_exit_status.get();
-        }
+        r = ui_client_stop(r);
     } else {
         ui_flush();
     }
@@ -1054,7 +1051,7 @@ pub fn preserve_exit(errmsg: Option<&CStr>) -> ! {
     signal_reject_deadly();
 
     if screen_state().ui_client_channel_id.get() != 0 {
-        ui_client_stop();
+        ui_client_stop(0);
     }
     let stderr = log_get_stderr();
     if let Some(errmsg) = errmsg

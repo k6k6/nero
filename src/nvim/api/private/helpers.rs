@@ -3075,7 +3075,7 @@ static API_FUNCTIONS: [ApiFunctionMeta; 263] = [
             ("Integer", "start", false),
             ("Integer", "end", false),
             ("Boolean", "strict_indexing", false),
-            ("ArrayOf(String)", "replacement", false),
+            ("Object", "lines", false),
         ],
     ),
     api_fn(

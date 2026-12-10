@@ -124,7 +124,6 @@ pub struct ScreenGlobalState {
     pub ui_refresh_cmdheight: std::cell::Cell<bool>,
     pub ui_client_channel_id: std::cell::Cell<u64>,
     pub ui_client_error_exit: std::cell::Cell<i32>,
-    pub ui_client_exit_status: std::cell::Cell<i32>,
     pub ui_client_attached: std::cell::Cell<bool>,
     pub ui_client_forward_stdin: std::cell::Cell<bool>,
 }
@@ -188,7 +187,6 @@ impl ScreenGlobalState {
             ui_refresh_cmdheight: std::cell::Cell::new(true),
             ui_client_channel_id: std::cell::Cell::new(0),
             ui_client_error_exit: std::cell::Cell::new(-1),
-            ui_client_exit_status: std::cell::Cell::new(0),
             ui_client_attached: std::cell::Cell::new(false),
             ui_client_forward_stdin: std::cell::Cell::new(false),
         }

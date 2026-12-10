@@ -92,8 +92,8 @@ state of your PR: this just adds noise.
 
 ### PR description
 
-For bugfixes, your PR title should be essentially the same as (1) the
-"Problem" statement and (2) the test-case name.
+For bugfixes, your PR title should be essentially the same as the opening
+sentence of the "Problem" statement (and, often, the test-case).
 
 ### Commit messages
 

@@ -543,7 +543,6 @@ pub fn exit_event(status: i32) {
     }
     if !exc_state().exiting.get() {
         if screen_state().ui_client_channel_id.get() != 0 {
-            screen_state().ui_client_exit_status.set(status);
             os_exit(status);
         } else {
             debug_assert_eq!(status, 0);
