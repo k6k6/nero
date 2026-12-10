@@ -55,7 +55,7 @@ use crate::option_vars::*;
 use crate::optionstr::Optset;
 use crate::os::env::{
     ExpandCtx, expand_env, expand_env_save, home_replace, home_replace_save, os_setenv,
-    vim_env_iter, vim_env_iter_rev, vim_get_prefix_from_exepath, vim_getenv,
+    vim_env_iter, vim_get_prefix_from_exepath, vim_getenv,
 };
 #[cfg(windows)]
 use crate::os::fs::O_BINARY;
@@ -2050,25 +2050,18 @@ fn compute_double_env_sep_len(
     if val_bytes.is_empty() {
         return 0;
     }
-    let mut ret: usize = 0;
-    let mut iter = None;
-    loop {
-        let mut dir: &[u8] = &[];
-        iter = vim_env_iter(ENV_SEPCHAR, val_bytes, iter, &mut dir);
-        if !dir.is_empty() {
+    vim_env_iter(ENV_SEPCHAR, val_bytes)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| {
             let has_trailing_sep = after_pathsep(dir);
-            ret += (dir.len()
+            (dir.len()
                 + dir.iter().filter(|&&b| b == b',').count()
                 + common_suf_len
                 + usize::from(!has_trailing_sep))
                 * 2
-                + single_suf_len;
-        }
-        if iter.is_none() {
-            break;
-        }
-    }
-    ret
+                + single_suf_len
+        })
+        .sum()
 }
 
 fn add_env_sep_dirs(
@@ -2084,35 +2077,29 @@ fn add_env_sep_dirs(
     if val_bytes.is_empty() {
         return;
     }
-    let mut iter = None;
     let appname = get_appname(false);
     let appname_bytes = appname.to_bytes();
-    loop {
-        let mut dir: &[u8] = &[];
-        iter = if forward {
-            vim_env_iter(ENV_SEPCHAR, val_bytes, iter, &mut dir)
-        } else {
-            vim_env_iter_rev(ENV_SEPCHAR, val_bytes, iter, &mut dir)
-        };
-        if !dir.is_empty() {
-            strcpy_comma_escaped(dest, dir);
-            if !dest.last().is_some_and(|&b| vim_ispathsep(b as i32)) {
-                dest.push(PATHSEP);
-            }
-            dest.extend_from_slice(appname_bytes);
-            if let Some(s1) = suf1 {
-                dest.push(PATHSEP);
-                dest.extend_from_slice(&s1.to_bytes()[..len1]);
-                if let Some(s2) = suf2 {
-                    dest.push(PATHSEP);
-                    dest.extend_from_slice(&s2.to_bytes()[..len2]);
-                }
-            }
-            dest.push(b',');
+    let mut append_dir = |dir: &[u8]| {
+        strcpy_comma_escaped(dest, dir);
+        if !dest.last().is_some_and(|&b| vim_ispathsep(b as i32)) {
+            dest.push(PATHSEP);
         }
-        if iter.is_none() {
-            break;
+        dest.extend_from_slice(appname_bytes);
+        if let Some(s1) = suf1 {
+            dest.push(PATHSEP);
+            dest.extend_from_slice(&s1.to_bytes()[..len1]);
+            if let Some(s2) = suf2 {
+                dest.push(PATHSEP);
+                dest.extend_from_slice(&s2.to_bytes()[..len2]);
+            }
         }
+        dest.push(b',');
+    };
+    let dirs = vim_env_iter(ENV_SEPCHAR, val_bytes).filter(|dir| !dir.is_empty());
+    if forward {
+        dirs.for_each(&mut append_dir);
+    } else {
+        dirs.rev().for_each(&mut append_dir);
     }
 }
 

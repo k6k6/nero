@@ -150,6 +150,38 @@ describe('quickfix', function()
     command('grep foo ' .. file)
   end)
 
+  it('buffer can be changed in its FileType and BufReadPost autocommands', function()
+    source([[
+      call setqflist([{'filename': 'a.txt', 'lnum': 1, 'text': 'one'},
+            \ {'filename': 'b.txt', 'lnum': 2, 'text': 'two'}])
+      func Change()
+        setlocal modifiable
+        exe g:cmd
+        let g:result = {'lines': getline(1, '$'), 'ff': &l:ff, 'fenc': &l:fenc}
+        setlocal nomodifiable
+      endfunc
+    ]])
+    local function change(event, cmd)
+      api.nvim_set_var('cmd', cmd)
+      command('autocmd ' .. event .. ' ++once call Change()')
+      command('copen')
+      command('cclose')
+      return api.nvim_get_var('result')
+    end
+    -- The example in ":help quickfix-window".
+    local number = [[g/^/s//\=line(".") .. " "/]]
+    local numbered = { '1 a.txt|1| one', '2 b.txt|2| two' }
+    eq(numbered, change('FileType qf', number).lines)
+    eq(numbered, change('BufReadPost quickfix', number).lines)
+    eq({ 'b.txt|2| two' }, change('BufReadPost quickfix', 'normal! dd').lines)
+    -- Reindenting leaves these lines unchanged.
+    eq({ 'a.txt|1| one', 'b.txt|2| two' }, change('BufReadPost quickfix', 'normal! ==').lines)
+    eq({ 'zztxt|1| one', 'b.txt|2| two' }, change('BufReadPost quickfix', 'normal! Rzz').lines)
+    eq({ 'yytxt|1| one', 'b.txt|2| two' }, change('BufReadPost quickfix', 'normal! gRyy').lines)
+    eq('mac', change('BufReadPost quickfix', 'setlocal fileformat=mac').ff)
+    eq('latin1', change('BufReadPost quickfix', 'setlocal fileencoding=latin1').fenc)
+  end)
+
   it('jump message does not scroll with cmdheight=0 and shm+=O #29597', function()
     local screen = Screen.new(40, 6)
     command('set cmdheight=0')

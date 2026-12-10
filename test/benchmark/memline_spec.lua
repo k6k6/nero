@@ -103,6 +103,38 @@ describe('memline perf', function()
     bench('paste whole buffer', 'silent %yank', 'silent normal! ggP')
   end)
 
+  it('preserves scattered replacements in an existing swap file', function()
+    local path = t.tmpname()
+    local file = assert(io.open(path, 'wb'))
+    for i = 1, 200001 do
+      file:write(('static int value_%d = %d; /* generated source */\n'):format(i, i * 7))
+    end
+    assert(file:close())
+    t.finally(function()
+      os.remove(path)
+    end)
+    local samples = n.exec_lua(function(input)
+      vim.o.updatecount = 200
+      vim.o.directory = '.'
+      vim.cmd.edit(vim.fn.fnameescape(input))
+      vim.bo.swapfile = true
+      vim.cmd('silent preserve')
+      assert(vim.fn.filereadable(vim.fn.swapname('%')) == 1)
+      local times = {}
+      for r = 1, 15 do
+        for i = 1, 40 do
+          vim.api.nvim_buf_set_lines(0, i * 5000, i * 5000 + 1, true, { 'x' .. r })
+        end
+        local start = vim.uv.hrtime()
+        vim.cmd('silent preserve')
+        times[r] = vim.uv.hrtime() - start
+      end
+      assert(vim.api.nvim_buf_get_lines(0, 200000, 200001, true)[1] == 'x15')
+      return times
+    end, path)
+    t.bench_report(samples, { label = ':preserve after 40 scattered replacements' })
+  end)
+
   it('deletes all lines', function()
     bench('delete all lines', '', 'silent %delete _')
   end)

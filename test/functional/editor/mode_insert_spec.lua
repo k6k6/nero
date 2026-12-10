@@ -10,6 +10,7 @@ local expect = n.expect
 local command = n.command
 local eq = t.eq
 local eval = n.eval
+local fn = n.fn
 local curbuf_contents = n.curbuf_contents
 local api = n.api
 
@@ -254,6 +255,47 @@ describe('insert-mode', function()
         {1:~                                                 }|*4
                                                           |
       ]])
+    end)
+
+    it('inserts the . register as typed after CTRL-O and CTRL-P', function()
+      -- Like <C-r>., <C-r><C-o>. and <C-r><C-p>. insert the last inserted text without leaving
+      -- Insert or Replace mode. <F2> records the mode and column.
+      local function map_f2()
+        command([[inoremap <F2> <Cmd>let g:modes += [mode() .. ':' .. col('.')]<CR>]])
+      end
+      for _, ctrl in ipairs({ '<C-r>', '<C-r><C-o>', '<C-r><C-p>' }) do
+        -- Nothing has been inserted yet.
+        clear()
+        map_f2()
+        command('let g:modes = []')
+        api.nvim_buf_set_lines(0, 0, -1, true, { 'abcd' })
+        api.nvim_win_set_cursor(0, { 1, 1 })
+        feed('i' .. ctrl .. '.<F2>z<Esc>')
+        eq(
+          { 'azbcd', { 'i:2' }, 'E29: No inserted text yet', 'z' },
+          { fn.getline(1), eval('g:modes'), eval('v:errmsg'), fn.getreg('.') },
+          ctrl
+        )
+        -- The last inserted text is "xy". Then "." repeats the session on line 2.
+        for _, case in ipairs({
+          { 'A%s.<F2>z<Esc>', 'cc', 'ccxyz', 'i:5', 'xyz', 'ddxyz' },
+          { 'Afoo<BS>x%s.<F2>z<Esc>', 'cc', 'ccfoxxyz', 'i:8', 'foo<BS>xxyz', 'ddfoxxyz' },
+          { 'R%s.<F2>z<Esc>', 'cccc', 'xyzc', 'R:3', 'xyz', 'xyz' },
+        }) do
+          local keys = case[1]:format(ctrl)
+          feed('ixy<Esc>')
+          api.nvim_buf_set_lines(0, 0, -1, true, { case[2], 'dd' })
+          api.nvim_win_set_cursor(0, { 1, 0 })
+          command('let g:modes = []')
+          feed(keys)
+          local actual = { fn.getline(1), eval('g:modes'), fn.getreg('.') }
+          api.nvim_win_set_cursor(0, { 2, 0 })
+          feed('.')
+          table.insert(actual, fn.getline(2))
+          local dot = api.nvim_replace_termcodes(case[5], true, true, true)
+          eq({ case[3], { case[4] }, dot, case[6] }, actual, keys)
+        end
+      end
     end)
   end)
 

@@ -226,6 +226,8 @@ pub struct FileBuf {
     pub b_flags: std::cell::Cell<i32>,
     pub b_locked: std::cell::Cell<i32>,
     pub b_locked_split: std::cell::Cell<i32>,
+    /// Non-zero while autocommands run in which editing another buffer is not
+    /// allowed (E788). The buffer's own text can still be changed.
     pub b_ro_locked: std::cell::Cell<i32>,
     pub b_ffname: crate::globals::CloneCell<Option<crate::option_vars::RcCStr>>,
     pub b_sfname: crate::globals::CloneCell<Option<crate::option_vars::RcCStr>>,
@@ -1379,9 +1381,11 @@ pub fn first_win_in_tab(tp: &TabPageInfo) -> crate::globals::WinPtr {
     }
 }
 
+/// Whether the text of `buf` can be changed: its 'modifiable' option.
+/// `b_ro_locked` only disallows editing another buffer.
 #[inline]
 pub fn modifiable(buf: &FileBuf) -> bool {
-    buf.b_p_ma.get() && buf.b_ro_locked.get() == 0
+    buf.b_p_ma.get()
 }
 
 fn trigger_undo_ftplugin(buf: &FileBuf, win: &WinInfoInfo) {

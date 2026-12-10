@@ -1,5 +1,6 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
+local Screen = require('test.functional.ui.screen')
 
 local describe, it, before_each = t.describe, t.it, t.before_each
 local clear, command = n.clear, n.command
@@ -57,6 +58,33 @@ describe(':emenu', function()
         this]])
     -- Assert that Edit.Paste pasted @" into the commandline.
     eq('thiscmdmode', eval('getcmdline()'))
+  end)
+
+  it('from a script updates the mouse for the restored mode, like :normal', function()
+    local screen = Screen.new(30, 4)
+    n.exec([[
+      " From a script, :emenu runs the Normal-mode entry, also in Insert mode.
+      func Emenu()
+        emenu Test.Test
+      endfunc
+      func Normal()
+        exe "normal! inormal\<Esc>"
+      endfunc
+      inoremap <F2> <Cmd>call Emenu()<CR>
+      inoremap <F3> <Cmd>lua vim.cmd.emenu('Test.Test')<CR>
+      inoremap <F4> <Cmd>call Normal()<CR>
+    ]])
+    local case = 0
+    for _, mouse in ipairs({ 'i', 'n' }) do
+      command('set mouse=' .. mouse)
+      for _, key in ipairs({ '<F2>', '<F3>', '<F4>' }) do
+        case = case + 1
+        fn.setline(1, tostring(case))
+        feed('A' .. key)
+        screen:expect({ any = case .. 'norma%^l', mode = 'insert', mouse_enabled = mouse == 'i' })
+        feed('<Esc>')
+      end
+    end
   end)
 
   it('popup menu in visual mode via <C-o> from insert mode #19473', function()

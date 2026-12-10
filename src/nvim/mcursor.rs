@@ -44,6 +44,7 @@ use crate::input_cmdatom::{
     atom_key_class, atom_lhs_replay_queue, atom_push_raw, atom_suppress, atom_visual_reset,
     with_atom,
 };
+use crate::insert::{SavedLastInsert, restore_last_insert, save_last_insert};
 use crate::insexpand::ins_compl_active;
 use crate::keycodes::{K_COMMAND, K_SPECIAL, NL};
 use crate::log::{LOGLVL_DBG, logmsg, min_log_level};
@@ -54,7 +55,7 @@ use crate::marktree::{
     DECOR_HIGHLIGHT_INLINE_INIT, DecorInlineData, MT_FLAG_DECOR_HL, MarkTreeIter,
     marktree_itr_current, marktree_itr_get, marktree_itr_next, mt_end,
 };
-use crate::memline::{dec, inc, ml_get_len, ml_region_text};
+use crate::memline::{dec, dec_buf, inc, ml_get_len, ml_region_text};
 use crate::menu::SaveState;
 use crate::r#move::{
     restore_viewstate, save_viewstate, set_topline, update_curswant, update_topline,
@@ -100,6 +101,7 @@ struct McSandbox {
     view: Viewstate,
     sst: SaveState,
     redo: RedoState,
+    last_insert: SavedLastInsert,
     visual: VisualState,
 }
 
@@ -112,6 +114,7 @@ impl McSandbox {
             view: Viewstate::new(),
             sst: SaveState::new(),
             redo: RedoState::new(),
+            last_insert: SavedLastInsert::default(),
             visual: VisualState::new(),
         }
     }
@@ -129,8 +132,28 @@ struct McInsPreview {
     cursor: u32,
 }
 
+/// Where an insert session stands relative to the buffer it started in.
+///
+/// A session cascades only while its buffer is current.  `Away(Some(_))`
+/// and `Back` occur only while the first span is pending.
+enum McInsPlace {
+    /// The session buffer is current.
+    Here,
+    /// Another buffer is current.  Holds the redo keys typed in the session
+    /// buffer if the first span is pending.
+    Away(Option<Vec<u8>>),
+    /// The session buffer is current again.  The first span is `held`
+    /// followed by the redo keys from offset `resume`.
+    Back { held: Vec<u8>, resume: usize },
+}
+
 struct McInsSpan {
     origin: crate::globals::CloneCell<CmdOrigin>,
+    /// Buffer the session started in.
+    buf: std::cell::Cell<ObjHandle>,
+    place: std::cell::RefCell<McInsPlace>,
+    /// Redo length at the last check while the first span was pending.
+    seen: std::cell::Cell<Option<usize>>,
     previews: std::cell::RefCell<Vec<McInsPreview>>,
     active: std::cell::Cell<bool>,
     first: std::cell::Cell<bool>,
@@ -175,6 +198,9 @@ impl McursorState {
                     tick: 0,
                     maptick: 0,
                 }),
+                buf: std::cell::Cell::new(0),
+                place: std::cell::RefCell::new(McInsPlace::Here),
+                seen: std::cell::Cell::new(None),
                 previews: std::cell::RefCell::new(Vec::new()),
                 active: std::cell::Cell::new(false),
                 first: std::cell::Cell::new(false),
@@ -336,6 +362,7 @@ fn mc_sandbox_enter(sb: &mut McSandbox, save_regs: bool) {
     save_current_state(&mut sb.sst);
     save_search_patterns();
     save_redobuff(&mut sb.redo);
+    sb.last_insert = save_last_insert();
 }
 
 fn mc_sandbox_leave(sb: &mut McSandbox) {
@@ -344,6 +371,7 @@ fn mc_sandbox_leave(sb: &mut McSandbox) {
     }
     ctx_load(&mut sb.primary, K_CTX_COUNT, 0);
     restore_redobuff(&mut sb.redo);
+    restore_last_insert(std::mem::take(&mut sb.last_insert));
     restore_search_patterns();
     edit_state().visual_global.restore_from(&sb.visual);
     restore_current_state(&mut sb.sst);
@@ -678,19 +706,22 @@ pub fn mc_ins_cascade_start(
     if mc_replaying() {
         return;
     }
+    mc_ins_marks_clear();
+    let buf = curbuf().b_fnum.get();
     let active = cascade && mc_buf_has_cursors(&curbuf());
     with_mc(|st| {
         *st.mc_ins_span.vsel.borrow_mut() = vsel;
         st.mc_ins_joined.set(false);
+        st.mc_ins_span.buf.set(buf);
+        *st.mc_ins_span.place.borrow_mut() = McInsPlace::Here;
+        st.mc_ins_span.seen.set(None);
         st.mc_ins_span.active.set(active);
         st.mc_ins_span.first.set(true);
         st.mc_ins_span.restart.set(false);
         st.mc_ins_span.frame.set(root_frame);
         st.mc_ins_span.done_len.set(0);
         st.mc_ins_span.origin.set(origin);
-        st.mc_ins_span.region.set(0);
     });
-    mc_ins_previews_clear();
 
     if active {
         let mut lo = curwin().w_cursor.get().lnum;
@@ -750,10 +781,54 @@ fn mc_ins_span_push(keys: std::ffi::CString, text: Option<std::ffi::CString>) {
     with_mc(|st| st.mc_ins_span.first.set(false));
 }
 
-fn mc_ins_previews_clear() {
-    while let Some(p) = with_mc(|st| st.mc_ins_span.previews.borrow_mut().pop()) {
-        extmark_del_id(&curbuf(), mc_session_ns(), p.region);
+/// Pushes the first span of the insert session, with the visual selection
+/// keys in place of the leading "1v" of `keys`.
+fn mc_ins_first_push(mut keys: Vec<u8>, done_len: usize) {
+    if let Some(vsel) = with_mc(|st| st.mc_ins_span.vsel.borrow_mut().take()) {
+        assert!(keys.starts_with(b"1v"));
+        keys.splice(..2, vsel.to_bytes().iter().copied());
     }
+    with_mc(|st| st.mc_ins_span.done_len.set(done_len));
+    mc_ins_span_push(std::ffi::CString::new(keys).unwrap(), None);
+}
+
+/// First-span keys of a session that returned to its buffer: `held`, then
+/// the keys typed since returning.
+fn mc_ins_back_keys(held: &[u8], resume: usize, redo: &[u8]) -> Vec<u8> {
+    [held, redo.get(resume..).unwrap_or_default()].concat()
+}
+
+/// The buffer the insert session started in, if it still exists.
+fn mc_ins_buf() -> Option<BufPtr> {
+    handle_get_buffer(with_mc(|st| st.mc_ins_span.buf.get()))
+}
+
+fn mc_ins_buf_current() -> bool {
+    curbuf().b_fnum.get() == with_mc(|st| st.mc_ins_span.buf.get())
+}
+
+fn mc_ins_previews_clear() {
+    let previews = with_mc(|st| std::mem::take(&mut *st.mc_ins_span.previews.borrow_mut()));
+    if previews.is_empty() {
+        return;
+    }
+    if let Some(buf) = mc_ins_buf() {
+        let ns = mc_session_ns();
+        for p in previews {
+            extmark_del_id(&buf, ns, p.region);
+        }
+    }
+}
+
+/// Deletes the region and preview marks of the insert session.
+fn mc_ins_marks_clear() {
+    let region = with_mc(|st| st.mc_ins_span.region.replace(0));
+    if region != 0
+        && let Some(buf) = mc_ins_buf()
+    {
+        extmark_del_id(&buf, mc_session_ns(), region);
+    }
+    mc_ins_previews_clear();
 }
 
 /// Resolves the tracked position of the cursor identified by `mark`.
@@ -924,6 +999,7 @@ pub fn mc_ins_cascade_restart() {
     if !with_mc(|st| st.mc_ins_span.active.get())
         || mc_replaying()
         || (edit_state().state_global.get() & MODE_INSERT) == 0
+        || !mc_ins_buf_current()
         || !mc_buf_has_cursors(&curbuf())
         || with_atom(|st| !st.g_atoms.borrow().is_empty())
     {
@@ -934,6 +1010,11 @@ pub fn mc_ins_cascade_restart() {
         st.mc_ins_span
             .done_len
             .set(ins.as_ref().map_or(0, |s| s.as_bytes().len()));
+        // Capture resumes here: an absence with the first span pushed ends.
+        let mut place = st.mc_ins_span.place.borrow_mut();
+        if matches!(*place, McInsPlace::Away(None)) {
+            *place = McInsPlace::Here;
+        }
     });
 
     let region = with_mc(|st| st.mc_ins_span.region.get());
@@ -967,7 +1048,7 @@ pub fn mc_ins_cascade_restart() {
 }
 
 pub fn mc_ins_opaque_change() {
-    if !with_mc(|st| st.mc_ins_span.active.get()) || mc_replaying() {
+    if !with_mc(|st| st.mc_ins_span.active.get()) || mc_replaying() || !mc_ins_buf_current() {
         return;
     }
     if ins_compl_active() {
@@ -988,18 +1069,63 @@ pub fn mc_ins_replaying() -> bool {
 }
 
 pub fn mc_ins_cascading() -> bool {
-    with_mc(|st| st.mc_ins_span.active.get())
+    with_mc(|st| st.mc_ins_span.active.get()) && mc_ins_buf_current()
 }
 
 pub fn mc_ins_cascaded(root_frame: u64) -> bool {
     with_mc(|st| !st.mc_ins_span.first.get() && st.mc_ins_span.frame.get() == root_frame)
 }
 
+/// Suspends the insert session while another buffer is current.  Keys
+/// typed since the last check count as typed there.
+fn mc_ins_away(first: bool, redo: &[u8]) {
+    with_mc(|st| {
+        let span = &st.mc_ins_span;
+        let upto = span.seen.get().map_or(redo.len(), |n| n.min(redo.len()));
+        let mut place = span.place.borrow_mut();
+        *place = match std::mem::replace(&mut *place, McInsPlace::Here) {
+            McInsPlace::Here => McInsPlace::Away(first.then(|| redo[..upto].to_vec())),
+            McInsPlace::Back { mut held, resume } => {
+                held.extend_from_slice(redo.get(resume..upto).unwrap_or_default());
+                McInsPlace::Away(Some(held))
+            }
+            away @ McInsPlace::Away(_) => away,
+        };
+        if first {
+            span.seen.set(Some(redo.len()));
+        }
+    });
+}
+
+/// Pushes the first span once autoindent no longer decides it.  `back`
+/// holds the keys typed before the session left its buffer, and the redo
+/// offset where typing resumed.
+fn mc_ins_first_span(ins: &NvimString, back: Option<(Vec<u8>, usize)>) {
+    if mc_buf_has_cursors(&curbuf()) && !edit_state().ins_global.did_ai.get() && !ins.data.is_null()
+    {
+        let mut keys = match &back {
+            Some((held, resume)) => mc_ins_back_keys(held, *resume, ins.as_bytes()),
+            None => ins.as_bytes().to_vec(),
+        };
+        if !keys.is_empty() {
+            keys.push(ESC);
+            mc_ins_first_push(keys, ins.size);
+            mc_ins_preview_rebase();
+            return;
+        }
+    }
+    with_mc(|st| {
+        if let Some((held, resume)) = back {
+            *st.mc_ins_span.place.borrow_mut() = McInsPlace::Back { held, resume };
+        }
+        st.mc_ins_span.seen.set(Some(ins.size));
+    });
+}
+
 pub fn mc_ins_cascade() {
     if !with_mc(|st| st.mc_ins_span.active.get())
         || mc_replaying()
         || (edit_state().state_global.get() & MODE_INSERT) == 0
-        || !mc_buf_has_cursors(&curbuf())
     {
         return;
     }
@@ -1016,22 +1142,32 @@ pub fn mc_ins_cascade() {
         )
     });
 
+    if !mc_ins_buf_current() {
+        mc_ins_away(first, ins.as_bytes());
+        return;
+    }
+    if with_mc(|st| matches!(*st.mc_ins_span.place.borrow(), McInsPlace::Away(None))) {
+        // Keys typed elsewhere must not replay: the restart ends the absence.
+        mc_ins_opaque_change();
+        return;
+    }
+    let back = match with_mc(|st| st.mc_ins_span.place.replace(McInsPlace::Here)) {
+        McInsPlace::Here | McInsPlace::Away(None) => None,
+        McInsPlace::Away(Some(held)) => Some((
+            held,
+            with_mc(|st| st.mc_ins_span.seen.get()).unwrap_or(ins.size),
+        )),
+        McInsPlace::Back { held, resume } => Some((held, resume)),
+    };
+
     if first {
-        if !edit_state().ins_global.did_ai.get() && !ins.data.is_null() && ins.size > 0 {
-            let mut keys: Vec<u8> = Vec::new();
-            let mut skip = 0;
-            if let Some(vsel) = with_mc(|st| st.mc_ins_span.vsel.borrow_mut().take()) {
-                assert!(ins.as_bytes().starts_with(b"1v"));
-                keys.extend_from_slice(vsel.to_bytes());
-                skip = 2;
-            }
-            keys.extend_from_slice(&ins.as_bytes()[skip..]);
-            keys.push(ESC);
-            with_mc(|st| st.mc_ins_span.done_len.set(ins.size));
-            mc_ins_span_push(std::ffi::CString::new(keys).unwrap(), None);
-            mc_ins_preview_rebase();
-        }
-    } else if !ins.data.is_null() && ins.size < done_len {
+        mc_ins_first_span(&ins, back);
+        return;
+    }
+    if !mc_buf_has_cursors(&curbuf()) {
+        return;
+    }
+    if !ins.data.is_null() && ins.size < done_len {
         mc_ins_cascade_restart();
     } else if ins.size > done_len && mc_ins_keys_nonliteral(&ins.as_bytes()[done_len..]) {
         if !ins_compl_active() && !pum_visible() {
@@ -1340,59 +1476,87 @@ pub fn mc_undo_time() {
     extmark_clear(&curbuf(), mc_ns(), 0, 0, MAXLNUM, MAXCOL);
 }
 
-pub fn mc_ins_commit() -> bool {
-    let (active, ins_cascaded) = with_mc(|st| {
-        let active = st.mc_ins_span.active.replace(false);
-        let ins_cascaded = active && !st.mc_ins_span.first.get();
-        *st.mc_ins_span.vsel.borrow_mut() = None;
-        (active, ins_cascaded)
+/// Ends the insert session.  `replay` tells whether its keys may replay at
+/// the cursors.
+///
+/// @return  true if the session cascaded: its keys must not replay again.
+pub fn mc_ins_commit(replay: bool) -> bool {
+    let (active, place) = with_mc(|st| {
+        (
+            st.mc_ins_span.active.replace(false),
+            st.mc_ins_span.place.replace(McInsPlace::Here),
+        )
     });
+    let current = mc_ins_buf_current();
+    let ins_cstr = redo_keys(None);
+    let ins = NvimString::from_opt_cstr(ins_cstr.as_deref());
+    let ended = !ins.data.is_null() && ins.as_bytes().last() == Some(&ESC);
 
-    if ins_cascaded && let Some(ins_cstr) = redo_keys(None) {
-        let ins = NvimString::from_cstr(&ins_cstr);
-        if ins.size > with_mc(|st| st.mc_ins_span.done_len.get())
-            && ins.as_bytes().last() == Some(&ESC)
-        {
-            mc_ins_span_flush(&ins, true);
+    // A first span held while away replays only the keys typed here.
+    if active && current && replay && ended && mc_buf_has_cursors(&curbuf()) {
+        let keys = match &place {
+            McInsPlace::Back { held, resume } => {
+                Some(mc_ins_back_keys(held, *resume, ins.as_bytes()))
+            }
+            McInsPlace::Away(Some(held)) => Some([held.as_slice(), &[ESC]].concat()),
+            McInsPlace::Here | McInsPlace::Away(None) => None,
+        };
+        if let Some(keys) = keys {
+            mc_ins_first_push(keys, ins.size);
         }
     }
 
-    let region = with_mc(|st| st.mc_ins_span.region.replace(0));
-    if region != 0 {
-        extmark_del_id(&curbuf(), mc_session_ns(), region);
+    let ended_here = !matches!(place, McInsPlace::Away(_));
+    let (ins_cascaded, done_len) = with_mc(|st| {
+        *st.mc_ins_span.vsel.borrow_mut() = None;
+        (
+            active && !st.mc_ins_span.first.get(),
+            st.mc_ins_span.done_len.get(),
+        )
+    });
+    if ins_cascaded && ended_here && current && ended && ins.size > done_len {
+        mc_ins_span_flush(&ins, true);
     }
-    mc_ins_previews_clear();
+    mc_ins_marks_clear();
 
+    let buf = mc_ins_buf();
     let origin = with_mc(|st| st.mc_ins_span.origin.get());
-    if active && buf_get_changedtick(&curbuf()) == origin.tick {
-        u_forget_unchanged(&curbuf());
+    if active
+        && let Some(buf) = &buf
+        && buf_get_changedtick(buf) == origin.tick
+    {
+        u_forget_unchanged(buf);
     }
 
     if !ins_cascaded {
         return false;
     }
-    curbuf()
-        .b_last_changedtick
-        .set(buf_get_changedtick(&curbuf()));
-    curbuf()
-        .b_last_changedtick_i
-        .set(buf_get_changedtick(&curbuf()));
+    // Cursors left behind keep their places, as the primary does.
+    let Some(buf) = buf.filter(|_| ended_here) else {
+        return true;
+    };
+    if current {
+        let tick = buf_get_changedtick(&buf);
+        buf.b_last_changedtick.set(tick);
+        buf.b_last_changedtick_i.set(tick);
+    }
+    let fnum = buf.b_fnum.get();
     for i in 0..cursors_len() {
         let (ctx_buf, ctx_mark) = with_mc(|st| {
             let ctx = &st.mc_cursors.borrow()[i];
             (ctx.buf, ctx.mark)
         });
         let mut pos = INIT_POS;
-        if !mc_cur_resolve(ctx_buf, ctx_mark, Some(&mut pos)) {
+        if ctx_buf != fnum || ctx_mark == 0 || !extmark_get_pos(&buf, mc_ns(), ctx_mark, &mut pos) {
             continue;
         }
         let mut mark = ctx_mark;
-        if mark == origin.mcursor {
+        if current && mark == origin.mcursor {
             pos = curwin().w_cursor.get();
         } else if pos.col > 0 {
-            dec(&mut pos);
+            dec_buf(&buf, &mut pos);
         }
-        mc_mark_upd(&curbuf(), &mut mark, pos);
+        mc_mark_upd(&buf, &mut mark, pos);
         with_mc(|st| {
             let mut cursors = st.mc_cursors.borrow_mut();
             cursors[i].pos = pos;

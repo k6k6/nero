@@ -31,7 +31,7 @@ use crate::os::env::ExpandCtx;
 use crate::popupmenu::pum_show_popupmenu;
 use crate::state::{
     MODE_ASKMORE, MODE_CMDLINE, MODE_HITRETURN, MODE_INSERT, MODE_LANGMAP, MODE_NORMAL,
-    MODE_TERMINAL, MODE_VISUAL, get_real_state,
+    MODE_TERMINAL, MODE_VISUAL, get_real_state, may_trigger_modechanged,
 };
 use crate::strings::gettext;
 use crate::ui::ui_call_update_menu;
@@ -1644,6 +1644,8 @@ pub fn execute_menu(eap: &Exarg, menu: &Vimmenu, mode_idx: i32) {
             input_state()
                 .ex_normal_busy
                 .set(input_state().ex_normal_busy.get() - (1));
+            // Report the return to the caller's mode, as ex_normal() does.
+            may_trigger_modechanged();
         } else {
             ins_typebuf(cmd_str, menu.noremap[u_idx], 0, true, menu.silent[u_idx]);
         }

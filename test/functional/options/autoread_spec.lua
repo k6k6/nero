@@ -261,6 +261,26 @@ describe('autoread file watcher', function()
     end)
   end)
 
+  it('keeps the text when a reload fails', function()
+    local path = open_watched('one\ntwo\n')
+    local bufnr = api.nvim_get_current_buf()
+
+    n.exec_lua([[
+      vim.api.nvim_create_autocmd('BufReadPost', {
+        callback = function() error('boom from test autocmd') end,
+      })
+    ]])
+
+    write_file(path, 'new\n')
+
+    retry(nil, 3000, function()
+      t.matches('autoread:.*boom from test autocmd', n.eval('v:errmsg'))
+      eq(0, api.nvim_get_option_value('busy', { buf = bufnr }))
+    end)
+    eq({ 'one', 'two' }, api.nvim_buf_get_lines(bufnr, 0, -1, true))
+    eq(false, api.nvim_get_option_value('modified', { buf = bufnr }))
+  end)
+
   it('detects changes after atomic rename (external editor save)', function()
     local path = open_watched('original\n')
 

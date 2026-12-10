@@ -762,6 +762,29 @@ describe('messages2', function()
     ]])
   end)
 
+  it('pager opened by a typed <Cmd> command stays until the next typed key', function()
+    exec_lua(function()
+      require('vim._core.ui2').enable({ msg = { targets = { list_cmd = 'pager' } } })
+    end)
+    feed('<Cmd>highlight VisualNC<CR>')
+    screen:expect([[
+      ^                                                     |
+      {1:~                                                    }|*10
+      {3:                                                     }|
+      VisualNC       xxx cleared                           |
+                                                           |
+    ]])
+    local pager = exec_lua('return require("vim._core.ui2").wins.pager')
+    t.eq(false, api.nvim_win_get_config(pager).hide)
+    feed('j')
+    screen:expect([[
+      ^                                                     |
+      {1:~                                                    }|*12
+                                                           |
+    ]])
+    t.eq(true, api.nvim_win_get_config(pager).hide)
+  end)
+
   it('pager key in Insert/Replace/Terminal mode', function()
     command('set messagesopt+=pager:<CR>')
     local function expand_feed(keys)
@@ -1328,6 +1351,29 @@ describe('messages2', function()
     n.poke_eventloop()
     -- Message layout varies with redraw timing.
     screen:expect({ any = '"Xfile" 0L, 0B', none = 'replacement string' })
+  end)
+
+  it('msg window and pager positioned in Insert mode do not report ModeChanged later', function()
+    exec_lua(function()
+      -- Long enough for the message to stay in the msg window.
+      vim.o.messagesopt = 'hit-enter,history:500,progress:c,timeout:60000'
+      require('vim._core.ui2').enable({ msg = { targets = { echo = 'msg', list_cmd = 'pager' } } })
+    end)
+    command('let g:log = []')
+    command([[autocmd ModeChanged * call add(g:log, v:event.old_mode .. ':' .. v:event.new_mode)]])
+    feed([[i<Cmd>echo 'msg window message'<CR>]])
+    -- Shown once the msg window is positioned.
+    screen:expect({ any = 'msg window message' })
+    feed('x<Esc>')
+    n.poke_eventloop()
+    t.eq({ 'n:i', 'i:n' }, n.eval('g:log'))
+    command('let g:log = []')
+    feed([[i<Cmd>highlight VisualNC<CR>]])
+    -- Shown once the pager is positioned.
+    screen:expect({ any = 'VisualNC       xxx cleared' })
+    feed('x<Esc>')
+    n.poke_eventloop()
+    t.eq({ 'n:i', 'i:n' }, n.eval('g:log'))
   end)
 
   it('configured targets per kind', function()

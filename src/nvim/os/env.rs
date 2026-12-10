@@ -737,38 +737,11 @@ fn remove_tail(path_slice: &[u8], pend_off: usize, dirname: &[u8]) -> usize {
     pend_off
 }
 
-/// Iterates `$PATH`-like delimited list `val`.
-pub fn vim_env_iter<'a>(
-    delim: u8,
-    val: &'a [u8],
-    iter: Option<&'a [u8]>,
-    dir: &mut &'a [u8],
-) -> Option<&'a [u8]> {
-    let rem = iter.unwrap_or(val);
-    if let Some(pos) = rem.iter().position(|&b| b == delim) {
-        *dir = &rem[..pos];
-        Some(&rem[pos + 1..])
-    } else {
-        *dir = rem;
-        None
-    }
-}
-
-/// Iterates `$PATH`-like delimited list `val`.
-pub fn vim_env_iter_rev<'a>(
-    delim: u8,
-    val: &'a [u8],
-    iter: Option<&'a [u8]>,
-    dir: &mut &'a [u8],
-) -> Option<&'a [u8]> {
-    let rem = iter.unwrap_or(val);
-    if let Some(pos) = rem.iter().rposition(|&b| b == delim) {
-        *dir = &rem[pos + 1..];
-        Some(&rem[..pos])
-    } else {
-        *dir = rem;
-        None
-    }
+/// Iterates the entries of the `$PATH`-like list `val`, separated by `delim`.
+///
+/// Yields every entry once, including empty ones; `rev()` iterates from the end.
+pub fn vim_env_iter(delim: u8, val: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    val.split(move |&b| b == delim)
 }
 
 pub fn vim_get_prefix_from_exepath(exe_name: &mut [u8]) {
@@ -1174,21 +1147,14 @@ mod tests {
             assert_eq!(env_name_len(b"FOO_123/bar"), 7);
             assert_eq!(env_name_len(b"-invalid"), 0);
 
-            let val = b"/a:/bb:/ccc";
-            let mut iter: Option<&[u8]> = None;
-            let mut dir: &[u8] = &[];
-
-            iter = vim_env_iter(b':', val, iter, &mut dir);
-            assert_eq!(dir.len(), 2);
-            assert!(iter.is_some());
-
-            iter = vim_env_iter(b':', val, iter, &mut dir);
-            assert_eq!(dir.len(), 3);
-            assert!(iter.is_some());
-
-            iter = vim_env_iter(b':', val, iter, &mut dir);
-            assert_eq!(dir.len(), 4);
-            assert!(iter.is_none());
+            let entries = |val: &'static [u8]| vim_env_iter(b':', val).collect::<Vec<_>>();
+            assert_eq!(entries(b"/a:/bb:/ccc"), [&b"/a"[..], b"/bb", b"/ccc"]);
+            assert_eq!(entries(b":/a:"), [&b""[..], b"/a", b""]);
+            assert_eq!(entries(b""), [&b""[..]]);
+            assert_eq!(
+                vim_env_iter(b':', b"/a:/bb:").rev().collect::<Vec<_>>(),
+                [&b""[..], b"/bb", b"/a"]
+            );
 
             if crate::eval::vars::get_vim_var_str(VV_PROGPATH)
                 .to_bytes()

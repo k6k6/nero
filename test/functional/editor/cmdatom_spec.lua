@@ -693,6 +693,22 @@ describe('CmdAtom', function()
       eq_partial({ type = 'insert', count = 3, text = 'Z' }, atom_last())
     end)
 
+    it('session captures its whole text with cursors', function()
+      -- <BS> and <C-w> make the cursors replay the keys typed so far.
+      fn.setline(1, { 'aa', 'bb' })
+      feed('gg0Qj')
+      atoms_start()
+      feed('Afoo<BS>baz<Esc>')
+      feed('Afoo bar<C-w>baz<Esc>')
+      local texts = {}
+      for _, ev in ipairs(atoms()) do
+        if ev.type == 'insert' then
+          texts[#texts + 1] = ev.text
+        end
+      end
+      eq({ k('foo<BS>baz'), k('foo bar<C-w>baz') }, texts)
+    end)
+
     it('mapping captures Normal-mode tail #41864', function()
       -- Insert-mode is non-MODE_NORMAL, so atom_map_start() defers the composite.
 

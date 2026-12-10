@@ -2851,6 +2851,32 @@ pub fn apply_autocmds(
         false,
     )
 }
+
+/// Like [`apply_autocmds`], and calls `on_dispatch` once the event is going to
+/// run: after every check that skips it and before its first autocommand.
+pub fn apply_autocmds_on_dispatch(
+    event: AuEvent,
+    fname: Option<&CStr>,
+    fname_io: Option<&CStr>,
+    force: bool,
+    buf: Option<&FileBuf>,
+    on_dispatch: &dyn Fn(),
+) -> bool {
+    apply_autocmds_group_impl(
+        event,
+        fname,
+        fname_io,
+        force,
+        AUGROUP_ALL,
+        buf,
+        Some(&crate::globals::curwin()),
+        None,
+        None,
+        false,
+        Some(on_dispatch),
+    )
+}
+
 pub fn apply_autocmds_win(
     event: AuEvent,
     fname: Option<&CStr>,
@@ -2963,6 +2989,24 @@ pub fn apply_autocmds_group(
     eap: Option<&Exarg>,
     data: Option<&Object>,
     with_buf: bool,
+) -> bool {
+    apply_autocmds_group_impl(
+        event, fname, fname_io, force, group, buf, win, eap, data, with_buf, None,
+    )
+}
+
+fn apply_autocmds_group_impl(
+    event: AuEvent,
+    fname: Option<&CStr>,
+    fname_io: Option<&CStr>,
+    force: bool,
+    group: i32,
+    buf: Option<&FileBuf>,
+    win: Option<&WinInfoInfo>,
+    eap: Option<&Exarg>,
+    data: Option<&Object>,
+    with_buf: bool,
+    on_dispatch: Option<&dyn Fn()>,
 ) -> bool {
     let buf = crate::globals::BufPtr::from(buf);
     let mut fname = fname;
@@ -3144,6 +3188,9 @@ pub fn apply_autocmds_group(
             if fname.is_none() {
                 retval = false;
                 break 'bypass_au;
+            }
+            if let Some(on_dispatch) = on_dispatch {
+                on_dispatch();
             }
 
             AU_STATE.with(|s| {

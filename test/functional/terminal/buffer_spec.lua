@@ -156,6 +156,51 @@ describe(':terminal buffer', function()
     ]])
   end)
 
+  describe('in the sandbox', function()
+    before_each(function()
+      feed('<c-\\><c-n>gg')
+      source([[
+        call setreg('a', 'hello', 'c')
+        call setreg('b', 'world', 'c')
+        let g:tp = []
+        autocmd TextPutPre * call add(g:tp, 'Pre')
+        autocmd TextPutPost * call add(g:tp, 'Post')
+      ]])
+    end)
+
+    for _, cmd in ipairs({
+      [[sandbox normal! "ap]],
+      [[sandbox normal! "aP]],
+      [[sandbox exe 'call setreg("a", "chosen\n", "c") | normal! "ap']],
+    }) do
+      it(('refuses to send data to the terminal with %s'):format(cmd), function()
+        eq('Vim(normal):E48: Not allowed in sandbox', pcall_err(command, cmd))
+        -- The job echoes its input in order, so it received nothing before "world".
+        feed('"bp')
+        screen:expect([[
+          ^tty ready                                         |
+          world                                             |
+                                                            |*5
+        ]])
+        -- Only the put of "world" fired TextPut events.
+        eq({ 'Pre', 'Post' }, eval('g:tp'))
+      end)
+    end
+
+    it('refuses to send data to the terminal with a Visual put', function()
+      -- A Visual put first fails to delete the selection, with E21, so check the last error.
+      command([[sandbox silent! normal! v"ap]])
+      eq('E48: Not allowed in sandbox', eval('v:errmsg'))
+      feed('<Esc>"bp')
+      screen:expect([[
+        ^tty ready                                         |
+        world                                             |
+                                                          |*5
+      ]])
+      eq({ 'Pre', 'Post' }, eval('g:tp'))
+    end)
+  end)
+
   it('can be deleted', function()
     feed('<c-\\><c-n>:bd!<cr>')
     screen:expect([[

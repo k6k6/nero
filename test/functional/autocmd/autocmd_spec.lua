@@ -894,4 +894,32 @@ describe('autocmd', function()
     command([[set nofileignorecase]])
     eq(0, fn.exists([[#User#Foo/Bar]]))
   end)
+
+  describe('FileChangedRO', function()
+    it('can change the buffer', function()
+      exec([[
+        call setline(1, ['abc', 'def'])
+        setlocal nomodified readonly
+        autocmd FileChangedRO * ++once
+              \ let g:view = winsaveview() | 1s/b/B/ | call winrestview(g:view)
+      ]])
+      command('2 | normal! x')
+      eq({ 'aBc', 'ef' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('can :diffput into the buffer from another window', function()
+      exec([[
+        call setline(1, 'abc')
+        diffthis
+        let g:win = win_getid()
+        new
+        call setline(1, 'yz')
+        diffthis
+        setlocal nomodified readonly
+        autocmd FileChangedRO * ++once call win_execute(g:win, 'diffput')
+      ]])
+      command('normal! x')
+      eq({ 'bc' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+  end)
 end)

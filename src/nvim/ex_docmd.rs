@@ -222,7 +222,7 @@ use crate::shada::{shada_read_everything, shada_write_file};
 use crate::sign::ex_sign;
 use crate::spell::{ex_spelldump, ex_spellinfo, ex_spellrepall};
 use crate::spellfile::{ex_mkspell, ex_spell};
-use crate::state::{MODE_CMDLINE, MODE_INSERT, MODE_TERMINAL};
+use crate::state::{MODE_CMDLINE, MODE_INSERT, MODE_TERMINAL, may_trigger_modechanged};
 use crate::statusline::draw_tabline;
 use crate::strings::{
     del_trailing_spaces, format_to_buf, gettext, ngettext, strrep, vim_strchr, vim_strsave_escaped,
@@ -231,8 +231,7 @@ use crate::syntax::{ex_ownsyntax, ex_syntax, ex_syntime};
 use crate::tag::{do_tag, do_tags};
 use crate::textformat::Oparg;
 use crate::ui::{
-    ui_active, ui_busy_start, ui_busy_stop, ui_call_error_exit, ui_call_suspend, ui_cursor_shape,
-    ui_flush, ui_has,
+    ui_active, ui_busy_start, ui_busy_stop, ui_call_error_exit, ui_call_suspend, ui_flush, ui_has,
 };
 use crate::undo::{
     buf_is_changed_fn, curbuf_is_changed_fn, ex_undojoin, ex_undolist, u_clearline, u_compute_hash,
@@ -11785,7 +11784,8 @@ pub fn restore_current_state(sst: &mut SaveState) {
         .set(msg_state().msg_didout.get() | (sst.save_msg_didout));
 
     edit_state().state_global.set(sst.save_state);
-    ui_cursor_shape();
+    // The keys may have changed the mode: update the mouse and cursor shape.
+    setmouse();
 }
 
 pub fn expr_map_locked() -> bool {
@@ -11877,9 +11877,10 @@ fn ex_normal(eap: &mut Exarg) {
     input_state()
         .ex_normal_busy
         .set(input_state().ex_normal_busy.get() - (1));
+    // The keys reported each mode they entered: report the return to the caller's mode.
+    // Not in restore_current_state(): the multicursor sandbox restores more state after it.
+    may_trigger_modechanged();
 
-    setmouse();
-    ui_cursor_shape();
     drop(arg_vec);
 }
 

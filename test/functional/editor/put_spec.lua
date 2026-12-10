@@ -1,5 +1,6 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
+local Screen = require('test.functional.ui.screen')
 
 local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
@@ -12,6 +13,11 @@ local filter = vim.tbl_filter
 local command = n.command
 local curbuf_contents = n.curbuf_contents
 local fn = n.fn
+local api = n.api
+local eval = n.eval
+local exec = n.exec
+local exec_capture = n.exec_capture
+local exec_lua = n.exec_lua
 local dedent = t.dedent
 
 local function reset()
@@ -912,4 +918,572 @@ describe('put command', function()
       Line of words 2]])
     end)
   end)
+end)
+
+describe('put of the . register when nothing has been inserted', function()
+  -- E29 fails the put: like a put of an empty named register, it changes nothing else and ends
+  -- Visual mode. Unlike one, it adds no undo step, as nothing is read or put.
+  before_each(function()
+    clear()
+    exec([=[
+      let [g:pre, g:post, g:rc, g:ro, g:log] = [0, 0, [], 0, []]
+      autocmd TextPutPre * let g:pre += 1 | call add(g:rc, v:event.regcontents)
+      autocmd TextPutPost * let g:post += 1
+      autocmd FileChangedRO * let g:ro += 1
+      autocmd ModeChanged * call add(g:log, v:event.old_mode .. ':' .. v:event.new_mode)
+      inoremap <F2> <Cmd>call add(g:log, 'F2:' .. mode() .. ':' .. col('.'))<CR>
+      noremap <F3> <Cmd>call add(g:log, 'F3:' .. mode(1))<CR>
+      call setline(1, ['abcd', 'efgh'])
+      call cursor(1, 2)
+      let &undolevels = &undolevels
+      let g:seq = undotree().seq_last
+    ]=])
+  end)
+
+  local function state()
+    return {
+      lines = api.nvim_buf_get_lines(0, 0, -1, true),
+      cursor = api.nvim_win_get_cursor(0),
+      mode = api.nvim_get_mode().mode,
+      undo = eval('undotree().seq_last - g:seq'),
+      msgs = filter(function(s)
+        return s:find('^[EW]%d') ~= nil
+      end, vim.split(exec_capture('messages'), '\n')),
+      events = eval('[g:pre, g:post, g:rc, g:ro]'),
+      log = eval('g:log'),
+    }
+  end
+
+  local E29 = 'E29: No inserted text yet'
+  for _, case in ipairs({
+    { '".p' },
+    { '".gp' },
+    { '".gP' },
+    { '".p', setup = 'setlocal readonly nomodified' },
+    { '".p', setup = 'setlocal nomodifiable' },
+    { ':put .<CR>', log = { 'n:c', 'c:n' } },
+    { ':silent! put .<CR>', msgs = {}, log = { 'n:c', 'c:n' } },
+    { ':silent! iput .<CR>', msgs = {}, log = { 'n:c', 'c:n' } },
+    {
+      ':try | put . | catch | call add(g:log, v:exception) | endtry<CR>',
+      msgs = {},
+      -- The caught E29 aborts the autocommands that follow TextPutPre.
+      events = { 1, 0, { {} }, 0 },
+      log = { 'n:c', 'c:n', 'Vim(put):' .. E29 },
+    },
+    {
+      'A<Cmd>put .<CR><F2>z<Esc>',
+      lines = { 'abcdz', 'efgh' },
+      cursor = { 1, 4 },
+      undo = 1,
+      log = { 'n:i', 'F2:i:5', 'i:n' },
+    },
+    { 'vl".p<F3>', cursor = { 1, 2 }, log = { 'n:v', 'v:n', 'F3:n' } },
+    { '<C-v>l".p<F3>', cursor = { 1, 2 }, log = { 'n:\22', '\22:n', 'F3:n' } },
+    -- Like "V"zp" with an empty register z, this deletes the selected line.
+    {
+      'V".p<F3>',
+      lines = { 'efgh' },
+      cursor = { 1, 0 },
+      undo = 1,
+      log = { 'n:V', 'V:n', 'F3:n' },
+    },
+    {
+      'V2".p<F3>',
+      lines = { 'efgh' },
+      cursor = { 1, 0 },
+      undo = 1,
+      log = { 'n:V', 'V:n', 'F3:n' },
+    },
+  }) do
+    local name = case.setup and ('%s with %s'):format(case[1], case.setup) or case[1]
+    it(('fails %s with E29 and changes nothing else'):format(name), function()
+      if case.setup then
+        command(case.setup)
+      end
+      feed(case[1])
+      eq({
+        lines = case.lines or { 'abcd', 'efgh' },
+        cursor = case.cursor or { 1, 1 },
+        mode = 'n',
+        undo = case.undo or 0,
+        msgs = case.msgs or { E29 },
+        events = case.events or { 1, 1, { {} }, 0 },
+        log = case.log or {},
+      }, state())
+    end)
+  end
+
+  it('shows E29 and removes the Visual highlight', function()
+    local screen = Screen.new(30, 4)
+    feed('vl')
+    screen:expect([[
+      a{17:b^c}d                          |
+      efgh                          |
+      {1:~                             }|
+      {5:-- VISUAL --}                  |
+    ]])
+    feed('".p')
+    screen:expect([[
+      ab^cd                          |
+      efgh                          |
+      {1:~                             }|
+      {9:E29: No inserted text yet}     |
+    ]])
+  end)
+
+  it('fails in a terminal buffer with E29 and ends Visual mode', function()
+    command('enew')
+    exec_lua(function()
+      _G.input = ''
+      vim.api.nvim_open_term(0, {
+        on_input = function(_, _, _, data)
+          _G.input = _G.input .. data
+        end,
+      })
+    end)
+    local lines = api.nvim_buf_get_lines(0, 0, -1, true)
+    command('let g:log = []')
+    feed('v".p<F3>')
+    eq({
+      lines = lines,
+      mode = 'nt',
+      msgs = { E29 },
+      events = { 1, 1, { {} }, 0 },
+      log = { 'nt:v', 'v:nt', 'F3:nt' },
+      input = '',
+    }, {
+      lines = api.nvim_buf_get_lines(0, 0, -1, true),
+      mode = api.nvim_get_mode().mode,
+      msgs = state().msgs,
+      events = eval('[g:pre, g:post, g:rc, g:ro]'),
+      log = eval('g:log'),
+      input = exec_lua('return _G.input'),
+    })
+  end)
+
+  it('keeps the marks under :lockmarks', function()
+    for _, cmd in ipairs({ 'lockmarks put .', 'lockmarks normal! ".p' }) do
+      fn.setpos("'[", { 0, 2, 2, 0 })
+      fn.setpos("']", { 0, 2, 3, 0 })
+      feed((':%s<CR>'):format(cmd))
+      eq(
+        { { 0, 2, 2, 0 }, { 0, 2, 3, 0 }, E29 },
+        { fn.getpos("'["), fn.getpos("']"), eval('v:errmsg') },
+        cmd
+      )
+    end
+  end)
+end)
+
+describe('put refused before TextPutPre', function()
+  -- A put refused by 'modifiable', the sandbox, the text lock or a special register with no
+  -- value ends like a put of an empty register (E353): it ends Visual mode and keeps '[ and ']
+  -- under :lockmarks. Unlike one, it fires no TextPut events.
+  before_each(function()
+    clear()
+    exec([=[
+      call setreg('a', 'xyz', 'c')
+      call setreg('b', 'LINE', 'l')
+      call setreg('z', [], 'c')
+      let [g:tp, g:log] = [[], []]
+      autocmd TextPutPre * call add(g:tp, 'Pre')
+      autocmd TextPutPost * call add(g:tp, 'Post')
+      autocmd ModeChanged * call add(g:log, v:event.old_mode .. ':' .. v:event.new_mode)
+      noremap <F3> <Cmd>call add(g:log, 'F3:' .. mode(1))<CR>
+      func PutExpr(cmd)
+        exe a:cmd
+        return ''
+      endfunc
+      nnoremap <expr> <F2> PutExpr('lockmarks put a')
+      call setline(1, ['abcdef', 'ghijkl'])
+      call setpos("'[", [0, 1, 1, 0])
+      call setpos("']", [0, 2, 3, 0])
+      call cursor(1, 2)
+    ]=])
+  end)
+
+  local function state()
+    return {
+      lines = api.nvim_buf_get_lines(0, 0, -1, true),
+      cursor = api.nvim_win_get_cursor(0),
+      mode = api.nvim_get_mode().mode,
+      marks = { fn.getpos("'["), fn.getpos("']") },
+      tp = eval('g:tp'),
+      log = eval('g:log'),
+      err = eval('v:errmsg'),
+    }
+  end
+
+  local E21 = "E21: Cannot make changes, 'modifiable' is off"
+  local E32 = 'E32: No file name'
+  local E353 = 'E353: Nothing in register z'
+  local deleted = { 'adef', 'ghijkl' }
+
+  for _, case in ipairs({
+    { 'vl"ap', E21, nomodifiable = true },
+    { 'V"ap', E21, nomodifiable = true, cursor = { 1, 0 }, log = { 'n:V', 'V:n', 'F3:n' } },
+    { '<C-v>jl"ap', E21, nomodifiable = true, log = { 'n:\22', '\22:n', 'F3:n' } },
+    { 'vl"bp', E21, nomodifiable = true },
+    { '<Cmd>sandbox normal! vl"ap<CR>', 'E48: Not allowed in sandbox' },
+    -- Like a put of an empty register, these first delete the selection.
+    { 'vl"%p', E32, lines = deleted },
+    { 'vl"#p', 'E23: No alternate file', lines = deleted },
+    { 'vl":p', 'E30: No previous command line', lines = deleted },
+    { 'vl"/p', 'E35: No previous regular expression', lines = deleted },
+    {
+      'vl"=nosuchvar<CR>p',
+      'E121: Undefined variable: nosuchvar',
+      lines = deleted,
+      log = { 'n:v', 'v:c', 'c:v', 'v:n', 'F3:n' },
+    },
+    { 'vl"%p', E32, col = 5, lines = { 'abcd', 'ghijkl' }, cursor = { 1, 3 } },
+    -- The next put goes after the deleted text instead of replacing a leftover selection.
+    { 'vl"%p"ap', E32, lines = { 'adxyzef', 'ghijkl' }, cursor = { 1, 4 }, tp = { 'Pre', 'Post' } },
+    { 'vl<Cmd>put %<CR>', E32, cursor = { 1, 2 } },
+    { 'vl"zp', E353, lines = deleted, tp = { 'Pre', 'Post' } },
+    { 'vl<Cmd>put z<CR>', E353, cursor = { 1, 2 }, tp = { 'Pre', 'Post' } },
+  }) do
+    local name = case[1]
+      .. (case.nomodifiable and ' in a nomodifiable buffer' or '')
+      .. (case.col and (' at column %d'):format(case.col) or '')
+    it(('ends Visual mode when %s fails with %s'):format(name, case[2]:match('^E%d+')), function()
+      fn.cursor(1, case.col or 2)
+      if case.nomodifiable then
+        command('setlocal nomodifiable')
+      end
+      feed(case[1] .. '<F3>')
+      local s = state()
+      s.marks = nil
+      eq({
+        lines = case.lines or { 'abcdef', 'ghijkl' },
+        cursor = case.cursor or { 1, 1 },
+        mode = 'n',
+        tp = case.tp or {},
+        log = case.log or { 'n:v', 'v:n', 'F3:n' },
+        err = case[2],
+      }, s)
+    end)
+  end
+
+  for _, case in ipairs({
+    { '<Cmd>lockmarks normal! "ap<CR>', E21, nomodifiable = true },
+    { '<F2>', 'E565: Not allowed to change text or change window' },
+    { '<Cmd>lockmarks normal! "%p<CR>', E32 },
+    { '<Cmd>lockmarks put %<CR>', E32 },
+    { '<Cmd>lockmarks normal! "zp<CR>', E353, tp = { 'Pre', 'Post' } },
+    { '<Cmd>lockmarks put z<CR>', E353, tp = { 'Pre', 'Post' } },
+  }) do
+    local name = case[1] == '<F2>' and ':lockmarks put a under the text lock' or case[1]
+    if case.nomodifiable then
+      name = name .. ' in a nomodifiable buffer'
+    end
+    it(('keeps the marks when %s fails with %s'):format(name, case[2]:match('^E%d+')), function()
+      fn.cursor(1, 5)
+      if case.nomodifiable then
+        command('setlocal nomodifiable')
+      end
+      feed(case[1])
+      local s = state()
+      s.log = nil
+      eq({
+        lines = { 'abcdef', 'ghijkl' },
+        cursor = { 1, 4 },
+        mode = 'n',
+        marks = { { 0, 1, 1, 0 }, { 0, 2, 3, 0 } },
+        tp = case.tp or {},
+        err = case[2],
+      }, s)
+    end)
+  end
+
+  it('keeps Visual mode and the marks when nvim_put() fails under :lockmarks', function()
+    command('setlocal nomodifiable')
+    feed('vl<Cmd>lockmarks lua _G.r = { pcall(vim.api.nvim_put, { "x" }, "c", true, true) }<CR>')
+    eq({
+      mode = 'v',
+      marks = { { 0, 1, 1, 0 }, { 0, 2, 3, 0 } },
+      r = { false, 'Vim:' .. E21 },
+    }, {
+      mode = api.nvim_get_mode().mode,
+      marks = { fn.getpos("'["), fn.getpos("']") },
+      r = exec_lua('return _G.r'),
+    })
+  end)
+
+  it('removes the Visual highlight when a put that changes no text fails', function()
+    local screen = Screen.new(30, 4)
+    feed('vl')
+    screen:expect([[
+      a{17:b^c}def                        |
+      ghijkl                        |
+      {1:~                             }|
+      {5:-- VISUAL --}                  |
+    ]])
+    feed('<Cmd>put %<CR>')
+    screen:expect([[
+      ab^cdef                        |
+      ghijkl                        |
+      {1:~                             }|
+      {9:E32: No file name}             |
+    ]])
+  end)
+end)
+
+describe(':put of the . register outside Normal mode', function()
+  -- The put inserts the text with Normal-mode commands. Like :normal, it then restores the state
+  -- of its caller, so it ends like a put of register a holding the same text.
+  before_each(function()
+    clear()
+    exec([=[
+      func Rec()
+        call add(g:modes, mode(1) .. ':' .. line('.') .. ',' .. col('.'))
+      endfunc
+      let [g:modes, g:last_mode] = [[], '']
+      autocmd ModeChanged * let g:last_mode = v:event.new_mode
+      cnoremap <F6> g:typed
+      inoremap <F4> <Cmd>call Rec()<CR>
+      nnoremap <F4> <Cmd>call Rec()<CR>
+    ]=])
+  end)
+
+  -- Inserts {text}, so that the . register holds it, and sets register a to the same text.
+  local function setup(text, lines)
+    command(([[exe "normal! i%s\<Esc>"]]):format(text))
+    fn.setreg('a', text, 'c')
+    fn.setline(1, lines)
+    fn.cursor(1, 2)
+    fn.setreg('"', 'unnamed')
+  end
+
+  local function get_lines()
+    return api.nvim_buf_get_lines(0, 0, -1, true)
+  end
+
+  -- <F2> puts and calls Rec(), which records mode(1) and the cursor; <F4> calls Rec() in Insert
+  -- and Normal mode. The results are those of :put and :put!.
+  for _, case in ipairs({
+    {
+      'from charwise Visual mode',
+      'vl<F2>',
+      put = { lines = { 'abcd', 'xy', 'efgh' }, modes = 'n:2,1' },
+      bang = { lines = { 'xy', 'abcd', 'efgh' }, modes = 'n:1,1' },
+    },
+    {
+      'from charwise Visual mode when the text is a motion',
+      'vl<F2>',
+      text = 'jq',
+      put = { lines = { 'abcd', 'jq', 'efgh' }, modes = 'n:2,1' },
+      bang = { lines = { 'jq', 'abcd', 'efgh' }, modes = 'n:1,1' },
+    },
+    {
+      'from linewise Visual mode',
+      'V<F2>',
+      put = { lines = { 'abcd', 'xy', 'efgh' }, modes = 'n:2,1' },
+      bang = { lines = { 'xy', 'abcd', 'efgh' }, modes = 'n:1,1' },
+    },
+    {
+      'from blockwise Visual mode',
+      '<C-V>j<F2>',
+      put = { lines = { 'abcd', 'efgh', 'xy' }, modes = 'n:3,1' },
+      bang = { lines = { 'abcd', 'xy', 'efgh' }, modes = 'n:2,1' },
+    },
+    {
+      'from Select mode',
+      'gh<F2>',
+      put = { lines = { 'abcd', 'xy', 'efgh' }, modes = 'n:2,1' },
+      bang = { lines = { 'xy', 'abcd', 'efgh' }, modes = 'n:1,1' },
+    },
+    -- The put is the motion of the operator, which starts at line 1, column 2 even after :put!.
+    {
+      'as the motion of an operator',
+      'd<F2>',
+      put = { lines = { 'a', 'xy', 'efgh' }, modes = 'no:2,1', unnamed = { 'bcd' } },
+      bang = { lines = { 'y', 'abcd', 'efgh' }, modes = 'no:1,1', unnamed = { 'x' } },
+    },
+    {
+      'as the motion of an operator with a count',
+      '2d<F2>',
+      put = { lines = { 'a', 'xy', 'efgh' }, modes = 'no:2,1', unnamed = { 'bcd' } },
+      bang = { lines = { 'y', 'abcd', 'efgh' }, modes = 'no:1,1', unnamed = { 'x' } },
+    },
+    {
+      'as a forced charwise motion',
+      'dv<F2>',
+      put = { lines = { 'ay', 'efgh' }, modes = 'nov:2,1', unnamed = { 'bcd', 'x' } },
+      bang = { lines = { '', 'abcd', 'efgh' }, modes = 'nov:1,1', unnamed = { 'xy' } },
+    },
+    {
+      'from Command-line mode',
+      ':<F2>let <F6> = 1<CR>',
+      typed = 1,
+      put = { lines = { 'abcd', 'xy', 'efgh' }, modes = 'c:2,1' },
+      bang = { lines = { 'xy', 'abcd', 'efgh' }, modes = 'c:1,1' },
+    },
+    {
+      'from Insert mode',
+      'A<Cmd>{put}<CR><F4>z<Esc>',
+      put = { lines = { 'abcd', 'zxy', 'efgh' }, modes = 'i:2,1' },
+      bang = { lines = { 'zxy', 'abcd', 'efgh' }, modes = 'i:1,1' },
+    },
+    {
+      'from Insert mode',
+      'A<Cmd>{put}<CR><F4>z<Esc>',
+      cmd = 'iput',
+      put = { lines = { 'abcd', 'zxy', 'efgh' }, modes = 'i:2,1' },
+      bang = { lines = { 'zxy', 'abcd', 'efgh' }, modes = 'i:1,1' },
+    },
+    {
+      'from Replace mode',
+      'R<Cmd>{put}<CR><F4>z<Esc>',
+      put = { lines = { 'abcd', 'zy', 'efgh' }, modes = 'R:2,1' },
+      bang = { lines = { 'zy', 'abcd', 'efgh' }, modes = 'R:1,1' },
+    },
+    -- The rest of the command line runs before Insert mode resumes.
+    {
+      'after i_CTRL-O',
+      'iq<C-O>:{put} | call Rec()<CR><F4>z<Esc><F4>',
+      text = 'q',
+      put = { lines = { 'aqbcd', 'zq', 'efgh' }, modes = 'niI:2,1;i:2,1;n:2,1' },
+      bang = { lines = { 'zq', 'aqbcd', 'efgh' }, modes = 'niI:1,1;i:1,1;n:1,1' },
+    },
+  }) do
+    for _, bang in ipairs({ '', '!' }) do
+      for _, reg in ipairs({ '.', 'a' }) do
+        local put = ('%s%s %s'):format(case.cmd or 'put', bang, reg)
+        it(('%s %s'):format(put, case[1]), function()
+          setup(case.text or 'xy', { 'abcd', 'efgh' })
+          exec((([=[
+            xnoremap <F2> <Cmd>{put}<CR><Cmd>call Rec()<CR>
+            snoremap <F2> <Cmd>{put}<CR><Cmd>call Rec()<CR>
+            cnoremap <F2> <Cmd>{put}<CR><Cmd>call Rec()<CR>
+            onoremap <F2> <Cmd>{put}<Bar>call Rec()<CR>
+          ]=]):gsub('{put}', put)))
+          feed((case[2]:gsub('{put}', put)))
+          local want = bang == '' and case.put or case.bang
+          eq({
+            lines = want.lines,
+            modes = want.modes,
+            unnamed = want.unnamed or { 'unnamed' },
+            typed = case.typed or 0,
+            mode = { mode = 'n', blocking = false },
+            last_mode = 'n',
+          }, {
+            lines = get_lines(),
+            modes = table.concat(eval('g:modes'), ';'),
+            unnamed = fn.getreg('"', 1, 1),
+            typed = eval('get(g:, "typed", 0)'),
+            mode = api.nvim_get_mode(),
+            last_mode = eval('g:last_mode'),
+          })
+        end)
+      end
+    end
+  end
+
+  -- The mode right after the put, as a UI typing the keys or a plugin running :put sees it.
+  for _, case in ipairs({
+    { 'A<Cmd>{put}<CR>', 'i', { 'abcd', 'zxy', 'efgh' } },
+    { 'R<Cmd>{put}<CR>', 'R', { 'abcd', 'zy', 'efgh' } },
+    { 'A', 'i', { 'abcd', 'zxy', 'efgh' }, api = true },
+  }) do
+    for _, reg in ipairs({ '.', 'a' }) do
+      local put = 'put ' .. reg
+      local keys = case[1]:gsub('{put}', put)
+      local name = case.api and ('%s, then nvim_command("%s")'):format(keys, put) or keys
+      it(('stays in mode %s after %s'):format(case[2], name), function()
+        setup('xy', { 'abcd', 'efgh' })
+        feed(keys)
+        if case.api then
+          command(put)
+        end
+        eq(
+          { { mode = case[2], blocking = false }, case[2], case[2] },
+          { api.nvim_get_mode(), fn.mode(1), eval('g:last_mode') }
+        )
+        feed('z<Esc>')
+        eq(case[3], get_lines())
+      end)
+    end
+  end
+
+  for _, reg in ipairs({ '.', 'a' }) do
+    for _, case in ipairs({
+      { '"%sp', { 'aqbqcd', 'efgh' } },
+      { 'vl"%sp', { 'aqqd', 'efgh' } },
+    }) do
+      local keys = case[1]:format(reg)
+      it(('resumes Insert mode after i_CTRL-O %s'):format(keys), function()
+        setup('q', { 'abcd', 'efgh' })
+        feed('iq<C-O>' .. keys)
+        eq(
+          { { mode = 'i', blocking = false }, 'i', case[2] },
+          { api.nvim_get_mode(), eval('g:last_mode'), get_lines() }
+        )
+      end)
+    end
+
+    it(('shows the mode message after <Cmd>put %s in Insert mode'):format(reg), function()
+      local screen = Screen.new(30, 5)
+      setup('xy', { 'cc', 'dd' })
+      command(('inoremap <F2> <Cmd>put %s<CR>'):format(reg))
+      feed('A<F2>')
+      screen:expect({
+        grid = [[
+          cc                            |
+          ^xy                            |
+          dd                            |
+          {1:~                             }|
+          {5:-- INSERT --}                  |
+        ]],
+        mode = 'insert',
+      })
+    end)
+
+    it(('shows the command line after <Cmd>put %s in Command-line mode'):format(reg), function()
+      local screen = Screen.new(30, 5)
+      setup('xy', { 'cc', 'dd' })
+      command(('cnoremap <F2> <Cmd>put %s<CR>'):format(reg))
+      feed(':let x<F2>')
+      screen:expect({
+        grid = [[
+          cc                            |
+          dd                            |
+          {1:~                             }|*2
+          :let x^                        |
+        ]],
+        mode = 'cmdline_normal',
+      })
+    end)
+
+    it(('shows the messages after :put %s'):format(reg), function()
+      local screen = Screen.new(40, 8)
+      setup('xy', { 'cc', 'dd' })
+      feed((':put %s | echo "one" | echo "two"<CR>'):format(reg))
+      screen:expect([[
+        cc                                      |
+        dd                                      |
+        {1:~                                       }|*2
+        {3:                                        }|
+        one                                     |
+        two                                     |
+        {6:Press ENTER or type command to continue}^ |
+      ]])
+    end)
+
+    it(('shows the messages before and after :put %s'):format(reg), function()
+      local screen = Screen.new(40, 8)
+      setup('xy', { 'cc', 'dd' })
+      feed((':echo "zero" | put %s | echo "one"<CR>'):format(reg))
+      screen:expect([[
+        cc                                      |
+        dd                                      |
+        {1:~                                       }|*2
+        {3:                                        }|
+        zero                                    |
+        one                                     |
+        {6:Press ENTER or type command to continue}^ |
+      ]])
+    end)
+  end
 end)

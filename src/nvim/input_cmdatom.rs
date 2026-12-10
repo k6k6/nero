@@ -1702,20 +1702,19 @@ pub fn atom_ins_end(session: &mut InsSession, busy: bool) {
         session.vsel = None;
         return;
     }
-    if mc_ins_commit() {
+    let restarting = busy || edit_state().restart_edit.get() != 0;
+    let replay = user_input
+        && !restarting
+        && (!visual || session.vis == K_VINS_KEYS || session.vsel.is_some());
+    if mc_ins_commit(replay) {
         if has_event(EVENT_CMDATOM) && !atom_composite_active() {
             atom_ins_push(session, false);
         }
         session.vsel = None;
         return;
     }
-    if !user_input
-        || busy
-        || edit_state().restart_edit.get() != 0
-        || !atom_buf_has_consumers()
-        || (visual && session.vis != K_VINS_KEYS && session.vsel.is_none())
-    {
-        if user_input && (busy || edit_state().restart_edit.get() != 0) && atom_composite_active() {
+    if !replay || !atom_buf_has_consumers() {
+        if user_input && restarting && atom_composite_active() {
             with_atom(|st| st.composite.lossy.set(true));
         }
         session.vsel = None;

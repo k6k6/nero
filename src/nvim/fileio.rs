@@ -13,8 +13,8 @@ use crate::autocmd::{
 use crate::buffer::{
     BF_CHECK_RO, BF_NEW, BF_NOTEDITED, BLN_DUMMY, Bufref, FileBuf, K_SHM_FILEINFO, K_SHM_RO,
     K_UIMESSAGES, MAXLNUM, MF_DIRTY_YES, MF_DIRTY_YES_NOSYNC, SEA_QUIT, bt_dontwrite,
-    bt_nofilename, bt_normal, buf_contents_changed, buf_is_empty, buflist_new, bufref_valid,
-    do_modelines, set_bufref, setfname, wipe_buffer,
+    bt_nofilename, bt_normal, buf_contents_changed, buflist_new, bufref_valid, do_modelines,
+    set_bufref, setfname, wipe_buffer,
 };
 use crate::buffer_updates::buf_updates_unload;
 use crate::change::{HLF_W, appended_lines_mark, save_file_ff, unchanged};
@@ -59,7 +59,8 @@ use crate::mbyte::{
 use crate::mcursor::mc_buf_clear;
 use crate::memfile::mf_fullname;
 use crate::memline::{
-    check_need_swap, ml_append, ml_delete, ml_get, ml_get_buf, ml_get_len, ml_open,
+    check_need_swap, ml_append, ml_append_buf_cstr, ml_delete, ml_delete_buf, ml_get, ml_get_buf,
+    ml_get_len, ml_open,
 };
 use crate::message::{
     emsg, msg, msg_check_for_delay, msg_clr_eos, msg_delay, msg_end, msg_may_trunc, msg_outtrans,
@@ -3139,38 +3140,43 @@ pub fn check_timestamps(focus: i32) -> i32 {
     didit
 }
 
-/// Move all the lines from buffer "frombuf" to buffer "tobuf".
-fn move_lines(frombuf: &FileBuf, tobuf: &FileBuf) -> bool {
-    let tbuf = workspace_state().curbuf.get();
-    let mut retval = true;
+/// A line could not be added to or deleted from a buffer.
+#[derive(Debug)]
+struct LinesNotMoved;
 
-    workspace_state()
-        .curbuf
-        .set(crate::globals::BufPtr::from(tobuf));
-    for lnum in 1..=frombuf.b_ml.ml_line_count.get() {
-        let p = ml_get_buf(frombuf, lnum).to_owned();
-        if !ml_append(lnum - 1, p.to_bytes(), 0, false) {
-            retval = false;
-            break;
-        }
-    }
-
-    if retval {
-        workspace_state()
-            .curbuf
-            .set(crate::globals::BufPtr::from(frombuf));
-        let mut lnum = curbuf().b_ml.ml_line_count.get();
-        while lnum > 0 {
-            if !ml_delete(lnum) {
-                retval = false;
-                break;
+/// Replaces the lines of `to` with the lines of `from`, leaving `from` without lines.
+///
+/// A buffer without lines (`ML_EMPTY`) holds one empty placeholder line. Like
+/// `readfile()`, this inserts the lines in front of the placeholder of `to` and then
+/// deletes it, so `to` ends up with exactly the lines of `from`. The text only moves
+/// and no change is reported for it, so the deleted lines do not count toward the
+/// deleted bytes of the next change.
+fn move_lines(from: &FileBuf, to: &FileBuf) -> Result<(), LinesNotMoved> {
+    let _uncounted = edit_state().pause_delete_count();
+    delete_all_lines(to)?;
+    if (from.b_ml.ml_flags.get() & ML_EMPTY) == 0 {
+        let count = from.b_ml.ml_line_count.get();
+        for lnum in 1..=count {
+            if !ml_append_buf_cstr(to, lnum - 1, ml_get_buf(from, lnum), false) {
+                return Err(LinesNotMoved);
             }
-            lnum -= 1;
+        }
+        if !ml_delete_buf(to, count + 1, false) {
+            return Err(LinesNotMoved);
         }
     }
+    delete_all_lines(from)
+}
 
-    workspace_state().curbuf.set(tbuf);
-    retval
+/// Deletes the lines of `buf` until only the placeholder of a buffer without lines
+/// remains.
+fn delete_all_lines(buf: &FileBuf) -> Result<(), LinesNotMoved> {
+    while (buf.b_ml.ml_flags.get() & ML_EMPTY) == 0 {
+        if !ml_delete_buf(buf, buf.b_ml.ml_line_count.get(), false) {
+            return Err(LinesNotMoved);
+        }
+    }
+    Ok(())
 }
 
 /// Check if buffer "buf" has been changed.
@@ -3434,7 +3440,9 @@ pub fn buf_reload(buf: &FileBuf, orig_mode: i32, reload_options: bool) {
         flags |= READ_KEEP_UNDO;
     }
 
-    if buf_is_empty(&curbuf()) || !saved {
+    // Move the text out of the way, also when the only line is empty, so that
+    // readfile() replaces it and a failed read can put it back.
+    if (curbuf().b_ml.ml_flags.get() & ML_EMPTY) != 0 || !saved {
         savebuf = crate::globals::BufPtr::NULL;
     } else {
         savebuf = crate::globals::BufPtr::from(buflist_new(None, None, 1, BLN_DUMMY));
@@ -3449,7 +3457,7 @@ pub fn buf_reload(buf: &FileBuf, orig_mode: i32, reload_options: bool) {
         if savebuf.is_null()
             || !saved
             || workspace_state().curbuf.get() != buf
-            || !move_lines(buf, savebuf.borrow())
+            || move_lines(buf, savebuf.borrow()).is_err()
         {
             semsg!(
                 tr(c"E462: Could not prepare for reloading \"%s\""),
@@ -3482,12 +3490,9 @@ pub fn buf_reload(buf: &FileBuf, orig_mode: i32, reload_options: bool) {
                 && let Some(sb) = bufref.buf_opt()
                 && workspace_state().curbuf.get() == buf
             {
-                while !buf_is_empty(&curbuf()) {
-                    if !ml_delete(buf.b_ml.ml_line_count.get()) {
-                        break;
-                    }
-                }
-                move_lines(sb, buf);
+                // Put the old text back in place of what readfile() added. If
+                // that fails there is no better place left for the text.
+                let _ = move_lines(sb, buf);
             }
         } else if workspace_state().curbuf.get() == buf {
             unchanged(buf, true, true);

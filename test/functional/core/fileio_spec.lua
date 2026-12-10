@@ -11,6 +11,7 @@ local command = n.command
 local eq = t.eq
 local neq = t.neq
 local ok = t.ok
+local pcall_err = t.pcall_err
 local feed = n.feed
 local fn = n.fn
 local nvim_prog = n.nvim_prog
@@ -46,6 +47,7 @@ describe('fileio', function()
     os.remove('Xtest-u8-int-max')
     os.remove('Xtest_fileio_chunks')
     os.remove('Xtest-overwrite-forced')
+    os.remove('Xtest-reload')
     rmdir('Xtest_startup_swapdir')
     rmdir('Xtest_backupdir')
     rmdir('Xtest_backupdir with spaces')
@@ -353,6 +355,49 @@ describe('fileio', function()
       {1:~                                       }|*2
       <erwrite-forced" [noeol] 1L, 6B written |
     ]])
+  end)
+
+  --- Edits Xtest-reload with `text`, dated so that :checktime reloads it after the next write.
+  local function edit_reload_file(text)
+    clear()
+    write_file('Xtest-reload', text)
+    local mtime = os.time() - 10
+    uv.fs_utime('Xtest-reload', mtime, mtime)
+    command('edit Xtest-reload')
+  end
+
+  for _, event in ipairs({ 'BufReadPre', 'BufReadPost' }) do
+    it('keeps the old text when ' .. event .. ' fails during a reload', function()
+      edit_reload_file('one\ntwo\n')
+      command('autocmd ' .. event .. ' Xtest-reload throw "boom"')
+      write_file('Xtest-reload', 'new\n')
+      matches('boom', pcall_err(command, 'checktime'))
+      eq({ 'one', 'two' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      eq(false, api.nvim_get_option_value('modified', {}))
+    end)
+  end
+
+  it('replaces a buffer whose only line is empty on reload', function()
+    edit_reload_file('\n')
+    write_file('Xtest-reload', 'new\ntext\n')
+    command('checktime')
+    eq({ 'new', 'text' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    eq(false, api.nvim_get_option_value('modified', {}))
+    command('undo')
+    eq({ '' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    command('write')
+    eq('\n', read_file('Xtest-reload'))
+  end)
+
+  it('keeps a buffer whose only line is empty when a reload fails', function()
+    edit_reload_file('\n')
+    command('autocmd BufReadPost Xtest-reload throw "boom"')
+    write_file('Xtest-reload', 'new\n')
+    matches('boom', pcall_err(command, 'checktime'))
+    eq({ '' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    eq(false, api.nvim_get_option_value('modified', {}))
+    command('write!')
+    eq('\n', read_file('Xtest-reload'))
   end)
 end)
 

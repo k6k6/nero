@@ -953,7 +953,7 @@ fn insert_handle_key(s: &mut InsertState) -> i32 {
             goto_normalchar = true;
         }
         c if c == b' ' as i32 || c == K_ZERO || c == NUL as i32 || c == CTRL_A => {
-            if !stuff_inserted(NUL as i32, 1, i32::from(s.c == CTRL_A)) && s.c != CTRL_A {
+            if !stuff_inserted(s.c == CTRL_A) && s.c != CTRL_A {
                 return 0;
             }
             s.inserted_space = 0;
@@ -2368,6 +2368,31 @@ pub fn free_last_insert() {
     ins_st(|st| *st.last_insert.borrow_mut() = None);
 }
 
+/// The last inserted text, saved by `save_last_insert()`.
+#[derive(Default)]
+pub struct SavedLastInsert {
+    text: Option<std::ffi::CString>,
+    skip: i32,
+}
+
+/// Saves a copy of the last inserted text, which stays in place, for
+/// `restore_last_insert()`.
+#[must_use]
+pub fn save_last_insert() -> SavedLastInsert {
+    ins_st(|st| SavedLastInsert {
+        text: st.last_insert.borrow().clone(),
+        skip: st.last_insert_skip.get(),
+    })
+}
+
+/// Restores the last inserted text saved by `save_last_insert()`.
+pub fn restore_last_insert(saved: SavedLastInsert) {
+    ins_st(|st| {
+        *st.last_insert.borrow_mut() = saved.text;
+        st.last_insert_skip.set(saved.skip);
+    });
+}
+
 pub fn beginline(flags: i32) {
     if (flags & BL_SOL) != 0 && !opt_vars().p_sol.get() {
         coladvance(&curwin(), curwin().w_curswant.get());
@@ -2555,48 +2580,46 @@ pub fn cursor_down(n: i32, upd_topline: bool) -> bool {
 }
 
 /// Stuff the last inserted text in the read buffer.
-pub fn stuff_inserted(c: i32, mut count: i32, no_esc: i32) -> bool {
-    let mut last: u8 = 0;
-    let Some(insert_cstr) = get_last_insert() else {
+///
+/// Reports E29 and stuffs nothing if nothing has been inserted yet.
+pub fn stuff_inserted(no_esc: bool) -> bool {
+    let Some(insert) = get_last_insert() else {
         emsg(gettext(E_NOINSTEXT));
         return false;
     };
-    let mut insert = insert_cstr.to_bytes();
+    stuff_insert_text(insert.to_bytes(), 1, no_esc);
+    true
+}
 
-    if c != NUL as i32 {
-        stuffchar_readbuff(c);
-    }
-
+/// Stuff `count` copies of `insert`, inserted text from [`get_last_insert`], in the read buffer,
+/// followed by ESC unless `no_esc` is set.
+pub fn stuff_insert_text(mut insert: &[u8], count: i32, no_esc: bool) {
     if let Some(pos) = insert.iter().rposition(|&b| b == ESC as u8) {
         insert = &insert[..pos];
     }
 
-    if let Some(&b) = insert.last()
-        && (b == b'0' || b == b'^')
-        && (no_esc != 0 || (insert.first() == Some(&(CTRL_D_CONST as u8)) && count > 1))
-    {
-        last = b;
+    // "0 CTRL-D" and "^ CTRL-D" delete indent: insert a trailing "0" or "^" literally when CTRL-D
+    // can follow it, typed next or starting the next copy.
+    let quote_last = no_esc || (insert.first() == Some(&(CTRL_D_CONST as u8)) && count > 1);
+    let quoted_last: Option<&[u8]> = match insert.last() {
+        Some(b'0') if quote_last => Some(b"\x16048"),
+        Some(b'^') if quote_last => Some(b"\x16^"),
+        _ => None,
+    };
+    if quoted_last.is_some() {
         insert = &insert[..insert.len() - 1];
     }
 
-    loop {
+    for _ in 0..count.max(1) {
         stuff_readbuff_len(insert);
-        if last == b'0' {
-            stuff_readbuff_len(b"\x16048");
-        } else if last == b'^' {
-            stuff_readbuff_len(b"\x16^");
-        }
-        count -= 1;
-        if count <= 0 {
-            break;
+        if let Some(quoted) = quoted_last {
+            stuff_readbuff_len(quoted);
         }
     }
 
-    if no_esc == 0 {
+    if !no_esc {
         stuffchar_readbuff(ESC);
     }
-
-    true
 }
 
 pub fn get_last_insert() -> Option<std::ffi::CString> {
@@ -2800,7 +2823,9 @@ fn ins_reg() {
         } else {
             let reg = get_yank_register(regname, YankRegMode::Paste);
 
-            if literally == CTRL_O || literally == CTRL_P {
+            // The "." register holds typed keys: insert them in this session, as do_mouse()
+            // does. do_put() would type them in a nested Normal-mode command.
+            if (literally == CTRL_O || literally == CTRL_P) && regname != b'.' as i32 {
                 redo_append_char(CTRL_R_CONST);
                 redo_append_char(literally);
                 redo_append_char(regname);

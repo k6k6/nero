@@ -1379,7 +1379,17 @@ fn gotchars_add_byte(state: &mut GotcharsState, byte: u8) -> bool {
     retval
 }
 
-fn gotchars(chars: &[u8]) {
+/// Whether `gotchars()` adds typed bytes to the `{typed}` argument that `vgetc()` passes to
+/// `vim.on_key()` callbacks with the next key it returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnKeyTyped {
+    Report,
+    /// For the command after `<Cmd>`, the text after a paste start key and the id after a Lua
+    /// mapping key, which their readers take from typeahead without returning them as keys.
+    Omit,
+}
+
+fn gotchars(chars: &[u8], on_key: OnKeyTyped) {
     for &b in chars {
         if !INP_STATE.with(|s| {
             let mut gs = s.gotchars_state.get();
@@ -1396,10 +1406,12 @@ fn gotchars(chars: &[u8]) {
         }
 
         if buflen > INP_STATE.with(|s| s.on_key_ignore_len.get()) {
-            let ignore_len = INP_STATE.with(|s| s.on_key_ignore_len.get());
-            let gotchars_buf = INP_STATE.with(|s| s.gotchars_state.get()).buf;
-            let chunk = &gotchars_buf[ignore_len..buflen];
-            with_inp_ext(|ext| ext.on_key_buf.borrow_mut().extend_from_slice(chunk));
+            if on_key == OnKeyTyped::Report {
+                let ignore_len = INP_STATE.with(|s| s.on_key_ignore_len.get());
+                let gotchars_buf = INP_STATE.with(|s| s.gotchars_state.get()).buf;
+                let chunk = &gotchars_buf[ignore_len..buflen];
+                with_inp_ext(|ext| ext.on_key_buf.borrow_mut().extend_from_slice(chunk));
+            }
             INP_STATE.with(|s| s.on_key_ignore_len.set(0));
         } else {
             INP_STATE.with(|s| {
@@ -1437,7 +1449,7 @@ fn gotchars(chars: &[u8]) {
 pub fn gotchars_ignore() {
     let nop_buf: [u8; 3] = [K_SPECIAL, KS_EXTRA, KE_IGNORE];
     INP_STATE.with(|s| s.on_key_ignore_len.set(s.on_key_ignore_len.get() + (3)));
-    gotchars(&nop_buf);
+    gotchars(&nop_buf, OnKeyTyped::Report);
 }
 
 fn ungetchars(len: i32, recorded: bool) {
@@ -1842,7 +1854,7 @@ pub fn vgetc() -> i32 {
                     .set(input_state().allow_keys.get() + (1));
                 did_inc = true;
             }
-            c = vgetorpeek(true);
+            c = vgetorpeek(true, OnKeyTyped::Report);
             if did_inc {
                 input_state()
                     .no_mapping
@@ -1858,8 +1870,8 @@ pub fn vgetc() -> i32 {
                     .no_mapping
                     .set(input_state().no_mapping.get() + (1));
                 input_state().allow_keys.set(0);
-                let c2 = vgetorpeek(true);
-                c = vgetorpeek(true);
+                let c2 = vgetorpeek(true, OnKeyTyped::Report);
+                c = vgetorpeek(true, OnKeyTyped::Report);
                 input_state()
                     .no_mapping
                     .set(input_state().no_mapping.get() - (1));
@@ -1878,10 +1890,10 @@ pub fn vgetc() -> i32 {
                     .set(input_state().no_mapping.get() + (1));
                 buf[0] = c as u8;
                 for slot in buf.iter_mut().take(n as usize).skip(1) {
-                    *slot = vgetorpeek(true) as u8;
+                    *slot = vgetorpeek(true, OnKeyTyped::Report) as u8;
                     if *slot == K_SPECIAL {
-                        vgetorpeek(true);
-                        vgetorpeek(true);
+                        vgetorpeek(true, OnKeyTyped::Report);
+                        vgetorpeek(true, OnKeyTyped::Report);
                     }
                 }
                 input_state()
@@ -1987,6 +1999,9 @@ pub fn vgetc() -> i32 {
         }
         c = K_IGNORE;
     }
+    // The callbacks and the discard can read typed keys; they are not part of
+    // the next key's {typed}.
+    with_inp_ext(|ext| ext.on_key_buf.borrow_mut().clear());
 
     if c != K_IGNORE {
         state_no_longer_safe(Some(c"key typed"));
@@ -2019,7 +2034,7 @@ pub fn vpeekc() -> i32 {
     if can_get_ungot() {
         return INP_STATE.with(|s| s.ungot.get()).c;
     }
-    vgetorpeek(false)
+    vgetorpeek(false, OnKeyTyped::Report)
 }
 
 /// Check if any character is available, also half an escape sequence.
@@ -2364,7 +2379,13 @@ fn char_iter(itp: &mut &[u8], nomap: i32) -> i32 {
     c
 }
 
-fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advance: bool) -> i32 {
+fn handle_mapping(
+    keylenp: &mut i32,
+    timedout: &bool,
+    mapdepth: &mut i32,
+    advance: bool,
+    on_key: OnKeyTyped,
+) -> i32 {
     let mut mp: Option<MatchedMap> = None;
     let mut mp_match: Option<MatchedMap> = None;
     let mut mp_match_len: i32 = 0;
@@ -2582,7 +2603,7 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
                 as usize;
             let count = (keylen - input_state().typebuf.tb_maplen.get()) as usize;
             let chunk = input_state().typebuf.tb_buf.borrow()[start..start + count].to_vec();
-            gotchars(&chunk);
+            gotchars(&chunk, on_key);
             atom_map_start(&mp.m_keys.as_bytes()[..mp.m_keylen as usize], !advance);
         }
 
@@ -2669,7 +2690,7 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
         let i = if let Some(ref map_cstr) = owned_map_str {
             let map_b = map_cstr.as_bytes();
             if keylen > input_state().typebuf.tb_maplen.get() && (save_m_mode & MODE_LANGMAP) != 0 {
-                gotchars(map_b);
+                gotchars(map_b, on_key);
             }
 
             let k_b = save_m_keys.as_bytes();
@@ -2741,7 +2762,7 @@ pub fn check_end_reg_executing(advance: bool) {
     }
 }
 
-fn vgetorpeek(advance: bool) -> i32 {
+fn vgetorpeek(advance: bool, on_key: OnKeyTyped) -> i32 {
     let mut c: i32;
     let mut timedout = false;
     let mut mapdepth: i32 = 0;
@@ -2800,13 +2821,14 @@ fn vgetorpeek(advance: bool) -> i32 {
 
                     if advance {
                         input_state().typebuf.tb_buf.borrow_mut()[0] = c as u8;
-                        gotchars(&[c as u8]);
+                        gotchars(&[c as u8], on_key);
                     }
                     msg_state().cmd_silent.set(false);
 
                     break;
                 } else if input_state().typebuf.tb_len.get() > 0 {
-                    let result = handle_mapping(&mut keylen, &timedout, &mut mapdepth, advance);
+                    let result =
+                        handle_mapping(&mut keylen, &timedout, &mut mapdepth, advance, on_key);
 
                     if result == MapResult::MapResultRetry as i32 {
                         continue;
@@ -2829,7 +2851,7 @@ fn vgetorpeek(advance: bool) -> i32 {
                                 input_state().key_typed.set(false);
                             } else {
                                 input_state().key_typed.set(true);
-                                gotchars(&[c as u8]);
+                                gotchars(&[c as u8], on_key);
                             }
                             INP_STATE.with(|s| {
                                 s.key_noremap.set(i32::from(
@@ -3382,17 +3404,17 @@ pub fn getcmdkeycmd(promptc: i32, _indent: i32, _do_concat: bool) -> Option<std:
 
     input_state().got_int.set(false);
     while c1 != NUL && !aborted {
-        if vgetorpeek(false) == NUL {
+        if vgetorpeek(false, OnKeyTyped::Omit) == NUL {
             emsg(gettext(E_CMD_MAPPING_MUST_END_WITH_CR));
             aborted = true;
             break;
         }
 
-        c1 = vgetorpeek(true);
+        c1 = vgetorpeek(true, OnKeyTyped::Omit);
 
         if c1 == K_SPECIAL as i32 {
-            c1 = vgetorpeek(true);
-            let c2 = vgetorpeek(true);
+            c1 = vgetorpeek(true, OnKeyTyped::Omit);
+            let c2 = vgetorpeek(true, OnKeyTyped::Omit);
             if c1 == KS_MODIFIER as i32 {
                 cmod = c2;
                 continue;
@@ -3452,7 +3474,7 @@ pub fn map_execute_lua(may_repeat: bool, discard: bool) -> bool {
 
     input_state().got_int.set(false);
     while c1 != NUL && !aborted {
-        c1 = vgetorpeek(true);
+        c1 = vgetorpeek(true, OnKeyTyped::Omit);
         if input_state().got_int.get() {
             aborted = true;
         } else if c1 == b'\r' as i32 || c1 == b'\n' as i32 {
@@ -3577,10 +3599,10 @@ pub fn paste_repeat(count: i32) {
 
     input_state().got_int.set(false);
     while !aborted {
-        let mut c1 = vgetorpeek(true) as u8;
+        let mut c1 = vgetorpeek(true, OnKeyTyped::Omit) as u8;
         if c1 == K_SPECIAL {
-            c1 = vgetorpeek(true) as u8;
-            let c2 = vgetorpeek(true) as u8;
+            c1 = vgetorpeek(true, OnKeyTyped::Omit) as u8;
+            let c2 = vgetorpeek(true, OnKeyTyped::Omit) as u8;
             let c = to_special(c1 as i32, c2 as i32);
             if c == K_PASTE_END {
                 break;
@@ -3640,7 +3662,8 @@ mod tests {
         let before = crate::alloc_count::allocations();
         for _ in 0..n {
             let (mut keylen, mut mapdepth) = (0, 0);
-            let result = handle_mapping(&mut keylen, &false, &mut mapdepth, true);
+            let result =
+                handle_mapping(&mut keylen, &false, &mut mapdepth, true, OnKeyTyped::Report);
             assert!(result == MapResult::MapResultGet as i32 && keylen == 0);
             del_typebuf(1, 0);
         }

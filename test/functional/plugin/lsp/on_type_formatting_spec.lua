@@ -197,4 +197,24 @@ describe('vim.lsp.on_type_formatting', function()
       )
     end)
   end)
+
+  it('formats a trigger character typed after a <Cmd> command', function()
+    exec_lua(function()
+      local win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_cursor(win, { 2, 0 })
+    end)
+    feed('A <Cmd>let g:x = 1<CR>= 5')
+    retry(2, nil, function()
+      eq(
+        {
+          'int main() {',
+          '  int hi = 5;',
+          '}',
+        },
+        exec_lua(function()
+          return vim.api.nvim_buf_get_lines(0, 0, -1, false)
+        end)
+      )
+    end)
+  end)
 end)

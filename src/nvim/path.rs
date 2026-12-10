@@ -2135,13 +2135,21 @@ pub fn path_is_absolute(fname: &[u8]) -> bool {
     }
 }
 
+/// Builds a full path from the invocation name `argv0`, based on heuristics.
+///
+/// Used when `os_exepath` fails.
 pub fn path_guess_exepath(argv0: &[u8], buf_slice: &mut [u8]) {
     let path_cstr = os_getenv_cstr(c"PATH");
+    guess_exepath(argv0, path_cstr.as_ref().map(|p| p.as_bytes()), buf_slice);
+}
+
+/// [`path_guess_exepath`] with `path` as the value of `$PATH`.
+fn guess_exepath(argv0: &[u8], path: Option<&[u8]>, buf_slice: &mut [u8]) {
     let argv0_bytes = crate::memory::bytes_until_nul(argv0);
 
     if path_is_absolute(argv0_bytes) {
         crate::memory::copy_bytes_to_c_buf(buf_slice, argv0_bytes);
-    } else if let Some(ref path_cstr) = path_cstr {
+    } else if let Some(path) = path {
         if argv0_bytes.first() == Some(&b'.') || argv0_bytes.contains(&PATHSEP) {
             if !os_dirname(buf_slice) {
                 buf_slice[0] = 0;
@@ -2149,11 +2157,7 @@ pub fn path_guess_exepath(argv0: &[u8], buf_slice: &mut [u8]) {
             crate::memory::append_bytes_to_c_buf(buf_slice, PATHSEPSTR);
             crate::memory::append_bytes_to_c_buf(buf_slice, argv0_bytes);
         } else {
-            let path_bytes = path_cstr.as_bytes();
-            let mut iter = None;
-            loop {
-                let mut dir: &[u8] = &[];
-                iter = vim_env_iter(ENV_SEPCHAR, path_bytes, iter, &mut dir);
+            for dir in vim_env_iter(ENV_SEPCHAR, path) {
                 if dir.is_empty() {
                     break;
                 }
@@ -2170,16 +2174,12 @@ pub fn path_guess_exepath(argv0: &[u8], buf_slice: &mut [u8]) {
                     to_slash(buf_slice);
                     return;
                 }
-                if iter.is_none() {
-                    break;
-                }
             }
             crate::memory::copy_bytes_to_c_buf(buf_slice, argv0_bytes);
         }
     } else {
         crate::memory::copy_bytes_to_c_buf(buf_slice, argv0_bytes);
     }
-    to_slash(buf_slice);
 }
 
 #[cfg(test)]
@@ -2719,6 +2719,67 @@ mod tests {
             assert_eq!(exp_eval_files.len(), 2);
 
             let _ = std::fs::remove_dir_all(&abs_dir);
+        }
+    }
+
+    #[test]
+    fn guess_exepath_tries_each_path_entry_once() {
+        let _editor = crate::main_init::test_editor();
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().to_str().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let mut found = format!("{dir}/{name}");
+        if cfg!(windows) {
+            found = found.replace('\\', "/");
+        }
+        let sep = char::from(ENV_SEPCHAR);
+        let skipped = format!("/{}", "p".repeat(MAXPATHL - 1));
+        let guess = |argv0: &str, path: String| {
+            let mut out = [0u8; MAXPATHL];
+            guess_exepath(argv0.as_bytes(), Some(path.as_bytes()), &mut out);
+            crate::memory::bytes_as_cstr(&out)
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let missing = "23u0293_not_in_path";
+        assert_eq!(guess(missing, format!("{dir}{sep}{skipped}")), missing);
+        assert_eq!(guess(name, format!("{dir}{sep}{skipped}")), found);
+        assert_eq!(guess(name, format!("{skipped}{sep}{dir}")), found);
+        // As upstream, an empty entry ends the search.
+        assert_eq!(guess(name, format!("{sep}{dir}")), name);
+    }
+
+    #[test]
+    fn guess_exepath_keeps_argv0_separators() {
+        let _editor = crate::main_init::test_editor();
+        let mut cwd = [0u8; MAXPATHL];
+        assert!(os_dirname(&mut cwd));
+        let cwd = crate::memory::bytes_as_cstr(&cwd).to_str().unwrap();
+        let guess = |argv0: &str, path: Option<&str>| {
+            let mut out = [0u8; MAXPATHL];
+            guess_exepath(argv0.as_bytes(), path.map(str::as_bytes), &mut out);
+            crate::memory::bytes_as_cstr(&out)
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let absolute = if cfg!(windows) {
+            r"C:\x\nvim.exe"
+        } else {
+            r"/x\nvim"
+        };
+        let in_cwd = |argv0: &str| format!("{cwd}/{argv0}");
+        for (argv0, with_path) in [
+            (absolute, absolute.to_owned()),
+            (r".\nvim.exe", in_cwd(r".\nvim.exe")),
+            (r"x/y\nvim.exe", in_cwd(r"x/y\nvim.exe")),
+            (r"x\nvim.exe", r"x\nvim.exe".to_owned()),
+        ] {
+            assert_eq!(guess(argv0, Some(cwd)), with_path);
+            assert_eq!(guess(argv0, None), argv0);
         }
     }
 }

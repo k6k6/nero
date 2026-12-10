@@ -194,6 +194,11 @@ impl EditGlobalState {
     }
 
     #[inline]
+    pub fn pause_delete_count(&'static self) -> crate::globals::ScopedCellDeltaGuard {
+        crate::globals::ScopedCellDeltaGuard::new(&self.inhibit_delete_count, 1)
+    }
+
+    #[inline]
     pub fn append_last_insert(&self, s: &[u8]) {
         if !s.is_empty() {
             self.last_insert_ga.borrow_mut().extend_from_slice(s);
@@ -7917,6 +7922,43 @@ pub fn exec_stuffed(mut cap: Option<&mut Cmdarg>) {
     {
         cap.retval |= CA_COMMAND_BUSY;
     }
+}
+
+/// Runs the stuffed keys like `exec_stuffed(None)`, from any mode, and then restores the state of
+/// the caller as `:normal` does: its mode, pending operator and `i_CTRL-O` Insert restart, which
+/// the keys run without, and its message scrolling. A restart that the keys request for a terminal
+/// buffer under `:normal` is left for `:normal` to restore.
+pub fn exec_stuffed_nested() {
+    let es = edit_state();
+    let ms = msg_state();
+    let save_state = es.state_global.get();
+    let save_finish_op = es.finish_op.get();
+    let save_opcount = es.opcount.get();
+    let save_motion_force = es.motion_force.get();
+    let save_restart_edit = es.restart_edit.get();
+    let save_force_restart_edit = es.force_restart_edit.get();
+    let save_msg_scroll = ms.msg_scroll.get();
+    let save_msg_didout = ms.msg_didout.get();
+
+    es.restart_edit.set(0);
+    es.force_restart_edit.set(false);
+    ms.msg_scroll.set(0);
+
+    exec_stuffed(None);
+
+    ms.msg_scroll.set(save_msg_scroll);
+    ms.msg_didout.set(ms.msg_didout.get() || save_msg_didout);
+    if !es.force_restart_edit.get() {
+        es.restart_edit.set(save_restart_edit);
+        es.force_restart_edit.set(save_force_restart_edit);
+    }
+    es.finish_op.set(save_finish_op);
+    es.opcount.set(save_opcount);
+    es.motion_force.set(save_motion_force);
+    es.state_global.set(save_state);
+
+    setmouse();
+    may_trigger_modechanged();
 }
 
 #[cfg(test)]

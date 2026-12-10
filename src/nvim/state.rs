@@ -1,7 +1,10 @@
 //! Core editor state loop and mode queries (`src/nvim/state.c`).
 #![forbid(unsafe_code)]
 
-use crate::autocmd::{EVENT_MODECHANGED, EVENT_SAFESTATE, apply_autocmds, has_event};
+use crate::autocmd::{
+    EVENT_MODECHANGED, EVENT_SAFESTATE, apply_autocmds, apply_autocmds_on_dispatch, has_event,
+    is_autocmd_blocked,
+};
 use crate::drawscreen::{K_OPT_VE_FLAG_BLOCK, setcursor, update_screen};
 use crate::eval::typval::{tv_dict_add_str, tv_dict_set_keys_readonly};
 use crate::eval::{get_v_event, restore_v_event};
@@ -352,7 +355,9 @@ pub fn get_mode(buf: &mut [u8; MODE_MAX_LENGTH]) -> usize {
 }
 
 pub fn may_trigger_modechanged() {
-    if !has_event(EVENT_MODECHANGED) || input_state().got_int.get() {
+    // Postpone the event (see below) where it cannot run: while interrupted
+    // or while autocommands are blocked.
+    if !has_event(EVENT_MODECHANGED) || input_state().got_int.get() || is_autocmd_blocked() {
         return;
     }
 
@@ -376,14 +381,19 @@ pub fn may_trigger_modechanged() {
 
     format_to_buf!(&mut pattern_buf[..], c"%s:%s", old_cstr, curr_cstr,);
 
-    apply_autocmds(
+    // `old_mode` is the mode that the last event reported (`:help
+    // ModeChanged`). Record the mode only when the event runs, and before its
+    // autocommands, which can change the mode and report it again. A skipped
+    // event is postponed: the next call reports the net change, so changes
+    // undone in between are not reported.
+    apply_autocmds_on_dispatch(
         EVENT_MODECHANGED,
         Some(crate::memory::bytes_as_cstr(&pattern_buf)),
         None,
         false,
         curbuf_opt().as_deref(),
+        &|| edit_state().last_mode.set(curr_mode),
     );
-    edit_state().last_mode.set(curr_mode);
 
     restore_v_event(&v_event, &mut save_v_event);
 }

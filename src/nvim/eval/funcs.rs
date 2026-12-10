@@ -7647,19 +7647,10 @@ fn get_xdg_var_list(xdg: XDGVarType, rettv: &mut TypVal) {
     let Some(dirs) = stdpaths_get_xdg_var(xdg) else {
         return;
     };
-    let dirs_bytes = dirs.as_bytes();
-    let mut iter = None;
     let appname = get_appname(false);
-    loop {
-        let mut dir: &[u8] = &[];
-        iter = vim_env_iter(ENV_SEPCHAR, dirs_bytes, iter, &mut dir);
-        if !dir.is_empty() {
-            let dir_with_nvim = concat_fnames_cstr(dir, appname.to_bytes(), true);
-            tv_list_append_string(&list, Some(dir_with_nvim.as_c_str()), -1);
-        }
-        if iter.is_none() {
-            break;
-        }
+    for dir in vim_env_iter(ENV_SEPCHAR, dirs.as_bytes()).filter(|dir| !dir.is_empty()) {
+        let dir_with_nvim = concat_fnames_cstr(dir, appname.to_bytes(), true);
+        tv_list_append_string(&list, Some(dir_with_nvim.as_c_str()), -1);
     }
 }
 

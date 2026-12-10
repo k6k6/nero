@@ -1054,6 +1054,40 @@ describe('lua: nvim_buf_attach on_bytes', function()
       }
     end)
 
+    for _, event in ipairs({ 'BufReadPre', 'BufReadPost' }) do
+      it('checktime autoread failing in ' .. event, function()
+        write_file('Xtest-reload', 'old line 1\nold line 2\n')
+        local atime = os.time() - 10
+        vim.uv.fs_utime('Xtest-reload', atime, atime)
+        command 'e Xtest-reload'
+        command 'set autoread'
+        command('autocmd ' .. event .. ' Xtest-reload throw "boom"')
+
+        local check_events = setup_eventcheck(verify, nil)
+        exec_lua(function()
+          vim.api.nvim_buf_attach(0, false, {
+            utf_sizes = true,
+            on_lines = function(_, _, _, _, _, _, old_bytes, old_codepoints, old_codeunits)
+              vim.g.test_old_sizes = { old_bytes, old_codepoints, old_codeunits }
+            end,
+          })
+        end)
+
+        write_file('Xtest-reload', 'new line 1\n')
+        matches('boom', pcall_err(command, 'checktime'))
+        check_events {}
+        eq({ 'old line 1', 'old line 2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+
+        -- The failed reload sent no events, so the next change reports only its own bytes.
+        local tick = api.nvim_buf_get_changedtick(0)
+        feed 'dd'
+        check_events {
+          { 'test1', 'bytes', 1, tick, 0, 0, 0, 1, 0, 11, 0, 0, 0 },
+        }
+        eq({ 11, 11, 11 }, api.nvim_get_var('test_old_sizes'))
+      end)
+    end
+
     it('tab with noexpandtab and softtabstop', function()
       command('set noet')
       command('set ts=4')

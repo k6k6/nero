@@ -96,6 +96,8 @@ describe("preserve and (R)ecover with custom 'directory'", function()
 
     if type(expected_text) == 'function' then
       expected_text()
+    elseif type(expected_text) == 'table' then
+      eq(expected_text, api.nvim_buf_get_lines(0, 0, -1, false))
     else
       expect(expected_text or 'sometext')
     end
@@ -168,6 +170,29 @@ describe("preserve and (R)ecover with custom 'directory'", function()
       ]])
       )
     end)
+  end)
+
+  it('recovers changed pages after incremental preserves and a page split', function()
+    local path = setup_swapname()
+    local rows = {}
+    for i = 1, 1500 do
+      rows[i] = ('record %04d %s'):format(i, ('a'):rep(90))
+    end
+    api.nvim_buf_set_lines(0, 0, -1, false, rows)
+    command('preserve')
+    for _, i in ipairs({ 11, 12, 405, 1099, 1499 }) do
+      rows[i] = 'updated ' .. i
+      api.nvim_buf_set_lines(0, i - 1, i, true, { rows[i] })
+    end
+    command('preserve')
+    rows[405] = ('b'):rep(12290)
+    api.nvim_buf_set_lines(0, 404, 405, true, { rows[405] })
+    command('preserve')
+    rows[1099] = 'last change'
+    api.nvim_buf_set_lines(0, 1098, 1099, true, { rows[1099] })
+    command('preserve')
+    eq(0, uv.kill(eval('getpid()'), 'sigkill'))
+    test_recover(path, rows)
   end)
 
   it('closing stdio channel without :preserve #22096', function()
