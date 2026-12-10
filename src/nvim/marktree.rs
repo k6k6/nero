@@ -388,6 +388,14 @@ const fn pos_less(a: MTPos, b: MTPos) -> bool {
     !pos_leq(b, a)
 }
 
+/// Whether a mark at `pos` sorts before `boundary`. A mark at the boundary
+/// does unless it has right gravity.
+#[inline]
+const fn mark_precedes(pos: MTPos, right_gravity: bool, boundary: MTPos) -> bool {
+    pos_less(pos, boundary)
+        || (pos.row == boundary.row && pos.col == boundary.col && !right_gravity)
+}
+
 #[inline]
 fn relative(base: MTPos, val: &mut MTPos) {
     debug_assert!(pos_leq(base, *val));
@@ -2516,6 +2524,181 @@ pub fn marktree_move_region(
     }
 }
 
+/// Returns where [`marktree_splice`] moves a mark at `pos`.
+pub fn marktree_splice_pos(
+    pos: MTPos,
+    right_gravity: bool,
+    start: MTPos,
+    old_extent: MTPos,
+    new_extent: MTPos,
+) -> MTPos {
+    if mark_precedes(pos, right_gravity, start) {
+        return pos;
+    }
+    let mut old_end = old_extent;
+    unrelative(start, &mut old_end);
+    let mut new_end = new_extent;
+    unrelative(start, &mut new_end);
+    if mark_precedes(pos, right_gravity, old_end) {
+        return if right_gravity { new_end } else { start };
+    }
+    let mut moved = pos;
+    relative(old_end, &mut moved);
+    unrelative(new_end, &mut moved);
+    moved
+}
+
+/// Returns where [`marktree_move_region`] moves a mark at `pos`.
+pub fn marktree_move_region_pos(
+    pos: MTPos,
+    right_gravity: bool,
+    start: MTPos,
+    extent: MTPos,
+    new: MTPos,
+) -> MTPos {
+    let mut end = extent;
+    unrelative(start, &mut end);
+    if !mark_precedes(pos, right_gravity, start) && mark_precedes(pos, right_gravity, end) {
+        let mut moved = pos;
+        relative(start, &mut moved);
+        unrelative(new, &mut moved);
+        return moved;
+    }
+    let empty = MTPos::default();
+    let pos = marktree_splice_pos(pos, right_gravity, start, extent, empty);
+    marktree_splice_pos(pos, right_gravity, new, empty, extent)
+}
+
+/// Where right-gravity marks would be: at `start`, and at the start of each
+/// of the `len - 1` rows after it. Edits keep them in this form, though
+/// they can split it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowStarts {
+    pub start: MTPos,
+    pub len: i32,
+}
+
+impl RowStarts {
+    /// The position of mark `i`.
+    pub fn pos(self, i: i32) -> MTPos {
+        if i == 0 {
+            self.start
+        } else {
+            MTPos {
+                row: self.start.row + i,
+                col: 0,
+            }
+        }
+    }
+
+    /// Marks `from` up to `to`, if any.
+    fn part(self, from: i32, to: i32) -> Option<Self> {
+        (from < to).then(|| Self {
+            start: self.pos(from),
+            len: to - from,
+        })
+    }
+
+    /// The first mark at or after `pos`, or `len`.
+    fn first_from(self, pos: MTPos) -> i32 {
+        if pos_leq(pos, self.start) {
+            return 0;
+        }
+        (pos.row + i32::from(pos.col > 0) - self.start.row).clamp(1, self.len)
+    }
+
+    /// The first mark after `pos`, or `len`.
+    fn first_after(self, pos: MTPos) -> i32 {
+        if pos_less(pos, self.start) {
+            return 0;
+        }
+        (pos.row + 1 - self.start.row).clamp(1, self.len)
+    }
+
+    /// Moves the marks like [`marktree_splice`], passing them to `emit` in
+    /// one or two parts. Marks moved to the same position become one.
+    pub fn splice(
+        self,
+        start: MTPos,
+        old_extent: MTPos,
+        new_extent: MTPos,
+        emit: &mut impl FnMut(Self),
+    ) {
+        let moved = self.first_from(start);
+        if let Some(kept) = self.part(0, moved) {
+            emit(kept);
+        }
+        if moved == self.len {
+            return;
+        }
+        let mut old_end = old_extent;
+        unrelative(start, &mut old_end);
+        // Marks up to the end of the old text all move to the end of the new
+        // text. The rest keep their distance from it.
+        let shifted = self.first_after(old_end).max(moved);
+        emit(Self {
+            start: marktree_splice_pos(self.pos(moved), true, start, old_extent, new_extent),
+            len: self.len - shifted + i32::from(shifted > moved),
+        });
+    }
+
+    /// Moves the marks like [`marktree_move_region`], passing them to `emit`
+    /// in up to nine parts.
+    pub fn move_region(self, start: MTPos, extent: MTPos, new: MTPos, emit: &mut impl FnMut(Self)) {
+        let mut end = extent;
+        unrelative(start, &mut end);
+        let inside = self.first_from(start);
+        let after = self.first_from(end).max(inside);
+        if let Some(before) = self.part(0, inside) {
+            before.move_outside_region(start, extent, new, emit);
+        }
+        if let Some(moved) = self.part(inside, after) {
+            emit(Self {
+                start: marktree_move_region_pos(moved.start, true, start, extent, new),
+                len: moved.len,
+            });
+        }
+        if let Some(after) = self.part(after, self.len) {
+            after.move_outside_region(start, extent, new, emit);
+        }
+    }
+
+    fn move_outside_region(
+        self,
+        start: MTPos,
+        extent: MTPos,
+        new: MTPos,
+        emit: &mut impl FnMut(Self),
+    ) {
+        let empty = MTPos::default();
+        self.splice(start, extent, empty, &mut |part: Self| {
+            part.splice(new, empty, extent, &mut *emit);
+        });
+    }
+
+    /// Sorts `parts` and joins the ones that overlap or adjoin. The parts
+    /// keep the same positions.
+    pub fn merge(parts: &mut Vec<Self>) {
+        parts.sort_unstable_by_key(|part| (part.start.row, part.start.col));
+        let mut kept = 0;
+        for i in 1..parts.len() {
+            let part = parts[i];
+            let last = &mut parts[kept];
+            if part.start == last.start
+                || (part.start.col == 0
+                    && part.start.row > last.start.row
+                    && part.start.row <= last.start.row + last.len)
+            {
+                last.len = last.len.max(part.start.row + part.len - last.start.row);
+            } else {
+                kept += 1;
+                parts[kept] = part;
+            }
+        }
+        parts.truncate(kept + 1);
+    }
+}
+
 pub fn marktree_lookup_ns(
     b: &MarkTree,
     ns: u32,
@@ -3118,5 +3301,205 @@ mod tests {
         assert!(marktree_check_intersections(&mut tree));
         marktree_splice(&mut tree, 48, 0, 139, 0, 0, 0);
         assert!(marktree_check_intersections(&mut tree));
+    }
+
+    fn grid(rows: i32, cols: i32) -> impl Iterator<Item = MTPos> {
+        (0..rows).flat_map(move |row| (0..cols).map(move |col| MTPos { row, col }))
+    }
+
+    /// Insertions, deletions, joins, splits and replacements combine these.
+    const EXTENTS: [MTPos; 6] = [
+        MTPos { row: 0, col: 0 },
+        MTPos { row: 0, col: 1 },
+        MTPos { row: 0, col: 2 },
+        MTPos { row: 1, col: 0 },
+        MTPos { row: 1, col: 2 },
+        MTPos { row: 2, col: 1 },
+    ];
+
+    /// Puts a mark of each gravity at every grid position, applies `edit`
+    /// and compares each mark with `expect`.
+    fn check_mark_positions(
+        edit: impl FnOnce(&mut MarkTree),
+        expect: impl Fn(MTPos, bool) -> MTPos,
+    ) {
+        let mut tree = MarkTree::new();
+        let mut marks = Vec::new();
+        for pos in grid(5, 4) {
+            for right_gravity in [false, true] {
+                let id = marks.len() as u32 + 1;
+                marktree_put_test(
+                    &mut tree,
+                    1,
+                    id,
+                    pos.row,
+                    pos.col,
+                    right_gravity,
+                    -1,
+                    -1,
+                    false,
+                    false,
+                );
+                marks.push((id, pos, right_gravity));
+            }
+        }
+        edit(&mut tree);
+        marktree_check(&tree);
+        for (id, pos, right_gravity) in marks {
+            assert_eq!(
+                marktree_lookup_ns(&tree, 1, id, false, None).pos,
+                expect(pos, right_gravity),
+                "mark at {pos:?}, right_gravity {right_gravity}",
+            );
+        }
+    }
+
+    #[test]
+    fn splice_pos_matches_marktree_splice() {
+        for start in grid(3, 3) {
+            for old in EXTENTS {
+                for new in EXTENTS {
+                    check_mark_positions(
+                        |tree| {
+                            marktree_splice(
+                                tree, start.row, start.col, old.row, old.col, new.row, new.col,
+                            );
+                        },
+                        |pos, right_gravity| {
+                            marktree_splice_pos(pos, right_gravity, start, old, new)
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn move_region_pos_matches_marktree_move_region() {
+        for start in grid(3, 3) {
+            for extent in &EXTENTS[1..] {
+                for new in grid(3, 3) {
+                    check_mark_positions(
+                        |tree| {
+                            marktree_move_region(
+                                tree, start.row, start.col, extent.row, extent.col, new.row,
+                                new.col,
+                            );
+                        },
+                        |pos, right_gravity| {
+                            marktree_move_region_pos(pos, right_gravity, start, *extent, new)
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    const ROW_STARTS: [RowStarts; 4] = [
+        RowStarts {
+            start: MTPos { row: 0, col: 0 },
+            len: 5,
+        },
+        RowStarts {
+            start: MTPos { row: 0, col: 2 },
+            len: 4,
+        },
+        RowStarts {
+            start: MTPos { row: 1, col: 1 },
+            len: 3,
+        },
+        RowStarts {
+            start: MTPos { row: 2, col: 0 },
+            len: 1,
+        },
+    ];
+
+    /// The positions in order, without repeats.
+    fn distinct(positions: impl IntoIterator<Item = MTPos>) -> Vec<(i32, i32)> {
+        let mut positions: Vec<_> = positions.into_iter().map(|p| (p.row, p.col)).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// Puts a right-gravity mark at each position of `starts`, applies
+    /// `edit` to them and `edit_starts` to `starts`, and compares the
+    /// positions. Returns the number of parts `edit_starts` made.
+    fn check_row_starts(
+        starts: RowStarts,
+        edit: impl FnOnce(&mut MarkTree),
+        edit_starts: impl FnOnce(&mut dyn FnMut(RowStarts)),
+    ) -> usize {
+        let mut tree = MarkTree::new();
+        for i in 0..starts.len {
+            let pos = starts.pos(i);
+            marktree_put_test(
+                &mut tree,
+                1,
+                i as u32 + 1,
+                pos.row,
+                pos.col,
+                true,
+                -1,
+                -1,
+                false,
+                false,
+            );
+        }
+        edit(&mut tree);
+        let mut parts = Vec::new();
+        edit_starts(&mut |part| parts.push(part));
+        assert!(parts.iter().all(|part| part.len > 0), "{parts:?}");
+        let marks =
+            (0..starts.len).map(|i| marktree_lookup_ns(&tree, 1, i as u32 + 1, false, None).pos);
+        let tracked = parts
+            .iter()
+            .flat_map(|part| (0..part.len).map(|i| part.pos(i)));
+        assert_eq!(distinct(tracked), distinct(marks), "{starts:?}");
+        parts.len()
+    }
+
+    #[test]
+    fn row_starts_splice_like_marks() {
+        for starts in ROW_STARTS {
+            for start in grid(3, 3) {
+                for old in EXTENTS {
+                    for new in EXTENTS {
+                        let parts = check_row_starts(
+                            starts,
+                            |tree| {
+                                marktree_splice(
+                                    tree, start.row, start.col, old.row, old.col, new.row, new.col,
+                                );
+                            },
+                            |mut emit| starts.splice(start, old, new, &mut emit),
+                        );
+                        assert!(parts <= 2);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_starts_move_like_marks() {
+        for starts in ROW_STARTS {
+            for start in grid(3, 3) {
+                for extent in &EXTENTS[1..] {
+                    for new in grid(3, 3) {
+                        check_row_starts(
+                            starts,
+                            |tree| {
+                                marktree_move_region(
+                                    tree, start.row, start.col, extent.row, extent.col, new.row,
+                                    new.col,
+                                );
+                            },
+                            |mut emit| starts.move_region(start, *extent, new, &mut emit),
+                        );
+                    }
+                }
+            }
+        }
     }
 }

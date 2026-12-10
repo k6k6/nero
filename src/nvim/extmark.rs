@@ -1,6 +1,9 @@
 //! Extended marks for plugins (`src/nvim/extmark.c`).
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
+use std::rc::Weak;
+
 use crate::buffer::{FileBuf, K_EXTMARK_NO_UNDO, MAXLNUM};
 use crate::buffer_updates::buf_updates_send_splice;
 use crate::cursor::{Colnr, CursorPos, Linenr};
@@ -11,13 +14,13 @@ use crate::decoration::{
 use crate::globals::*;
 use crate::marktree::{
     DECOR_HIGHLIGHT_INLINE_INIT, DecorInlineData, MT_FLAG_DECOR_HL, MT_FLAG_DECOR_SIGNTEXT,
-    MT_FLAG_EXTERNAL_MASK, MT_FLAG_INVALID, MTKey, MTPair, MTPos, MarkTreeIter, marktree_clear,
-    marktree_del_itr, marktree_get_alt, marktree_get_altpos, marktree_itr_current,
+    MT_FLAG_EXTERNAL_MASK, MT_FLAG_INVALID, MTKey, MTPair, MTPos, MarkTreeIter, RowStarts,
+    marktree_clear, marktree_del_itr, marktree_get_alt, marktree_get_altpos, marktree_itr_current,
     marktree_itr_get, marktree_itr_get_ext, marktree_itr_get_overlap, marktree_itr_next,
     marktree_itr_step_overlap, marktree_lookup, marktree_lookup_ns, marktree_move,
-    marktree_move_region, marktree_put, marktree_revise_meta, marktree_splice, mt_decor,
-    mt_decor_any, mt_end, mt_flags, mt_invalid, mt_invalidate, mt_lookup_id, mt_lookup_key,
-    mt_no_undo, mt_paired, mt_right, mtpair_from,
+    marktree_move_region, marktree_move_region_pos, marktree_put, marktree_revise_meta,
+    marktree_splice, marktree_splice_pos, mt_decor, mt_decor_any, mt_end, mt_flags, mt_invalid,
+    mt_invalidate, mt_lookup_id, mt_lookup_key, mt_no_undo, mt_paired, mt_right, mtpair_from,
 };
 use crate::mcursor::{mc_ns_cleared, mc_ns_clearing, mc_on_extmark_set};
 use crate::memline::ml_find_line_or_offset;
@@ -702,6 +705,7 @@ pub fn extmark_free_all(buf: &FileBuf) {
     }
 
     buf.with_extmark_ns_mut(|ns_map| ns_map.clear());
+    buf.with_splice_trackers_mut(|trackers| trackers.sets.clear());
 }
 
 /// Invalidate extmarks between range and copy to undo header (`extmark_splice_delete`).
@@ -1000,6 +1004,23 @@ pub fn extmark_splice_impl(
     buf.with_marktree_mut(|mt| {
         marktree_splice(mt, start_row, start_col, old_row, old_col, new_row, new_col);
     });
+    move_tracked(
+        buf,
+        Edit::Splice {
+            start: MTPos {
+                row: start_row,
+                col: start_col,
+            },
+            old_extent: MTPos {
+                row: old_row,
+                col: old_col,
+            },
+            new_extent: MTPos {
+                row: new_row,
+                col: new_col,
+            },
+        },
+    );
 
     if old_row > 0 || new_row > 0 {
         let row2 = (buf.b_ml.ml_line_count.get() - 1).min(start_row + new_row);
@@ -1116,6 +1137,23 @@ pub fn extmark_move_region(
             mt, start_row, start_col, extent_row, extent_col, new_row, new_col,
         );
     });
+    move_tracked(
+        buf,
+        Edit::MoveRegion {
+            start: MTPos {
+                row: start_row,
+                col: start_col,
+            },
+            extent: MTPos {
+                row: extent_row,
+                col: extent_col,
+            },
+            new: MTPos {
+                row: new_row,
+                col: new_col,
+            },
+        },
+    );
 
     buf_signcols_count_range(buf, row1, row2, 0, K_NONE);
 
@@ -1154,9 +1192,204 @@ pub fn extmark_move_region(
     }
 }
 
+/// Which way a [`SpliceTracker`] position moves when text is inserted at
+/// it, like an extmark's `right_gravity`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gravity {
+    /// Stays before the inserted text.
+    Left,
+    /// Moves after the inserted text.
+    Right,
+}
+
+struct TrackedSet {
+    id: u64,
+    points: Vec<(MTPos, Gravity)>,
+    rows: Vec<RowStarts>,
+}
+
+/// The positions that [`SpliceTracker`]s keep in a buffer.
+#[derive(Default)]
+pub struct SpliceTrackers {
+    next_id: u64,
+    sets: Vec<TrackedSet>,
+}
+
+/// Keeps positions in a buffer where extmarks would be: `N` points with
+/// their own gravity, and the starts of a range of rows with right gravity.
+///
+/// The positions follow every splice of the buffer's text, including the
+/// ones undo and redo make, until the tracker is dropped. They are not
+/// marks: the extmark API, decorations and `on_bytes` do not see them, and
+/// undo does not restore a position inside deleted text. Freeing the
+/// buffer's extmarks forgets them.
+#[must_use]
+pub struct SpliceTracker<const N: usize> {
+    buf: Weak<FileBuf>,
+    id: u64,
+}
+
+impl<const N: usize> SpliceTracker<N> {
+    pub fn new(buf: &FileBuf, points: [(MTPos, Gravity); N], rows: Range<i32>) -> Self {
+        debug_assert!(
+            std::ptr::eq(buf.self_weak.as_ptr(), buf),
+            "tracked buffer is not shared"
+        );
+        let rows = (!rows.is_empty())
+            .then(|| RowStarts {
+                start: MTPos {
+                    row: rows.start,
+                    col: 0,
+                },
+                len: rows.end - rows.start,
+            })
+            .into_iter()
+            .collect();
+        let id = buf.with_splice_trackers_mut(|trackers| {
+            let id = trackers.next_id;
+            trackers.next_id += 1;
+            trackers.sets.push(TrackedSet {
+                id,
+                points: Vec::from(points),
+                rows,
+            });
+            id
+        });
+        Self {
+            buf: buf.self_weak.clone(),
+            id,
+        }
+    }
+
+    fn with_set<R>(&self, buf: &FileBuf, f: impl FnOnce(&TrackedSet) -> R) -> Option<R> {
+        if !std::ptr::eq(self.buf.as_ptr(), buf) {
+            return None;
+        }
+        buf.with_splice_trackers(|trackers| {
+            trackers.sets.iter().find(|set| set.id == self.id).map(f)
+        })
+    }
+
+    /// Returns the points, or `None` when `buf` is not the tracked buffer or
+    /// its extmarks were freed.
+    pub fn positions(&self, buf: &FileBuf) -> Option<[MTPos; N]> {
+        self.with_set(buf, |set| std::array::from_fn(|i| set.points[i].0))
+    }
+
+    /// Returns the rows that the row starts are on, as sorted ranges that
+    /// neither overlap nor touch, or `None` like [`Self::positions`].
+    pub fn rows(&self, buf: &FileBuf) -> Option<Vec<Range<i32>>> {
+        self.with_set(buf, |set| {
+            let mut rows: Vec<Range<i32>> = set
+                .rows
+                .iter()
+                .map(|part| part.start.row..part.start.row + part.len)
+                .collect();
+            rows.sort_unstable_by_key(|rows| rows.start);
+            rows.dedup_by(|next, prev| {
+                let joined = next.start <= prev.end;
+                if joined {
+                    prev.end = prev.end.max(next.end);
+                }
+                joined
+            });
+            rows
+        })
+    }
+}
+
+impl<const N: usize> Drop for SpliceTracker<N> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.upgrade() {
+            buf.with_splice_trackers_mut(|trackers| {
+                trackers.sets.retain(|set| set.id != self.id);
+            });
+        }
+    }
+}
+
+/// A change that moves extmarks.
+#[derive(Clone, Copy)]
+enum Edit {
+    Splice {
+        start: MTPos,
+        old_extent: MTPos,
+        new_extent: MTPos,
+    },
+    MoveRegion {
+        start: MTPos,
+        extent: MTPos,
+        new: MTPos,
+    },
+}
+
+impl Edit {
+    fn pos(self, pos: MTPos, gravity: Gravity) -> MTPos {
+        let right_gravity = gravity == Gravity::Right;
+        match self {
+            Self::Splice {
+                start,
+                old_extent,
+                new_extent,
+            } => marktree_splice_pos(pos, right_gravity, start, old_extent, new_extent),
+            Self::MoveRegion { start, extent, new } => {
+                marktree_move_region_pos(pos, right_gravity, start, extent, new)
+            }
+        }
+    }
+
+    fn row_starts(self, starts: RowStarts, emit: &mut impl FnMut(RowStarts)) {
+        match self {
+            Self::Splice {
+                start,
+                old_extent,
+                new_extent,
+            } => starts.splice(start, old_extent, new_extent, emit),
+            Self::MoveRegion { start, extent, new } => {
+                starts.move_region(start, extent, new, emit);
+            }
+        }
+    }
+}
+
+/// Moves the positions tracked in `buf` like its extmarks.
+fn move_tracked(buf: &FileBuf, edit: Edit) {
+    buf.with_splice_trackers_mut(|trackers| {
+        for set in &mut trackers.sets {
+            set.follow(edit);
+        }
+    });
+}
+
+impl TrackedSet {
+    /// Moves the positions like `edit` moves extmarks. Every splice calls
+    /// [`move_tracked`], and few have trackers, so this stays out of line.
+    #[inline(never)]
+    fn follow(&mut self, edit: Edit) {
+        for (pos, gravity) in &mut self.points {
+            *pos = edit.pos(*pos, *gravity);
+        }
+        let parts = self.rows.len();
+        for i in 0..parts {
+            let mut first = true;
+            edit.row_starts(self.rows[i], &mut |part| {
+                if std::mem::take(&mut first) {
+                    self.rows[i] = part;
+                } else {
+                    self.rows.push(part);
+                }
+            });
+        }
+        if self.rows.len() > parts {
+            RowStarts::merge(&mut self.rows);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::marktree::marktree_put_test;
 
     #[test]
     fn extmark_undo_vec_and_map_destroy_work() {
@@ -1170,5 +1403,194 @@ mod tests {
         })];
         assert_eq!(v.len(), 1);
         drop(v);
+    }
+
+    const ROWS: i32 = 5;
+    const COLS: i32 = 4;
+    const POINTS: usize = (ROWS * COLS * 2) as usize;
+
+    /// A point of each gravity at every position of a grid.
+    fn grid_points() -> [(MTPos, Gravity); POINTS] {
+        std::array::from_fn(|i| {
+            let cell = i as i32 / 2;
+            let pos = MTPos {
+                row: cell / COLS,
+                col: cell % COLS,
+            };
+            (pos, [Gravity::Left, Gravity::Right][i % 2])
+        })
+    }
+
+    fn mark_positions(buf: &FileBuf) -> [MTPos; POINTS] {
+        buf.with_marktree(|mt| {
+            std::array::from_fn(|i| marktree_lookup_ns(mt, 1, i as u32 + 1, false, None).pos)
+        })
+    }
+
+    fn splice(buf: &FileBuf, start: (i32, Colnr), old: (i32, Colnr), new: (i32, Colnr)) {
+        extmark_splice_impl(
+            buf,
+            start.0,
+            start.1,
+            0,
+            old.0,
+            old.1,
+            0,
+            new.0,
+            new.1,
+            0,
+            K_EXTMARK_NO_UNDO,
+        );
+    }
+
+    fn move_region(buf: &FileBuf, start: (i32, Colnr), extent: (i32, Colnr), new: (i32, Colnr)) {
+        extmark_move_region(
+            buf,
+            start.0,
+            start.1,
+            0,
+            extent.0,
+            extent.1,
+            0,
+            new.0,
+            new.1,
+            0,
+            K_EXTMARK_NO_UNDO,
+        );
+    }
+
+    fn tracked_sets(buf: &FileBuf) -> usize {
+        buf.with_splice_trackers(|trackers| trackers.sets.len())
+    }
+
+    /// The rows of the right-gravity marks at the start of `rows`, as sorted
+    /// ranges that neither overlap nor touch.
+    fn mark_rows(buf: &FileBuf, rows: Range<i32>) -> Vec<Range<i32>> {
+        let mut rows: Vec<i32> = buf.with_marktree(|mt| {
+            rows.map(|row| {
+                let id = (row * COLS * 2 + 2) as u32;
+                marktree_lookup_ns(mt, 1, id, false, None).pos.row
+            })
+            .collect()
+        });
+        rows.sort_unstable();
+        rows.dedup();
+        let mut runs: Vec<Range<i32>> = Vec::new();
+        for row in rows {
+            match runs.last_mut() {
+                Some(run) if run.end == row => run.end += 1,
+                _ => runs.push(row..row + 1),
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn tracked_positions_follow_extmarks() {
+        let buf = FileBuf::new_rc();
+        let points = grid_points();
+        buf.with_marktree_mut(|mt| {
+            for (i, (pos, gravity)) in points.iter().enumerate() {
+                let right_gravity = *gravity == Gravity::Right;
+                marktree_put_test(
+                    mt,
+                    1,
+                    i as u32 + 1,
+                    pos.row,
+                    pos.col,
+                    right_gravity,
+                    -1,
+                    -1,
+                    false,
+                    false,
+                );
+            }
+        });
+        let tracker = SpliceTracker::new(&buf, points, 1..ROWS);
+        let check = |edit: &str| {
+            assert_eq!(
+                tracker.positions(&buf),
+                Some(mark_positions(&buf)),
+                "after {edit}"
+            );
+            assert_eq!(
+                tracker.rows(&buf),
+                Some(mark_rows(&buf, 1..ROWS)),
+                "rows after {edit}"
+            );
+        };
+
+        check("nothing");
+        splice(&buf, (1, 1), (0, 0), (0, 2));
+        check("insert");
+        splice(&buf, (2, 0), (0, 0), (2, 0));
+        check("add rows");
+        splice(&buf, (2, 2), (0, 0), (1, 0));
+        check("split");
+        move_region(&buf, (3, 0), (1, 0), (0, 0));
+        check("move a row to the top");
+        splice(&buf, (0, 3), (1, 0), (0, 0));
+        check("join");
+        splice(&buf, (1, 1), (2, 1), (0, 0));
+        check("delete rows");
+        splice(&buf, (0, 1), (1, 2), (2, 1));
+        check("replace");
+        move_region(&buf, (0, 0), (1, 0), (2, 0));
+        check("move down");
+        move_region(&buf, (2, 1), (1, 2), (0, 2));
+        check("move up");
+        splice(&buf, (0, 0), (4, 0), (0, 0));
+        check("delete all rows");
+    }
+
+    #[test]
+    fn trackers_follow_only_their_buffer() {
+        let buf = FileBuf::new_rc();
+        let other = FileBuf::new_rc();
+        let pos = MTPos { row: 1, col: 1 };
+        let tracker = SpliceTracker::new(&buf, [(pos, Gravity::Left)], 0..2);
+        let other_tracker = SpliceTracker::new(&other, [(pos, Gravity::Left)], 0..2);
+        let other_rows = other_tracker.rows(&other);
+
+        splice(&buf, (1, 0), (0, 0), (1, 0));
+        assert_eq!(tracker.positions(&buf), Some([MTPos { row: 2, col: 1 }]));
+        assert_eq!(tracker.rows(&buf), Some(vec![0..1, 2..3]));
+        assert_eq!(tracker.positions(&other), None);
+        assert_eq!(tracker.rows(&other), None);
+        assert_eq!(other_tracker.positions(&other), Some([pos]));
+        assert_eq!(other_tracker.rows(&other), other_rows);
+    }
+
+    #[test]
+    fn dropping_a_tracker_forgets_only_its_positions() {
+        let buf = FileBuf::new_rc();
+        let pos = MTPos { row: 0, col: 0 };
+        let outer = SpliceTracker::new(&buf, [(pos, Gravity::Right)], 0..0);
+        {
+            let inner = SpliceTracker::new(&buf, [(pos, Gravity::Left)], 0..0);
+            assert_eq!(tracked_sets(&buf), 2);
+            splice(&buf, (0, 0), (0, 0), (0, 2));
+            assert_eq!(inner.positions(&buf), Some([pos]));
+        }
+        assert_eq!(tracked_sets(&buf), 1);
+        splice(&buf, (0, 0), (0, 0), (0, 1));
+        assert_eq!(outer.positions(&buf), Some([MTPos { row: 0, col: 3 }]));
+        assert_eq!(outer.rows(&buf), Some(vec![]));
+        drop(outer);
+        assert_eq!(tracked_sets(&buf), 0);
+    }
+
+    #[test]
+    fn freeing_extmarks_forgets_tracked_positions() {
+        let buf = FileBuf::new_rc();
+        let other = FileBuf::new_rc();
+        let pos = MTPos { row: 0, col: 0 };
+        let tracker = SpliceTracker::new(&buf, [(pos, Gravity::Left)], 0..1);
+        let other_tracker = SpliceTracker::new(&other, [(pos, Gravity::Left)], 0..1);
+
+        extmark_free_all(&buf);
+        assert_eq!(tracker.positions(&buf), None);
+        assert_eq!(tracker.rows(&buf), None);
+        assert_eq!(other_tracker.positions(&other), Some([pos]));
     }
 }

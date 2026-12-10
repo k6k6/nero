@@ -4398,31 +4398,20 @@ pub fn ml_try_vimgrep_lines(
         let env = crate::fuzzy::FuzzyEnv::current();
         let ml_chunks = buf.b_ml.ml_chunks.borrow();
         let chunks: Vec<(Linenr, &LineChunk)> = ml_chunks.iter().collect();
-        let pat_len = spat_bytes.len().min(crate::fuzzy::FUZZY_MATCH_MAX_LEN);
-        if pat_len == 0 {
-            return None;
-        }
         let scan_fuzzy = |slice: &[(Linenr, &LineChunk)], limit: usize| -> Vec<VgrFastMatch> {
             let mut out = Vec::new();
             let mut matches = [0u32; crate::fuzzy::FUZZY_MATCH_MAX_LEN];
             'outer: for &(first_lnum, ch) in slice {
                 for (lnum, entry) in (first_lnum..).zip(ch.lines()) {
                     let str_bytes = entry.text().to_bytes();
-                    let linelen = str_bytes.len() as Colnr;
-                    let mut col: Colnr = 0;
-                    while env
-                        .fuzzy_match(
-                            &str_bytes[(col as usize).min(str_bytes.len())..],
-                            spat_bytes,
-                            false,
-                            &mut matches,
-                        )
-                        .is_some()
+                    let mut offset = 0;
+                    while let Some(span) =
+                        env.vimgrep_span(&str_bytes[offset..], spat_bytes, &mut matches)
                     {
                         out.push(VgrFastMatch {
                             lnum,
                             end_lnum: 0,
-                            col: matches[0] as Colnr + col + 1,
+                            col: (offset + span.start) as Colnr + 1,
                             end_col: 0,
                             text: entry.text().clone(),
                         });
@@ -4432,10 +4421,7 @@ pub fn ml_try_vimgrep_lines(
                         if !is_global {
                             break;
                         }
-                        col += matches[pat_len - 1] as Colnr + 1;
-                        if col >= linelen {
-                            break;
-                        }
+                        offset += span.end;
                     }
                 }
             }

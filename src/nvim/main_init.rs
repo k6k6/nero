@@ -2582,6 +2582,10 @@ fn check_swap_exists_action() {
 #[must_use]
 pub(crate) struct TestEditorGuard {
     loop_: &'static crate::event::r#loop::Loop,
+    /// Restores `PATH` after `init_path` appends to it. Fields drop in declaration order, so
+    /// this happens before the lock is released.
+    #[cfg(windows)]
+    _path: crate::os::env::SavedEnvVar,
     _global_lock: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -2611,6 +2615,8 @@ pub(crate) fn test_editor() -> TestEditorGuard {
     let global_lock = crate::globals::TEST_GLOBAL_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    #[cfg(windows)]
+    let path = crate::os::env::SavedEnvVar::new(c"PATH");
     {
         event_init();
         exc_state().headless_mode.set(true);
@@ -2635,6 +2641,8 @@ pub(crate) fn test_editor() -> TestEditorGuard {
     }
     TestEditorGuard {
         loop_: crate::event::r#loop::main_loop(),
+        #[cfg(windows)]
+        _path: path,
         _global_lock: global_lock,
     }
 }
@@ -2654,6 +2662,27 @@ mod tests {
         let _lock = crate::globals::TEST_GLOBAL_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_fixture_restores_path() {
+        use crate::os::env::os_setenv;
+        // Returns `PATH` as a fixture sees it, then extends it before the fixture ends.
+        let path_in_fixture = || {
+            std::thread::spawn(|| {
+                let _editor = test_editor();
+                let path = os_getenv_cstr(c"PATH").expect("PATH is set");
+                let mut extended = path.clone().into_bytes();
+                extended.extend_from_slice(b";C:\\extended");
+                let extended = std::ffi::CString::new(extended).unwrap();
+                assert_eq!(os_setenv(c"PATH", &extended, 1), 0);
+                path
+            })
+            .join()
+            .expect("editor fixture thread panicked")
+        };
+        assert_eq!(path_in_fixture(), path_in_fixture());
     }
 
     #[test]

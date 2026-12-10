@@ -60,7 +60,7 @@ pub fn buf_updates_register(
         let line_count = buf.b_ml.ml_line_count.get() as usize;
         let mut linedata = Array::new();
         if line_count > 0 {
-            linedata = Array::with_capacity(line_count);
+            linedata = Array::with_push_capacity(line_count);
             buf_collect_lines(
                 buf,
                 line_count,
@@ -185,7 +185,7 @@ pub fn buf_updates_send_changes(
     let mut badchannelid: u64 = 0;
     let mut linedata = Array::new();
     if num_added > 0 && buf.has_update_channels() {
-        linedata = Array::with_capacity(num_added as usize);
+        linedata = Array::with_push_capacity(num_added as usize);
         buf_collect_lines(
             buf,
             num_added as usize,

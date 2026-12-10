@@ -4,6 +4,7 @@ local Screen = require('test.functional.ui.screen')
 
 local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
 local clear, feed, command = n.clear, n.feed, n.command
+local exec = n.exec
 local fn = n.fn
 local api = n.api
 local eq = t.eq
@@ -754,5 +755,47 @@ describe('ui/ext_wildmenu', function()
       command('set wildoptions=')
       test_ext_wildmenu_sign_cmd()
     end)
+  end)
+end)
+
+describe('cmdcomplete_info()', function()
+  before_each(function()
+    clear()
+    exec([[
+      let g:infos = []
+      cnoremap <expr> <F2> execute('call add(g:infos, cmdcomplete_info())')[-1]
+      func Xlist(lead, ...)
+        return filter(['alpha', 'albert', 'beta'], 'v:val =~ "^" .. a:lead')
+      endfunc
+    ]])
+  end)
+
+  it('has no matches after CTRL-A inserted them', function()
+    feed(':set wildm<C-A><F2><Esc>')
+    feed(":call input('', '', 'customlist,Xlist')<CR>al<C-A><F2><Esc>")
+    eq({
+      { cmdline_orig = 'set wildm', pum_visible = 0, matches = {}, selected = 0 },
+      { cmdline_orig = 'al', pum_visible = 0, matches = {}, selected = 0 },
+    }, eval('g:infos'))
+  end)
+
+  it('is empty when the last completion found no matches', function()
+    feed('i<C-R>=strle<Tab><F2>zzqqxx<Tab><F2><Esc><Esc>')
+    feed(":call input('', '', 'customlist,Xlist')<CR>alp<Tab><F2>zz<Tab><F2><Esc>")
+    eq({
+      { cmdline_orig = 'strle', pum_visible = 0, matches = {}, selected = 0 },
+      {},
+      { cmdline_orig = 'alp', pum_visible = 0, matches = {}, selected = 0 },
+      {},
+    }, eval('g:infos'))
+  end)
+
+  it('has no matches after CTRL-E or CTRL-Y ended completion', function()
+    feed(':set wildm<Tab><C-E><F2><Esc>')
+    feed(":call input('', '', 'customlist,Xlist')<CR>al<Tab><C-Y><F2><Esc>")
+    eq({
+      { cmdline_orig = 'set wildmenu', pum_visible = 0, matches = {}, selected = 0 },
+      { cmdline_orig = 'alpha', pum_visible = 0, matches = {}, selected = 0 },
+    }, eval('g:infos'))
   end)
 end)

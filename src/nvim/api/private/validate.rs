@@ -89,6 +89,18 @@ pub struct NvimString {
     pub size: usize,
 }
 
+impl From<crate::option_vars::RcCStr> for NvimString {
+    fn from(s: crate::option_vars::RcCStr) -> Self {
+        match s {
+            crate::option_vars::RcCStr::Shared(rc, 0) if !rc.is_empty() => Self {
+                size: rc.to_bytes().len(),
+                data: NvimStringData::SharedCStr(rc),
+            },
+            other => Self::from_cstr(other.as_cstr()),
+        }
+    }
+}
+
 impl NvimString {
     #[inline]
     pub const fn new() -> Self {
@@ -179,13 +191,7 @@ impl NvimString {
     /// string, as buffer lines are.
     #[inline]
     pub fn from_rc_cstr(s: &crate::option_vars::RcCStr) -> Self {
-        match s {
-            crate::option_vars::RcCStr::Shared(rc, 0) if !rc.is_empty() => Self {
-                data: NvimStringData::SharedCStr(rc.clone()),
-                size: rc.to_bytes().len(),
-            },
-            _ => Self::from_cstr(s.as_cstr()),
-        }
+        s.clone().into()
     }
 
     /// Longest string stored inline rather than in an owned allocation.
@@ -567,6 +573,19 @@ impl Array {
             } else {
                 Some(Rc::new(slice.iter_mut().map(std::mem::take).collect()))
             },
+        }
+    }
+
+    /// Reserve storage for append-only construction without filling a large
+    /// result with placeholder objects. Small arrays still use the pool.
+    pub fn with_push_capacity(capacity: usize) -> Self {
+        if capacity <= 256 {
+            return Self::with_capacity(capacity);
+        }
+        Self {
+            size: 0,
+            capacity,
+            items: Some(Rc::new(Vec::with_capacity(capacity))),
         }
     }
 

@@ -1313,33 +1313,55 @@ const fn query_err_to_string(error_type: TSQueryError) -> &'static str {
     }
 }
 
+/// Where a query error is, as tree-sitter's `Query::new` reports it.
+struct QueryErrorPosition<'a> {
+    /// 0-based line of the error.
+    row: usize,
+    /// 0-based byte column of the error in its line.
+    column: usize,
+    /// The error's line without its newline, or `None` when the error is
+    /// after the last line.
+    line: Option<&'a [u8]>,
+}
+
+/// Finds byte `offset` of query source `src`. A line includes the position
+/// of its newline, so an error at the end of a line or of the source is on
+/// that line; only an offset after a final newline is after the last line.
+fn query_err_position(src: &[u8], offset: usize) -> QueryErrorPosition<'_> {
+    let mut line_start = 0;
+    let mut row = 0;
+    let mut rest = src;
+    while !rest.is_empty() {
+        let len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        if offset <= line_start + len {
+            return QueryErrorPosition {
+                row,
+                column: offset - line_start,
+                line: Some(&rest[..len]),
+            };
+        }
+        line_start += len + 1;
+        rest = rest.get(len + 1..).unwrap_or_default();
+        row += 1;
+    }
+    QueryErrorPosition {
+        row,
+        column: offset - line_start,
+        line: None,
+    }
+}
+
 fn query_err_string(
     src: &[u8],
     error_offset: usize,
     error_type: TSQueryError,
 ) -> std::ffi::CString {
     use std::io::Write as _;
-    let mut line_start: usize = 0;
-    let mut row: usize = 0;
-    let mut error_line: Option<&[u8]> = None;
-
-    loop {
-        let src_tmp = &src[line_start.min(src.len())..];
-        let nl_pos = src_tmp.iter().position(|&b| b == b'\n');
-        let line_length = nl_pos.unwrap_or(src_tmp.len());
-        let line_end = line_start + line_length;
-        if line_end > error_offset {
-            error_line = Some(&src_tmp[..line_length]);
-            break;
-        }
-        line_start = line_end + 1;
-        row += 1;
-        if nl_pos.is_none() {
-            break;
-        }
-    }
-
-    let column = error_offset.saturating_sub(line_start);
+    let QueryErrorPosition {
+        row,
+        column,
+        line: error_line,
+    } = query_err_position(src, error_offset);
     let type_msg = query_err_to_string(error_type);
     let mut out = Vec::with_capacity(128);
     let _ = write!(out, "Query error at {}:{}. {type_msg}", row + 1, column + 1);

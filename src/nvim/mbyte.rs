@@ -1125,6 +1125,17 @@ pub fn utf_slice2char(bytes: &[u8]) -> i32 {
     }
 }
 
+/// Returns the code point at the start of `bytes` like [`utf_slice2char`],
+/// or `None` if `bytes` is empty or starts with an illegal byte, which
+/// `utf_slice2char` returns as its own value.
+#[inline]
+pub(crate) fn utf_slice2legal_char(bytes: &[u8]) -> Option<i32> {
+    match *bytes.first()? {
+        b0 if b0 < 0x80 => Some(i32::from(b0)),
+        _ => decode_multibyte(bytes).map(|(c, _)| c),
+    }
+}
+
 /// Decodes the multibyte sequence at the start of `bytes`, returning its code
 /// point and length, or `None` if `bytes` does not start with a complete
 /// sequence of two to six bytes. Overlong sequences are decoded.

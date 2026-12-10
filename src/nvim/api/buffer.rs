@@ -1068,13 +1068,13 @@ pub fn nvim_buf_get_text(
 
     if start_row == end_row {
         let line = buf_get_text(&b, start_row, start_col, end_col)?;
-        push_linestr(lstate, &mut rv, line.as_bytes(), 0, replace_nl);
+        push_linestr(lstate, &mut rv, line, 0, replace_nl);
         return Ok(rv);
     }
 
     let mut str_val = buf_get_text(&b, start_row, start_col, MAXCOL - 1)?;
 
-    push_linestr(lstate, &mut rv, str_val.as_bytes(), 0, replace_nl);
+    push_linestr(lstate, &mut rv, str_val, 0, replace_nl);
 
     if size > 2 {
         buf_collect_lines(
@@ -1090,13 +1090,7 @@ pub fn nvim_buf_get_text(
 
     str_val = buf_get_text(&b, end_row, 0, end_col)?;
 
-    push_linestr(
-        lstate,
-        &mut rv,
-        str_val.as_bytes(),
-        (size - 1) as i32,
-        replace_nl,
-    );
+    push_linestr(lstate, &mut rv, str_val, (size - 1) as i32, replace_nl);
 
     Ok(rv)
 }
@@ -1706,38 +1700,46 @@ fn init_line_array(lstate: *mut lua_State, a: &mut Array, size: usize) {
     if !lstate.is_null() {
         crate::lua::converter::lua_createtable_safe(lstate, size as i32, 0);
     } else {
-        *a = Array::with_capacity(size);
+        *a = Array::with_push_capacity(size);
     }
 }
 
-fn push_linestr(lstate: *mut lua_State, a: &mut Array, s: &[u8], idx: i32, replace_nl: bool) {
-    if !lstate.is_null() {
-        if replace_nl && s.contains(&b'\n') {
-            let mut tmp: Vec<u8> = s.to_vec();
-            for b in &mut tmp {
-                if *b == b'\n' {
-                    *b = 0;
-                }
+fn push_lua_linestr(lstate: *mut lua_State, bytes: &[u8], idx: i32, replace_nl: bool) {
+    if replace_nl && bytes.contains(&b'\n') {
+        let mut binary = bytes.to_vec();
+        for b in &mut binary {
+            if *b == b'\n' {
+                *b = 0;
             }
-            lua_push_bytes(lstate, &tmp);
-        } else {
-            lua_push_bytes(lstate, s);
         }
-        crate::lua::converter::lua_rawseti_safe(lstate, -2, idx + 1);
+        lua_push_bytes(lstate, &binary);
     } else {
-        let mut str_val = NvimString::new();
-        if !s.is_empty() {
-            str_val = NvimString::from_bytes(s);
-            if replace_nl {
-                for b in &mut str_val.as_bytes_with_nul_mut()[..s.len()] {
-                    if *b == b'\n' {
-                        *b = 0;
-                    }
-                }
+        lua_push_bytes(lstate, bytes);
+    }
+    crate::lua::converter::lua_rawseti_safe(lstate, -2, idx + 1);
+}
+
+fn push_linestr(
+    lstate: *mut lua_State,
+    a: &mut Array,
+    mut line: NvimString,
+    idx: i32,
+    replace_nl: bool,
+) {
+    if !lstate.is_null() {
+        push_lua_linestr(lstate, line.as_bytes(), idx, replace_nl);
+        return;
+    }
+    if line.as_bytes().is_empty() {
+        line = NvimString::new();
+    } else if replace_nl && line.as_bytes().contains(&b'\n') {
+        for b in line.as_bytes_with_nul_mut() {
+            if *b == b'\n' {
+                *b = 0;
             }
         }
-        add_c(a, string_obj(str_val));
     }
+    add_c(a, string_obj(line));
 }
 
 /// Collects `n` buffer lines into array `l` and/or lua_State `lstate`, optionally replacing
@@ -1765,9 +1767,15 @@ pub fn buf_collect_lines(
 ) {
     for i in 0..n {
         let lnum = start + (i as Linenr);
-        crate::memline::with_ml_buf_line(buf, lnum, |line_bytes| {
-            push_linestr(lstate, l, line_bytes, start_idx + (i as i32), replace_nl);
-        });
+        let line = crate::memline::ml_get_buf_shared(buf, lnum);
+        let idx = start_idx + i as i32;
+        if lstate.is_null() {
+            push_linestr(lstate, l, line.into(), idx, replace_nl);
+        } else {
+            // Lua owns its copy. Keep the shared line alive during allocation,
+            // but don't copy a file-backed view into an intermediate API string.
+            push_lua_linestr(lstate, line.to_bytes(), idx, replace_nl);
+        }
     }
 }
 
@@ -1775,6 +1783,26 @@ pub fn buf_collect_lines(
 mod tests {
     use super::*;
     use crate::api::private::validate::ObjectType;
+
+    #[test]
+    fn collected_rows_share_clean_text_and_preserve_binary_snapshots() {
+        let _editor = crate::main_init::test_editor();
+        let buf = curbuf();
+        let clean = RcCStr::from_bytes(b"the retained line is longer than inline storage");
+        assert!(crate::memline::ml_replace_buf_cstr(&buf, 1, clean.clone()));
+        assert!(ml_append_buf(&buf, 1, b"x\ny", 0, false));
+        let mut lines = Array::with_capacity(2);
+        buf_collect_lines(&buf, 2, 1, 0, true, &mut lines, std::ptr::null_mut());
+        let first = lines[0].as_string().unwrap().as_bytes();
+        assert_eq!(first.as_ptr(), clean.to_bytes().as_ptr());
+        assert!(crate::memline::ml_replace_buf_cstr(&buf, 1, RcCStr::EMPTY));
+        assert_eq!(first, clean.to_bytes());
+        assert_eq!(lines[1].as_string().unwrap().as_bytes(), b"x\0y");
+        assert_eq!(
+            crate::memline::ml_get_buf_shared(&buf, 2).to_bytes(),
+            b"x\ny"
+        );
+    }
 
     #[test]
     fn internal_call_constants_and_boolean_obj() {

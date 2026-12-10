@@ -865,6 +865,18 @@ describe('API', function()
   end)
 
   describe('nvim_input', function()
+    it('keeps the keys after a mouse key with no position', function()
+      for _, mouse in ipairs({ '<LeftMouse>', '<ScrollWheelUp>' }) do
+        api.nvim_set_current_line('one two three')
+        api.nvim_win_set_cursor(0, { 1, 0 })
+        local keys = mouse .. 'ix<Esc>'
+        eq(#keys, api.nvim_input(keys))
+        n.poke_eventloop()
+        eq('xone two three', api.nvim_get_current_line())
+        eq('n', api.nvim_get_mode().mode)
+      end
+    end)
+
     it('Vimscript error: does NOT fail, updates v:errmsg', function()
       local status, _ = pcall(api.nvim_input, ':call bogus_fn()<CR>')
       local v_errnum = string.match(api.nvim_eval('v:errmsg'), 'E%d*:')
@@ -4327,7 +4339,6 @@ describe('API', function()
 
     it('finds files via an 8.3 filename path #25019', function()
       skip(not is_os('win'), 'N/A: 8.3 filenames are only available on Windows')
-      fn.system(('fsutil 8dot3name set %s 0'):format(n.nvim_dir:sub(1, 2)))
       local path = 'Xtest_runtime_path'
       mkdir_p(('%s/subdir/lua'):format(path))
       write_file(('%s/subdir/lua/foo.lua'):format(path), '')
@@ -4336,6 +4347,10 @@ describe('API', function()
       end)
       local path_with_shortname = fn.system(('for %%I in ("%s") do @echo %%~sI'):format(path), '')
       path_with_shortname = vim.fs.normalize(vim.trim(path_with_shortname))
+      skip(
+        not t.is_ci() and vim.fs.basename(path_with_shortname) == path,
+        'the test volume does not create 8.3 filenames'
+      )
       eq('XTEST_~1', vim.fs.basename(path_with_shortname))
       exec_lua(('vim.opt.rtp:prepend("%s/*")'):format(path_with_shortname))
       local val = api.nvim_get_runtime_file('lua/foo.lua', true)

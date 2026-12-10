@@ -3,7 +3,7 @@
 //! Backtracking regular expression engine (`src/nvim/regexp.c`).
 
 use crate::charset::{vim_is_idc, vim_isfilec};
-use crate::mbyte::{mb_islower, mb_isupper};
+use crate::mbyte::{CaseMap, mb_islower, mb_isupper};
 use crate::message::semsg;
 use std::mem::size_of;
 
@@ -1683,6 +1683,7 @@ fn regatom(flagp: &mut i32) -> Option<usize> {
                 ret = regnode(ANYOF + extra);
             }
 
+            let mut classes = CaseClasses::default();
             if re_st().regparse_byte() == b']' || re_st().regparse_byte() == b'-' {
                 startc = i32::from(re_st().regparse_byte());
                 regc(startc);
@@ -1848,6 +1849,7 @@ fn regatom(flagp: &mut i32) -> Option<usize> {
                             }
                         }
                         CLASS_LOWER => {
+                            classes.lower = true;
                             for cu in 1..=255 {
                                 if mb_islower(cu) && cu != 170 && cu != 186 {
                                     regmbc(cu);
@@ -1875,6 +1877,7 @@ fn regatom(flagp: &mut i32) -> Option<usize> {
                             regc(b' ' as i32);
                         }
                         CLASS_UPPER => {
+                            classes.upper = true;
                             for cu in 1..=255 {
                                 if mb_isupper(cu) {
                                     regmbc(cu);
@@ -1932,6 +1935,7 @@ fn regatom(flagp: &mut i32) -> Option<usize> {
                 }
             }
             regc(NUL as i32);
+            regc(i32::from(classes.to_byte()));
             RE_STATE.with(|s| s.prevchr_len.set(1));
             if re_st().regparse_byte() != b']' {
                 emsg(tr(E_TOOMSBRA));
@@ -2697,6 +2701,62 @@ fn folded_letter_len(rex: &Regexec<'_>, letter: u8, rest: &[u8]) -> Option<usize
     (rex.cstrncmp(&[letter], rest, &mut len) == 0).then_some(len as usize)
 }
 
+/// Which of `[:lower:]` and `[:upper:]` a collection contains, for the letters its member list
+/// misses. The member list still holds their Latin-1 letters, so its first member, whose
+/// composing characters a match must have, stays the same.
+#[derive(Clone, Copy, Default)]
+struct CaseClasses {
+    lower: bool,
+    upper: bool,
+}
+
+impl CaseClasses {
+    fn to_byte(self) -> u8 {
+        u8::from(self.lower) | (u8::from(self.upper) << 1)
+    }
+
+    fn from_byte(byte: u8) -> Self {
+        Self {
+            lower: byte & 1 != 0,
+            upper: byte & 2 != 0,
+        }
+    }
+
+    /// Whether `c` is in one of these classes and may be missing from the member list: a letter
+    /// above 255, or with 'ignorecase' a letter of either case, since either class then holds
+    /// all letters, as `:help [:lower:]` documents for this engine.
+    fn contains(self, c: i32, casemap: CaseMap, ignorecase: bool) -> bool {
+        let lower = || casemap.is_lower(c) && c != 170 && c != 186;
+        let upper = || casemap.is_upper(c);
+        if ignorecase {
+            (self.lower || self.upper) && (lower() || upper())
+        } else {
+            c > 255 && ((self.lower && lower()) || (self.upper && upper()))
+        }
+    }
+}
+
+/// The operand of ANYOF and ANYBUT: the members of a collection, a NUL, then its `CaseClasses`.
+struct Collection<'a> {
+    members: &'a [u8],
+    classes: CaseClasses,
+}
+
+impl<'a> Collection<'a> {
+    fn from_operand(operand: &'a [u8]) -> Self {
+        let members = crate::memory::bytes_until_nul(operand);
+        Self {
+            members,
+            classes: CaseClasses::from_byte(operand[members.len() + 1]),
+        }
+    }
+
+    fn contains(&self, rex: &Regexec<'_>, c: i32) -> bool {
+        self.classes.contains(c, rex.env.casemap(), rex.reg_ic)
+            || rex.cstrchr(self.members, c).is_some()
+    }
+}
+
 /// Matches the simple item at `p` at most `maxcount` times from the current position, and
 /// moves the position past what it matched; returns how many times it matched.
 #[inline(always)]
@@ -2861,7 +2921,7 @@ fn regrepeat(rex: &mut Regexec<'_>, prog: &[u8], p: usize, maxcount: i64) -> i32
         }
         ANYOF | ANYBUT => {
             let is_anyof = base_op == ANYOF;
-            let opnd_bytes = crate::memory::bytes_until_nul(opnd);
+            let collection = Collection::from_operand(opnd);
             while count < maxcount {
                 let rest = rex.line_from(scan);
                 let Some(&b0) = rest.first() else {
@@ -2885,7 +2945,7 @@ fn regrepeat(rex: &mut Regexec<'_>, prog: &[u8], p: usize, maxcount: i64) -> i32
                     } else {
                         i32::from(b0)
                     };
-                    if rex.cstrchr(opnd_bytes, c).is_none() == is_anyof {
+                    if collection.contains(rex, c) != is_anyof {
                         break;
                     }
                     scan += len as usize;
@@ -3696,14 +3756,14 @@ fn regmatch_inner(
                             }
                         }
                         ANYOF | ANYBUT => {
-                            let q_slice = &prog[operand_idx(scan_idx)..];
-                            let q_bytes = crate::memory::bytes_until_nul(q_slice);
-                            let matched = rex.cstrchr(q_bytes, c);
-                            if c == NUL as i32 || (matched.is_none() == (op == ANYOF)) {
+                            let collection =
+                                Collection::from_operand(&prog[operand_idx(scan_idx)..]);
+                            if c == NUL as i32 || collection.contains(rex, c) != (op == ANYOF) {
                                 status = RegAction::NoMatch;
                             } else {
                                 // The composing characters of the first item must follow the
                                 // base character, whichever item matched (as upstream does).
+                                let q_slice = collection.members;
                                 let q_utf = crate::mbyte::utf_slice2len(q_slice);
                                 let q_utfc = crate::mbyte::utfc_slice2len(q_slice);
                                 if q_utfc == q_utf {

@@ -3,6 +3,8 @@
 //! Implementation of various operators: `op_shift`, `op_delete`, `op_tilde`,
 //! `op_change`, `op_yank`, `do_join` (`src/nvim/ops.c`).
 
+use std::ops::Range;
+
 use crate::buffer::{FileBuf, buf_get_changedtick, col_print, modifiable};
 use crate::change::{
     COM_END, COM_FIRST, COM_MIDDLE, COM_START, K_CPO_DOLLAR, K_OPT_VE_FLAG_ONEMORE,
@@ -31,7 +33,8 @@ use crate::eval::{callback_call, set_ref_in_callback};
 use crate::ex_docmd::{CMOD_LOCKMARKS, do_cmdline};
 use crate::ex_getln::{CTRL_A, K_LUA};
 use crate::extmark::{
-    Bcount, K_EXTMARK_UNDO, K_NONE, TriState, extmark_splice, extmark_splice_cols,
+    Bcount, Gravity, K_EXTMARK_UNDO, K_NONE, SpliceTracker, TriState, extmark_splice,
+    extmark_splice_cols,
 };
 use crate::fold::{delete_fold, fold_create, fold_open_cursor, has_folding, op_fold_range};
 use crate::globals::*;
@@ -52,6 +55,7 @@ use crate::input_cmdatom::{
 use crate::insert::{CTRL_X_CONST, K_FO_AUTO, beginline, display_dollar, edit, linetabsize_str};
 use crate::keycodes::{CAR, K_COMMAND, NL, TAB};
 use crate::mark::{mark_col_adjust, mark_mb_adjustpos};
+use crate::marktree::MTPos;
 use crate::math::trim_to_int;
 use crate::mbyte::{
     bomb_size, mb_islower, mb_isupper, mb_tolower, mb_toupper, utf_char2cells, utf_char2len,
@@ -650,8 +654,17 @@ fn shift_block(oap: &mut Oparg, amount: i32) {
     opt_vars().p_ri.set(old_p_ri);
 }
 
-fn block_insert(oap: &mut Oparg, s_slice: &[u8], b_insert: bool, bdp: &mut BlockDef) {
+/// Inserts `s_slice` in the rows of `rows`, before the block when `b_insert`
+/// and after it otherwise. `rows` are sorted and do not overlap.
+fn block_insert(
+    oap: &mut Oparg,
+    s_slice: &[u8],
+    b_insert: bool,
+    bdp: &mut BlockDef,
+    rows: &[Range<Linenr>],
+) {
     let slen = s_slice.len();
+    let last = rows.last().map(|rows| rows.end - 1);
     {
         let mut ts_val: i32;
         let mut count: i32 = 0;
@@ -660,123 +673,125 @@ fn block_insert(oap: &mut Oparg, s_slice: &[u8], b_insert: bool, bdp: &mut Block
         let oldstate = edit_state().state_global.get();
         edit_state().state_global.set(MODE_INSERT);
 
-        for lnum in (oap.start.lnum + 1)..=oap.end.lnum {
-            block_prep(oap, bdp, lnum, true);
-            if bdp.is_short && b_insert {
-                continue;
-            }
-
-            let oldp_cstr = ml_get(lnum);
-            let oldp_with_nul = oldp_cstr.to_bytes_with_nul();
-            let oldp_bytes = &oldp_with_nul[..oldp_with_nul.len() - 1];
-
-            if b_insert {
-                ts_val = bdp.start_char_vcols;
-                spaces = bdp.startspaces;
-                if spaces != 0 {
-                    count = ts_val - 1;
+        for run in rows {
+            for lnum in run.clone() {
+                block_prep(oap, bdp, lnum, true);
+                if bdp.is_short && b_insert {
+                    continue;
                 }
-                offset = bdp.textcol;
-            } else {
-                ts_val = bdp.end_char_vcols;
-                if !bdp.is_short {
-                    spaces = if bdp.endspaces != 0 {
-                        ts_val - bdp.endspaces
-                    } else {
-                        0
-                    };
+
+                let oldp_cstr = ml_get(lnum);
+                let oldp_with_nul = oldp_cstr.to_bytes_with_nul();
+                let oldp_bytes = &oldp_with_nul[..oldp_with_nul.len() - 1];
+
+                if b_insert {
+                    ts_val = bdp.start_char_vcols;
+                    spaces = bdp.startspaces;
                     if spaces != 0 {
                         count = ts_val - 1;
                     }
-                    offset = bdp.textcol + bdp.textlen - i32::from(spaces != 0);
+                    offset = bdp.textcol;
                 } else {
-                    if !bdp.is_max {
-                        spaces = (oap.end_vcol - bdp.end_vcol) + 1;
+                    ts_val = bdp.end_char_vcols;
+                    if !bdp.is_short {
+                        spaces = if bdp.endspaces != 0 {
+                            ts_val - bdp.endspaces
+                        } else {
+                            0
+                        };
+                        if spaces != 0 {
+                            count = ts_val - 1;
+                        }
+                        offset = bdp.textcol + bdp.textlen - i32::from(spaces != 0);
                     } else {
-                        spaces = 0;
+                        if !bdp.is_max {
+                            spaces = (oap.end_vcol - bdp.end_vcol) + 1;
+                        } else {
+                            spaces = 0;
+                        }
+                        count = spaces;
+                        offset = bdp.textcol + bdp.textlen;
                     }
-                    count = spaces;
-                    offset = bdp.textcol + bdp.textlen;
                 }
-            }
 
-            if spaces > 0 {
-                offset -= crate::mbyte::utf_head_off_slice(oldp_bytes, offset as usize);
-            }
-            spaces = spaces.max(0);
-
-            debug_assert!(count >= 0);
-            let alloc_len = (ml_get_len(lnum) as usize)
-                + (spaces as usize)
-                + slen
-                + if spaces > 0 && !bdp.is_short {
-                    (ts_val - spaces) as usize
-                } else {
-                    0
+                if spaces > 0 {
+                    offset -= crate::mbyte::utf_head_off_slice(oldp_bytes, offset as usize);
                 }
-                + (count as usize)
-                + 1;
-            let mut newp_vec = vec![0u8; alloc_len];
-            let offset_usize = offset as usize;
-            let spaces_usize = spaces as usize;
+                spaces = spaces.max(0);
 
-            newp_vec[..offset_usize].copy_from_slice(&oldp_with_nul[..offset_usize]);
-            let mut oldp_rem = &oldp_bytes[offset_usize.min(oldp_bytes.len())..];
-            let startcol = offset;
+                debug_assert!(count >= 0);
+                let alloc_len = (ml_get_len(lnum) as usize)
+                    + (spaces as usize)
+                    + slen
+                    + if spaces > 0 && !bdp.is_short {
+                        (ts_val - spaces) as usize
+                    } else {
+                        0
+                    }
+                    + (count as usize)
+                    + 1;
+                let mut newp_vec = vec![0u8; alloc_len];
+                let offset_usize = offset as usize;
+                let spaces_usize = spaces as usize;
 
-            newp_vec[offset_usize..offset_usize + spaces_usize].fill(b' ');
-            newp_vec[offset_usize + spaces_usize..offset_usize + spaces_usize + slen]
-                .copy_from_slice(s_slice);
-            offset += slen as i32;
+                newp_vec[..offset_usize].copy_from_slice(&oldp_with_nul[..offset_usize]);
+                let mut oldp_rem = &oldp_bytes[offset_usize.min(oldp_bytes.len())..];
+                let startcol = offset;
 
-            let mut skipped: i32 = 0;
-            if spaces > 0 && !bdp.is_short {
-                if oldp_rem.first() == Some(&b'\t') {
-                    let pad_start = (offset + spaces) as usize;
-                    let pad_len = (ts_val - spaces) as usize;
-                    newp_vec[pad_start..pad_start + pad_len].fill(b' ');
-                    oldp_rem = &oldp_rem[1..];
-                    count += 1;
-                    skipped = 1;
-                } else {
-                    count = spaces;
+                newp_vec[offset_usize..offset_usize + spaces_usize].fill(b' ');
+                newp_vec[offset_usize + spaces_usize..offset_usize + spaces_usize + slen]
+                    .copy_from_slice(s_slice);
+                offset += slen as i32;
+
+                let mut skipped: i32 = 0;
+                if spaces > 0 && !bdp.is_short {
+                    if oldp_rem.first() == Some(&b'\t') {
+                        let pad_start = (offset + spaces) as usize;
+                        let pad_len = (ts_val - spaces) as usize;
+                        newp_vec[pad_start..pad_start + pad_len].fill(b' ');
+                        oldp_rem = &oldp_rem[1..];
+                        count += 1;
+                        skipped = 1;
+                    } else {
+                        count = spaces;
+                    }
                 }
-            }
 
-            if spaces > 0 {
-                offset += count;
-            }
-            let tail = oldp_rem;
-            newp_vec[offset as usize..offset as usize + tail.len()].copy_from_slice(tail);
+                if spaces > 0 {
+                    offset += count;
+                }
+                let tail = oldp_rem;
+                newp_vec[offset as usize..offset as usize + tail.len()].copy_from_slice(tail);
 
-            ml_replace(lnum, crate::memory::bytes_until_nul(&newp_vec), true);
-            drop(newp_vec);
-            extmark_splice_cols(
-                &curbuf(),
-                lnum - 1,
-                startcol,
-                skipped,
-                offset - startcol,
-                K_EXTMARK_UNDO,
-            );
+                ml_replace(lnum, crate::memory::bytes_until_nul(&newp_vec), true);
+                drop(newp_vec);
+                extmark_splice_cols(
+                    &curbuf(),
+                    lnum - 1,
+                    startcol,
+                    skipped,
+                    offset - startcol,
+                    K_EXTMARK_UNDO,
+                );
 
-            if lnum == oap.end.lnum {
-                curbuf().b_op_end.set_lnum(oap.end.lnum);
-                curbuf().b_op_end.set_col(offset);
-                let cb = curbuf();
-                let mut end_pos = cb.b_visual.vi_end.get();
-                if end_pos.coladd != 0 {
-                    end_pos.col += end_pos.coladd;
-                    end_pos.coladd = 0;
-                    cb.b_visual.vi_end.set(end_pos);
+                if Some(lnum) == last {
+                    curbuf().b_op_end.set_lnum(lnum);
+                    curbuf().b_op_end.set_col(offset);
+                    let cb = curbuf();
+                    let mut end_pos = cb.b_visual.vi_end.get();
+                    if end_pos.coladd != 0 {
+                        end_pos.col += end_pos.coladd;
+                        end_pos.coladd = 0;
+                        cb.b_visual.vi_end.set(end_pos);
+                    }
                 }
             }
         }
 
         edit_state().state_global.set(oldstate);
 
-        if oap.start.lnum < oap.end.lnum {
-            changed_lines(&curbuf(), oap.start.lnum + 1, 0, oap.end.lnum + 1, 0, true);
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+            changed_lines(&curbuf(), first.start, 0, last.end, 0, true);
         }
     }
 }
@@ -1536,6 +1551,81 @@ pub fn swapchar(op_type: i32, pos: &mut CursorPos) -> bool {
     false
 }
 
+/// Where `I`, `A` and `c` find the text typed in the first row of a block, and
+/// the rows they repeat it in.
+struct BlockRows {
+    /// The first row, with the typed text.
+    first: Linenr,
+    /// The end of the first row's own text. Text that Insert mode joined to
+    /// the row starts here.
+    text_end: Colnr,
+    /// The other rows of the block, wherever Insert mode moved them, as
+    /// sorted ranges that neither overlap nor touch. Rows it removed or
+    /// joined to the first row or the row after the block are left out.
+    targets: Vec<Range<Linenr>>,
+}
+
+/// Follows the rows of a block while Insert mode adds, removes, moves, joins
+/// and splits rows.
+struct BlockTracker(SpliceTracker<5>);
+
+impl BlockTracker {
+    /// Tracks the block from row `first` to `last`, with Insert mode
+    /// starting at `insert` in the first row.
+    fn new(buf: &FileBuf, first: Linenr, last: Linenr, insert: Colnr) -> Self {
+        let row = first - 1;
+        let text_end = ml_get_buf_len(buf, first);
+        Self(SpliceTracker::new(
+            buf,
+            [
+                (MTPos { row, col: 0 }, Gravity::Left),
+                (MTPos { row, col: 0 }, Gravity::Right),
+                (MTPos { row, col: insert }, Gravity::Left),
+                (MTPos { row, col: text_end }, Gravity::Right),
+                // The start of the row after the block. Like the starts of
+                // the block's rows, it moves past text that replaces rows.
+                (MTPos { row: last, col: 0 }, Gravity::Right),
+            ],
+            first..last,
+        ))
+    }
+
+    /// Returns `None` when the first row was split or joined to a row above
+    /// it. A row added at the start of a block that starts in column 0 looks
+    /// like a split.
+    fn rows(&self, buf: &FileBuf) -> Option<BlockRows> {
+        let [start, text_start, insert, text_end, after] = self.0.positions(buf)?;
+        let row = insert.row;
+        let line_count = buf.b_ml.ml_line_count.get();
+        if start.col != 0 || text_start.row != row || text_end.row != row || row >= line_count {
+            return None;
+        }
+        let mut skipped = [row, after.row];
+        skipped.sort_unstable();
+        let mut targets = Vec::new();
+        for rows in self.0.rows(buf)? {
+            let end = rows.end.min(line_count);
+            let mut start = rows.start;
+            for skip in skipped {
+                if (start..end).contains(&skip) {
+                    if start < skip {
+                        targets.push(start + 1..skip + 1);
+                    }
+                    start = skip + 1;
+                }
+            }
+            if start < end {
+                targets.push(start + 1..end + 1);
+            }
+        }
+        Some(BlockRows {
+            first: row + 1,
+            text_end: text_end.col,
+            targets,
+        })
+    }
+}
+
 /// Insert and append operators for Visual mode.
 pub fn op_insert(oap: &mut Oparg, count1: i32) {
     let mut pre_textlen: i32 = 0;
@@ -1605,7 +1695,16 @@ pub fn op_insert(oap: &mut Oparg, count1: i32) {
 
     let t1 = oap.start;
     let start_insert = curwin().w_cursor.get();
+    let buf = curbuf();
+    let block = (oap.motion_type == MT_BLOCK_WISE && oap.start.lnum != oap.end.lnum)
+        .then(|| BlockTracker::new(&buf, oap.start.lnum, oap.end.lnum, start_insert.col));
     edit(i32::from(NUL), false, count1);
+
+    // An InsertLeave autocommand can make another buffer current. The
+    // selection is not in it.
+    if curbuf() != buf {
+        return;
+    }
 
     if t1.lnum == curbuf().b_op_start_orig.get().lnum && lt(curbuf().b_op_start_orig.get(), t1) {
         oap.start = curbuf().b_op_start_orig.get();
@@ -1616,6 +1715,18 @@ pub fn op_insert(oap: &mut Oparg, count1: i32) {
     }
 
     if oap.motion_type == MT_BLOCK_WISE {
+        let mut len = ml_get_len(oap.start.lnum);
+        let mut targets = Vec::new();
+        if let Some(block) = block {
+            // Insert mode can add, remove and move rows. Repeat only the text
+            // typed in the first row, and only in rows of the block.
+            let Some(rows) = block.rows(&buf).filter(|rows| rows.first == oap.start.lnum) else {
+                return;
+            };
+            drop(block);
+            len = rows.text_end;
+            targets = rows.targets;
+        }
         let mut ind_post_vcol: i32 = 0;
         let mut bd2 = BlockDef::new();
         let mut did_indent = false;
@@ -1678,7 +1789,6 @@ pub fn op_insert(oap: &mut Oparg, count1: i32) {
         }
 
         let firstline_slice = crate::memline::ml_get_slice(oap.start.lnum);
-        let mut len = ml_get_len(oap.start.lnum);
         let mut add = bd.textcol;
         let mut offset: Colnr = 0;
         if oap.op_type == OP_APPEND {
@@ -1704,8 +1814,12 @@ pub fn op_insert(oap: &mut Oparg, count1: i32) {
         if pre_textlen >= 0 && ins_len > 0 {
             let ins_u = (ins_len as usize).min(firstline_rem.len());
             let ins_text = firstline_rem[..ins_u].to_vec();
-            if u_save(oap.start.lnum, oap.end.lnum + 1) {
-                block_insert(oap, &ins_text, oap.op_type == OP_INSERT, &mut bd);
+            let (top, bot) = match (targets.first(), targets.last()) {
+                (Some(first), Some(last)) => (first.start - 1, last.end),
+                _ => (oap.start.lnum, oap.start.lnum + 1),
+            };
+            if u_save(top, bot) {
+                block_insert(oap, &ins_text, oap.op_type == OP_INSERT, &mut bd, &targets);
             }
 
             curwin().w_cursor.set_col(oap.start.col);
@@ -1760,66 +1874,87 @@ pub fn op_change(oap: &mut Oparg) -> i32 {
     let save_finish_op = edit_state().finish_op.get();
     edit_state().finish_op.set(false);
 
+    let buf = curbuf();
+    let block = (oap.motion_type == MT_BLOCK_WISE && oap.start.lnum != oap.end.lnum).then(|| {
+        BlockTracker::new(
+            &buf,
+            oap.start.lnum,
+            oap.end.lnum,
+            curwin().w_cursor.get().col,
+        )
+    });
     let retval = i32::from(edit(i32::from(NUL), false, 1));
 
     edit_state().finish_op.set(save_finish_op);
 
-    if oap.motion_type == MT_BLOCK_WISE
-        && oap.start.lnum != oap.end.lnum
+    // An InsertLeave autocommand can make another buffer current. Neither
+    // the selection nor the changed text is in it.
+    if curbuf() != buf {
+        return retval;
+    }
+
+    // Insert mode can add, remove and move rows. Repeat only the text typed in
+    // the first row, and only in rows of the block.
+    if let Some(rows) = block.and_then(|block| block.rows(&buf))
+        && let (Some(first), Some(last)) = (rows.targets.first(), rows.targets.last())
         && !input_state().got_int.get()
     {
-        let firstline_slice = crate::memline::ml_get_slice(oap.start.lnum);
+        let firstline_slice = crate::memline::ml_get_slice(rows.first);
         if bd.textcol > pre_indent {
             let new_indent = getwhitecols(&firstline_slice) as i32;
             pre_textlen += new_indent - pre_indent;
             bd.textcol += new_indent - pre_indent;
         }
 
-        let ins_len = (firstline_slice.len() as Colnr) - pre_textlen;
-        if ins_len > 0 {
-            let ins_text = firstline_slice
-                [bd.textcol as usize..bd.textcol as usize + ins_len as usize]
-                .to_vec();
-            for linenr in (oap.start.lnum + 1)..=oap.end.lnum {
-                block_prep(oap, &mut bd, linenr, true);
-                if !bd.is_short || edit_state().virtual_op.get() != 0 {
-                    let mut vpos = CursorPos {
-                        lnum: linenr,
-                        col: 0,
-                        coladd: 0,
-                    };
-                    if bd.is_short {
-                        getvpos(&curwin(), &mut vpos, oap.start_vcol);
-                    } else {
-                        vpos.coladd = 0;
+        let ins_len = rows.text_end - pre_textlen;
+        if ins_len > 0
+            && let Some(ins_text) =
+                firstline_slice.get(bd.textcol as usize..(bd.textcol + ins_len) as usize)
+        {
+            let ins_text = ins_text.to_vec();
+            for run in &rows.targets {
+                for linenr in run.clone() {
+                    block_prep(oap, &mut bd, linenr, true);
+                    if !bd.is_short || edit_state().virtual_op.get() != 0 {
+                        let mut vpos = CursorPos {
+                            lnum: linenr,
+                            col: 0,
+                            coladd: 0,
+                        };
+                        if bd.is_short {
+                            getvpos(&curwin(), &mut vpos, oap.start_vcol);
+                        } else {
+                            vpos.coladd = 0;
+                        }
+                        let old_slice = crate::memline::ml_get_slice(linenr);
+                        let textcol = (bd.textcol as usize).min(old_slice.len());
+                        let coladd = vpos.coladd as usize;
+                        let ins_usize = ins_len as usize;
+                        let tail = &old_slice[textcol..];
+                        let mut newp_vec = vec![0u8; old_slice.len() + coladd + ins_usize + 1];
+                        newp_vec[..textcol].copy_from_slice(&old_slice[..textcol]);
+                        let mut newlen = textcol;
+                        newp_vec[newlen..newlen + coladd].fill(b' ');
+                        newlen += coladd;
+                        newp_vec[newlen..newlen + ins_usize]
+                            .copy_from_slice(&ins_text[..ins_usize]);
+                        newlen += ins_usize;
+                        newp_vec[newlen..newlen + tail.len()].copy_from_slice(tail);
+                        ml_replace(linenr, crate::memory::bytes_until_nul(&newp_vec), true);
+                        drop(newp_vec);
+                        extmark_splice_cols(
+                            &curbuf(),
+                            linenr - 1,
+                            bd.textcol,
+                            0,
+                            vpos.coladd + ins_len,
+                            K_EXTMARK_UNDO,
+                        );
                     }
-                    let old_slice = crate::memline::ml_get_slice(linenr);
-                    let textcol = (bd.textcol as usize).min(old_slice.len());
-                    let coladd = vpos.coladd as usize;
-                    let ins_usize = ins_len as usize;
-                    let tail = &old_slice[textcol..];
-                    let mut newp_vec = vec![0u8; old_slice.len() + coladd + ins_usize + 1];
-                    newp_vec[..textcol].copy_from_slice(&old_slice[..textcol]);
-                    let mut newlen = textcol;
-                    newp_vec[newlen..newlen + coladd].fill(b' ');
-                    newlen += coladd;
-                    newp_vec[newlen..newlen + ins_usize].copy_from_slice(&ins_text[..ins_usize]);
-                    newlen += ins_usize;
-                    newp_vec[newlen..newlen + tail.len()].copy_from_slice(tail);
-                    ml_replace(linenr, crate::memory::bytes_until_nul(&newp_vec), true);
-                    drop(newp_vec);
-                    extmark_splice_cols(
-                        &curbuf(),
-                        linenr - 1,
-                        bd.textcol,
-                        0,
-                        vpos.coladd + ins_len,
-                        K_EXTMARK_UNDO,
-                    );
                 }
             }
             check_cursor(&curwin());
-            changed_lines(&curbuf(), oap.start.lnum + 1, 0, oap.end.lnum + 1, 0, true);
+            changed_lines(&curbuf(), first.start, 0, last.end, 0, true);
         }
     }
     auto_format(false, true);
@@ -3948,11 +4083,16 @@ pub fn do_pending_operator(cap: &mut Cmdarg, old_col: i32, gui_yank: bool) {
                         v_ins,
                         oap.motion_type == MT_BLOCK_WISE,
                     );
+                    let buf = curbuf();
                     op_insert(oap, cap.count1);
                     atom_ins_end(&mut session, false);
 
                     reset_lbr();
-                    auto_format(false, true);
+                    // Insert mode can end in another buffer, which has no
+                    // inserted text to format.
+                    if curbuf() == buf {
+                        auto_format(false, true);
+                    }
 
                     if edit_state().restart_edit.get() == 0 {
                         edit_state().restart_edit.set(restart_edit_save);

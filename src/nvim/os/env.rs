@@ -1129,13 +1129,36 @@ pub fn vim_setenv_ext(name: &CStr, val: &CStr) {
 }
 
 /// Restore a previous environment variable value, or unset it if `None`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn restore_env_var(name: &std::ffi::CStr, old_value: Option<std::ffi::CString>) {
     if let Some(old_value) = old_value {
         let _ = os_setenv(name, old_value.as_c_str(), 1);
         return;
     }
     let _ = os_unsetenv(name);
+}
+
+/// Restores an environment variable to its value at creation when dropped.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct SavedEnvVar {
+    name: &'static CStr,
+    value: Option<std::ffi::CString>,
+}
+
+#[cfg(test)]
+impl SavedEnvVar {
+    pub(crate) fn new(name: &'static CStr) -> Self {
+        let value = os_env_exists(name, false).then(|| os_getenv_cstr(name).unwrap_or_default());
+        Self { name, value }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SavedEnvVar {
+    fn drop(&mut self) {
+        restore_env_var(self.name, self.value.take());
+    }
 }
 
 #[cfg(test)]
@@ -1217,12 +1240,33 @@ mod tests {
             assert!(os_shell_is_cmdexe(c"CMD"));
             assert!(!os_shell_is_cmdexe(c"powershell"));
 
-            let abs_path = if cfg!(windows) {
-                c"C:\\foo\\bar\\baz.exe"
-            } else {
-                c"/foo/bar/baz.exe"
-            };
-            assert!(os_setenv_append_path(abs_path));
+            let path = os_getenv_cstr(c"PATH");
+            {
+                let _path = SavedEnvVar::new(c"PATH");
+                let (abs_path, cases) = if cfg!(windows) {
+                    (
+                        c"C:\\foo\\bar\\baz.exe",
+                        [
+                            (c"C:\\base", c"C:\\base;C:\\foo\\bar"),
+                            (c"C:\\base;", c"C:\\base;C:\\foo\\bar"),
+                        ],
+                    )
+                } else {
+                    (
+                        c"/foo/bar/baz.exe",
+                        [
+                            (c"/base", c"/base:/foo/bar"),
+                            (c"/base:", c"/base:/foo/bar"),
+                        ],
+                    )
+                };
+                for (base, appended) in cases {
+                    assert_eq!(os_setenv(c"PATH", base, 1), 0);
+                    assert!(os_setenv_append_path(abs_path));
+                    assert_eq!(os_getenv_cstr(c"PATH").as_deref(), Some(appended));
+                }
+            }
+            assert_eq!(os_getenv_cstr(c"PATH"), path);
         }
     }
 }

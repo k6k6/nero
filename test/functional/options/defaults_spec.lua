@@ -1126,7 +1126,6 @@ describe('stdpath()', function()
 
   it('avoids DOS 8.3 filenames for "cache" and "run" #25019', function()
     t.skip(not is_os('win'), 'N/A: 8.3 filenames are only available on Windows')
-    vim.fn.system(('fsutil 8dot3name set %s 0'):format(n.nvim_dir:sub(1, 2)))
     local dir = 'Xtest_temp_path'
     mkdir(dir)
     finally(function()
@@ -1134,6 +1133,10 @@ describe('stdpath()', function()
     end)
     local short_path =
       vim.fn.system(('for %%I in ("%s") do @echo %%~sI'):format(dir), ''):gsub('\n', '')
+    t.skip(
+      not t.is_ci() and vim.fs.basename(short_path) == dir,
+      'the test volume does not create 8.3 filenames'
+    )
     t.matches('^XTEST_~[12]$', vim.fs.basename(short_path))
     clear({
       env = {

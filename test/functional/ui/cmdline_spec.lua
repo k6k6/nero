@@ -1023,6 +1023,24 @@ describe('cmdline redraw', function()
     screen:expect_unchanged()
   end)
 
+  it('keeps the substitute confirmation cursor on the pending match', function()
+    for _, replacement in ipairs({ 'X', 'XXXXXXXXXX' }) do
+      api.nvim_buf_set_lines(0, 0, -1, false, { 'alpha beta gamma alpha', 'alpha again' })
+      feed(':%s/alpha/' .. replacement .. '/gc<CR>y')
+      local expected = { 1, #replacement + #' beta gamma ' }
+      eq(expected, api.nvim_win_get_cursor(0))
+      for _, key in ipairs({ '<C-e>', '<C-y>', 'x' }) do
+        feed(key)
+        eq(expected, api.nvim_win_get_cursor(0))
+      end
+      feed('yq')
+      eq(
+        { replacement .. ' beta gamma ' .. replacement, 'alpha again' },
+        api.nvim_buf_get_lines(0, 0, -1, false)
+      )
+    end
+  end)
+
   it('substitute confirm prompt does not scroll', function()
     screen:try_resize(75, screen._height)
     command('call setline(1, "foo")')

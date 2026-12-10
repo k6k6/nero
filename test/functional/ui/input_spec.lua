@@ -325,6 +325,44 @@ it('unsimplified mapping works when there was a partial match vim-patch:8.2.4504
   expect('xb')
 end)
 
+describe('mapping at the end of a long typeahead', function()
+  -- All of these keys are in the typeahead before the mapping is looked up.
+  local keys = '0' .. ('lh'):rep(5000)
+
+  before_each(function()
+    fn.setline(1, 'some text')
+    command([[let g:seen = '']])
+    command([[nnoremap ab <Cmd>let g:seen ..= 'ab'<CR>]])
+    command([[nnoremap abc <Cmd>let g:seen ..= 'abc'<CR>]])
+  end)
+
+  it('matches in full', function()
+    command('normal ' .. keys .. 'abc')
+    eq('abc', eval('g:seen'))
+  end)
+
+  it('uses the shorter mapping when :normal ends in a partial match', function()
+    -- :normal does not wait for more keys, whatever 'timeout' is.
+    command('set notimeout')
+    command('normal ' .. keys .. 'ab')
+    eq('ab', eval('g:seen'))
+  end)
+
+  it('uses the shorter mapping when a partial match times out', function()
+    command('set timeout timeoutlen=10')
+    api.nvim_feedkeys(keys .. 'ab', 't', false)
+    -- Not a fast request: it runs once the mapping is resolved.
+    eq('ab', eval('g:seen'))
+  end)
+
+  it('completes a partial match with later input', function()
+    command('set notimeout')
+    api.nvim_feedkeys(keys .. 'ab', 't', false)
+    feed('c')
+    eq('abc', eval('g:seen'))
+  end)
+end)
+
 describe('input non-printable chars', function()
   after_each(function()
     os.remove('Xtest-overwrite')

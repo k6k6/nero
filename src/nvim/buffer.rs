@@ -465,6 +465,7 @@ pub struct FileBuf {
     additional_data: crate::globals::CloneCell<Option<Box<crate::search::AdditionalData>>>,
     b_marktree: std::cell::RefCell<crate::marktree::MarkTree>,
     b_extmark_ns: std::cell::RefCell<crate::memory::FxHashMap<u32, u32>>,
+    b_splice_trackers: std::cell::RefCell<crate::extmark::SpliceTrackers>,
     pub b_conceal_providers: std::cell::Cell<i32>,
     pub b_prev_line_count: std::cell::Cell<i32>,
     update_channels: std::cell::RefCell<Vec<u64>>,
@@ -790,6 +791,22 @@ impl FileBuf {
         f: impl FnOnce(&mut crate::memory::FxHashMap<u32, u32>) -> R,
     ) -> R {
         f(&mut self.b_extmark_ns.borrow_mut())
+    }
+
+    #[inline]
+    pub fn with_splice_trackers<R>(
+        &self,
+        f: impl FnOnce(&crate::extmark::SpliceTrackers) -> R,
+    ) -> R {
+        f(&self.b_splice_trackers.borrow())
+    }
+
+    #[inline]
+    pub fn with_splice_trackers_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::extmark::SpliceTrackers) -> R,
+    ) -> R {
+        f(&mut self.b_splice_trackers.borrow_mut())
     }
 
     #[inline]
@@ -1135,6 +1152,7 @@ impl FileBuf {
             additional_data: crate::globals::CloneCell::new(None),
             b_marktree: std::cell::RefCell::new(crate::marktree::MarkTree::new()),
             b_extmark_ns: std::cell::RefCell::new(crate::memory::fx_hashmap()),
+            b_splice_trackers: std::cell::RefCell::default(),
             b_conceal_providers: std::cell::Cell::new(0),
             b_prev_line_count: std::cell::Cell::new(0),
             update_channels: std::cell::RefCell::new(Vec::new()),

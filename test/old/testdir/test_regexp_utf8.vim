@@ -578,7 +578,7 @@ func Test_match_char_class_upper()
   call assert_equal(4, searchcount().total, 'TEST 1')
   set regexpengine=1
   exe search_cmd
-  call assert_equal(2, searchcount().total, 'TEST 1')
+  call assert_equal(4, searchcount().total, 'TEST 1')
   set regexpengine=2
   exe search_cmd
   call assert_equal(4, searchcount().total, 'TEST 1')
@@ -590,7 +590,7 @@ func Test_match_char_class_upper()
   call assert_equal(2, searchcount().total, 'TEST 2')
   set regexpengine=1
   exe search_cmd
-  call assert_equal(1, searchcount().total, 'TEST 2')
+  call assert_equal(2, searchcount().total, 'TEST 2')
   set regexpengine=2
   exe search_cmd
   call assert_equal(2, searchcount().total, 'TEST 2')
@@ -602,10 +602,29 @@ func Test_match_char_class_upper()
   call assert_equal(4, searchcount().total, 'TEST 3 lower')
   set regexpengine=1
   exe search_cmd
-  call assert_equal(2, searchcount().total, 'TEST 3 lower')
+  call assert_equal(4, searchcount().total, 'TEST 3 lower')
   set regexpengine=2
   exe search_cmd
   call assert_equal(4, searchcount().total, 'TEST 3 lower')
+
+  for engine in [1, 2]
+    let prefix = '\%#=' .. engine
+    call assert_equal('Ωμέγα', matchstr(' Ωμέγα', prefix .. '[[:upper:]][[:lower:]]*'))
+    call assert_equal('Ω!', matchstr('αΩ!β', prefix .. '[^[:lower:]]\+'))
+    call assert_equal('Ω9', matchstr('αΩ9β', prefix .. '[[:upper:]0-9]\+'))
+    call assert_equal('Ωμ', matchstr('1Ωμ2', prefix .. '[[:lower:][:upper:]]\+'))
+  endfor
+  " With 'ignorecase' the old engine's [:lower:] and [:upper:] have letters of
+  " either case.
+  call assert_equal('ß', matchstr('中ß', '\%#=1\c[[:upper:]]'))
+  call assert_equal('ÿµßβ', matchstr('中ÿµßβ!', '\%#=1\c[[:upper:]]\+'))
+  call assert_equal('ẞΩ', matchstr('中ẞΩ!', '\%#=1\c[[:lower:]]\+'))
+  call assert_equal('', matchstr('β', '\%#=2\c[[:upper:]]'))
+  " The automatic engine falls back to the old engine on a long line.
+  set regexpengine=0
+  call setline(1, repeat('a', 100010) .. ' ΑΒΓ')
+  call cursor(1, 1)
+  call assert_equal(1, search('[[:upper:]]\{2,}', 'W'))
 
   " clean up
   set regexpengine=0
@@ -677,6 +696,75 @@ func Test_search_literal_casefold_width()
     bwipe!
     let &encoding = save_encoding
   endtry
+endfunc
+
+" With 'ignorecase' an illegal byte does not match a character, and an
+" overlong ASCII character does not match an ASCII letter.
+func Test_match_casefold_illegal_byte()
+  new
+  for [text, pat, expected] in [
+        \ ["caf\xe9", '\cé', -1], ["caf\xe9", '\Cé', -1],
+        \ ["x\xff", '\cÿ', -1], ["x\xff", '\Cÿ', -1],
+        \ ["\xff", '\c^ÿ', -1], ["x\xc3", '\cÃ', -1],
+        \ ["x\xc1\xab", '\ck', -1], ["x\xc1\xab", '\cK', -1],
+        \ ['cafÉ', '\cé', 3], ["x\u0178", '\cÿ', 1],
+        \ ["x\u212a", '\ck', 1], ["x\u017f", '\cS', 1]]
+    call setline(1, text)
+    for engine in [0, 1, 2]
+      let pattern = '\%#=' .. engine .. pat
+      let context = string([text, pat, engine])
+      call assert_equal(expected, match(text, pattern), context)
+      call cursor(1, 1)
+      call assert_equal(expected < 0 ? [0, 0] : [1, expected + 1],
+            \ searchpos(pattern, 'Wc'), context)
+    endfor
+  endfor
+  " The new engine reads these collections as "ÿ" and "k", so only the old
+  " engine is checked.
+  for [text, coll] in [['ÿ', "[\xff]"], ["\xff", "[\xff]"],
+        \ ['k', "[\xc1\xab]"], ['K', "[\xc1\xab]"]]
+    call assert_equal(-1, match(text, '\%#=1\c' .. coll), string([text, coll]))
+  endfor
+  bwipe!
+endfunc
+
+" With 'ignorecase' "Ã" matches like any letter, although its code point 0xc3
+" equals its first byte.
+func Test_match_casefold_a_tilde()
+  new
+  for [text, pat, expected] in [
+        \ ['Ã', '\cã', 0], ['Ã', '\cÃ', 0], ['ã', '\cÃ', 0],
+        \ ['aÃxyz', '\c.*ãxyz', 0], ['NÃO', '\cão', 1],
+        \ ['ã', '\c[Ã]', 0], ['ã', '\c[^Ã]', -1], ['Ã', '\c[^Ã]', -1],
+        \ ['xÃ', '\c\(ã\|q\)', 1]]
+    call setline(1, text)
+    for engine in [0, 1, 2]
+      let pattern = '\%#=' .. engine .. pat
+      let context = string([text, pat, engine])
+      call assert_equal(expected, match(text, pattern), context)
+      call cursor(1, 1)
+      call assert_equal(expected < 0 ? [0, 0] : [1, expected + 1],
+            \ searchpos(pattern, 'Wc'), context)
+    endfor
+  endfor
+  file Xa_tilde
+  set ignorecase smartcase
+  for engine in [0, 1, 2]
+    exe 'set regexpengine=' .. engine
+    call setline(1, ['NÃO', 'SÃO PAULO', 'não', 'JOÃO'])
+    call assert_equal(4, searchcount(#{pattern: 'ão', maxcount: 0}).total,
+          \ engine)
+    let lnums = []
+    g/ão/call add(lnums, line('.'))
+    call assert_equal([1, 2, 3, 4], lnums, engine)
+    vimgrep /ão/j %
+    call assert_equal([1, 2, 3, 4], map(getqflist(), 'v:val.lnum'), engine)
+    %s/ão/-/g
+    call assert_equal(['N-', 'S- PAULO', 'n-', 'JO-'], getline(1, '$'), engine)
+  endfor
+  set ignorecase& smartcase& regexpengine&
+  call setqflist([], 'f')
+  bwipe!
 endfunc
 
 func Test_search_multibyte_match_ascii()

@@ -4143,7 +4143,9 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                                             + (sub_firstline.size - copycol as usize);
 
                                         len_change = new_line_size as i32 - orig_line.size as i32;
-                                        curwin().w_cursor.add_col(len_change);
+                                        curwin()
+                                            .w_cursor
+                                            .set_col(regmatch.match_start().col + len_change);
                                         crate::memline::ml_replace_len(
                                             lnum,
                                             &new_line.to_bytes()

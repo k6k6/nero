@@ -1226,6 +1226,7 @@ func Test_CompleteChanged()
   call assert_equal('foobar', g:word)
   call feedkeys("S\<C-N>bc", 'tx')
   call assert_equal("bc", g:word)
+  call assert_equal({'completed_item': {}}, g:event)
 
   func Omni_test(findstart, base)
     if a:findstart

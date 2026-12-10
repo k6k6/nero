@@ -120,24 +120,45 @@ impl FuzzyEnv {
         matches: &mut [u32],
     ) -> Option<i32> {
         self.score_words(str_bytes, pat_bytes, matchseq, Some(matches))
+            .map(|(score, _)| score)
+    }
+
+    /// The byte range of a fuzzy `:vimgrep` match in `text`: from the first character the
+    /// first word matched, which is the jump location, to the end of the furthest character
+    /// any word matched. Words can match out of order. `positions` is scratch space.
+    pub(crate) fn vimgrep_span(
+        &self,
+        text: &[u8],
+        pattern: &[u8],
+        positions: &mut [u32; FUZZY_MATCH_MAX_LEN],
+    ) -> Option<Range<usize>> {
+        let (_, count) = self.score_words(text, pattern, false, Some(positions))?;
+        let first = positions[0] as usize;
+        let last = *positions[..count].iter().max()? as usize;
+        let mut chars = cluster_indices(text);
+        let (start, _) = chars.nth(first)?;
+        let end = chars.nth(last - first).map_or(text.len(), |(byte, _)| byte);
+        Some(start..end)
     }
 
     /// Returns the score [`Self::fuzzy_match`] gives with room for [`FUZZY_MATCH_MAX_LEN`]
     /// positions, without finding the positions.
     fn fuzzy_score(&self, str_bytes: &[u8], pat_bytes: &[u8], matchseq: bool) -> Option<i32> {
         self.score_words(str_bytes, pat_bytes, matchseq, None)
+            .map(|(score, _)| score)
     }
 
     /// Scores the words of `pat_bytes` matched one after another in `str_bytes`. With
     /// `positions`, the position of each matched pattern character is stored in it, and its
     /// length limits how many are kept; otherwise the limit is [`FUZZY_MATCH_MAX_LEN`].
+    /// Returns the score and the number of positions used.
     fn score_words(
         &self,
         str_bytes: &[u8],
         pat_bytes: &[u8],
         matchseq: bool,
         mut positions: Option<&mut [u32]>,
-    ) -> Option<i32> {
+    ) -> Option<(i32, usize)> {
         let max_matches = positions
             .as_deref()
             .map_or(FUZZY_MATCH_MAX_LEN, <[u32]>::len);
@@ -177,7 +198,7 @@ impl FuzzyEnv {
             }
         }
 
-        (num_matches != 0).then_some(total_score)
+        (num_matches != 0).then_some((total_score, num_matches))
     }
 
     /// Returns whether every word of `pat` can match `text`; a quick test that rejects most

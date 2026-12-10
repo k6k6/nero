@@ -135,6 +135,10 @@ pub struct ExpandCtx {
     pub xp_selected: i32,
     pub xp_orig: Option<std::ffi::CString>,
     pub xp_files: Vec<std::ffi::CString>,
+    /// Whether the latest expansion since `expand_init()` produced matches.
+    /// `cmdcomplete_info()` reports completion state while this holds, even
+    /// after the matches are released.
+    xp_found_matches: bool,
     pub xp_files_abbr: Vec<Option<std::ffi::CString>>,
     pub xp_files_kind: Vec<Option<std::ffi::CString>>,
     pub xp_files_menu: Vec<Option<std::ffi::CString>>,
@@ -169,6 +173,7 @@ impl ExpandCtx {
             xp_selected: 0,
             xp_orig: None,
             xp_files: Vec::new(),
+            xp_found_matches: false,
             xp_files_abbr: Vec::new(),
             xp_files_kind: Vec::new(),
             xp_files_menu: Vec::new(),
@@ -2631,6 +2636,7 @@ fn expand_one_start(
     let mut xp_files = std::mem::take(&mut xp.xp_files);
     let expand_res = expand_from_context(xp, str_arg, &mut xp_files, options);
     xp.xp_files = xp_files;
+    xp.xp_found_matches = expand_res && !xp.xp_files.is_empty();
     if !expand_res {
         xp.xp_numfiles = 0;
         #[cfg(windows)]
@@ -2764,10 +2770,7 @@ pub fn expand_one(
     }
 
     if xp.xp_numfiles != -1 && mode != WILD_ALL && mode != WILD_LONGEST {
-        xp.xp_files.clear();
-        if mode != WILD_FREE && mode != WILD_CANCEL && mode != WILD_APPLY {
-            xp.xp_files = Vec::new();
-        }
+        xp.xp_files = Vec::new();
         free_xp_files_extra(xp);
         xp.xp_numfiles = -1;
         xp.xp_orig = None;
@@ -5973,7 +5976,7 @@ pub fn f_cmdcomplete_info(_argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: Ev
     let Some(xpc) = xpc_borrow.as_ref() else {
         return;
     };
-    if xpc.xp_files.capacity() == 0 {
+    if !xpc.xp_found_matches {
         return;
     }
     let retdict = rettv.value.dict();

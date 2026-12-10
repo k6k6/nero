@@ -74,11 +74,14 @@ local lint_query = [[;; query
 --- @return vim.treesitter.ParseError
 local function get_error_entry(err, node)
   local start_line, start_col = node:range()
-  local line_offset, col_offset, msg = err:match('.-:%d+: Query error at (%d+):(%d+)%. ([^:]+)')
-  assert(line_offset and col_offset and msg)
-  start_line, start_col =
-    start_line + vim._assert_integer(line_offset) - 1,
-    start_col + vim._assert_integer(col_offset) - 1
+  local line, col, msg = err:match('.-:%d+: Query error at (%d+):(%d+)%. ([^:]+)')
+  assert(line and col and msg)
+  local line_offset = vim._assert_integer(line) - 1
+  -- Only the first line of the node's text starts at the node's start column
+  if line_offset > 0 then
+    start_col = 0
+  end
+  start_line, start_col = start_line + line_offset, start_col + vim._assert_integer(col) - 1
   local end_line, end_col = start_line, start_col
   if msg:match('^Invalid syntax') or msg:match('^Impossible') then
     -- Use the length of the underlined node

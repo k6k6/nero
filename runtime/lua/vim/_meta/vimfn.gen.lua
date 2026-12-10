@@ -1014,8 +1014,11 @@ function vim.fn.clearmatches(win) end
 ---     <Down> keys)
 ---
 --- Returns an empty |Dictionary| if no completion was attempted,
---- if there was only one candidate and it was fully completed, or
---- if an error occurred.
+--- if the last completion attempt found no matches, or if an
+--- error occurred.  "matches" is empty once the candidates are
+--- released, for example after the only candidate was fully
+--- completed, after |c_CTRL-A|, or after CTRL-E or CTRL-Y ended
+--- 'wildmenu' completion.
 ---
 --- @return table<string,any>
 function vim.fn.cmdcomplete_info() end

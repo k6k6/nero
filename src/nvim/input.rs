@@ -2398,8 +2398,11 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
     {
         let nolmaplen: i32;
         let mut tb_c1 = tb_b1;
-        let tb_full_vec = input_state().typebuf.tb_buf.borrow()[tb_off..tb_off + tb_len_u].to_vec();
-        let tb_full_slice = tb_full_vec.as_slice();
+        // Match against the typeahead in place: the rest of this block only
+        // reads it and calls nothing that can change it.
+        let tb_buf = input_state().typebuf.tb_buf.borrow();
+        let tb_noremap = input_state().typebuf.tb_noremap.borrow();
+        let tb_full_slice = &tb_buf[tb_off..tb_off + tb_len_u];
         let mut tb_iter: &[u8] = tb_full_slice;
 
         if tb_b1 == K_SPECIAL as i32 {
@@ -2489,9 +2492,7 @@ fn handle_mapping(keylenp: &mut i32, timedout: &bool, mapdepth: &mut i32, advanc
                         if mlen == keylen
                             || (tb_mlen == input_state().typebuf.tb_len.get() && mlen < keylen)
                         {
-                            let noremap_slice = input_state().typebuf.tb_noremap.borrow()
-                                [tb_off..tb_off + mlen as usize]
-                                .to_vec();
+                            let noremap_slice = &tb_noremap[tb_off..tb_off + tb_mlen as usize];
                             let m_keys_bytes = cand.m_keys.as_bytes();
                             if noremap_slice[0] == RM_SCRIPT
                                 && !m_keys_bytes.starts_with(&[K_SPECIAL, KS_EXTRA, KE_SNR])
@@ -3624,5 +3625,30 @@ mod tests {
         let merged = merge_modifiers(b'c' as i32, &mut mods);
         assert_eq!(merged, CTRL_C_CONST);
         assert_eq!(mods, 0);
+    }
+
+    #[test]
+    fn mapping_lookup_does_not_copy_the_typeahead() {
+        let _editor = crate::main_init::test_editor();
+        // Starts like half of the keys, so their lookups compare it with the
+        // typeahead.
+        assert!(crate::ex_docmd::do_cmdline_cmd(b"nnoremap lx <Nop>"));
+        let n = 10_000;
+        let keys = std::ffi::CString::new("lh".repeat(n / 2)).unwrap();
+        assert!(ins_typebuf(&keys, REMAP_YES, 0, true, false));
+
+        let before = crate::alloc_count::allocations();
+        for _ in 0..n {
+            let (mut keylen, mut mapdepth) = (0, 0);
+            let result = handle_mapping(&mut keylen, &false, &mut mapdepth, true);
+            assert!(result == MapResult::MapResultGet as i32 && keylen == 0);
+            del_typebuf(1, 0);
+        }
+        let allocations = crate::alloc_count::allocations() - before;
+        assert_eq!(input_state().typebuf.tb_len.get(), 0);
+        assert!(
+            allocations < n,
+            "looking up {n} keys made {allocations} allocations"
+        );
     }
 }

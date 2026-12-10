@@ -5216,6 +5216,9 @@ func Test_search_complete()
   call assert_equal({}, g:compl_info)
   call feedkeys("/the\<c-z>\<c-e>\<f9>", 'tx')
   call assert_equal([], g:compl_info.matches)
+  " no matches after CTRL-E released the matches
+  call feedkeys("/the\<c-z>\<c-e>zz\<c-z>\<f9>", 'tx')
+  call assert_equal({}, g:compl_info)
 
   " Do not expand if offset is present (/pattern/offset and ?pattern?offset)
   for pat in ["/", "/2", "/-3", "\\/"]

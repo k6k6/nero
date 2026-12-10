@@ -3,6 +3,29 @@ local t = require('test.testutil')
 
 local describe, it = t.describe, t.it
 
+describe('nvim_buf_get_lines() over RPC', function()
+  it('reads a 300k-line log', function()
+    n.clear()
+    local count = 300000
+    n.exec_lua(function(size)
+      local lines = {}
+      for i = 1, size do
+        lines[i] = ('%06d [INFO] worker completed file %d: %s'):format(i, i, ('payload '):rep(8))
+      end
+      vim.api.nvim_buf_set_lines(0, 0, -1, true, lines)
+    end, count)
+    local samples = {}
+    for i = 1, 5 do
+      local start = vim.uv.hrtime()
+      local lines = n.api.nvim_buf_get_lines(0, 0, -1, true)
+      samples[i] = vim.uv.hrtime() - start
+      t.eq(count, #lines)
+      t.eq('300000', lines[count]:sub(1, 6))
+    end
+    t.bench_report(samples, { label = 'RPC get_lines: 300k log lines' })
+  end)
+end)
+
 describe('nvim_buf_set_lines() replacement', function()
   -- About 1 MB each.
   local shapes = {

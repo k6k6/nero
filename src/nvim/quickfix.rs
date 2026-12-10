@@ -55,7 +55,7 @@ use crate::fileio::{
     vim_tempname,
 };
 use crate::fold::{fold_open_cursor, fold_update_all};
-use crate::fuzzy::{FUZZY_MATCH_MAX_LEN, fuzzy_match};
+use crate::fuzzy::{FUZZY_MATCH_MAX_LEN, FuzzyEnv};
 use crate::globals::IOSIZE;
 use crate::globals::*;
 use crate::help::check_help_lang;
@@ -5280,7 +5280,6 @@ fn vgr_match_buflines(
 ) -> bool {
     let mut found_match = false;
     let spat_bytes = spat.map_or(&[][..], CStr::to_bytes);
-    let pat_len = spat_bytes.len().min(FUZZY_MATCH_MAX_LEN);
 
     if *tomatch > 0
         && let Some(fast_matches) = crate::memline::ml_try_vimgrep_lines(
@@ -5387,16 +5386,10 @@ fn vgr_match_buflines(
             };
             let str_cstr = ml_get_buf(buf, lnum);
             let str_bytes = str_cstr.to_bytes();
-            let linelen = str_bytes.len() as Colnr;
+            let env = FuzzyEnv::current();
             let mut matches = [0u32; FUZZY_MATCH_MAX_LEN];
-
-            while fuzzy_match(
-                &str_bytes[(col as usize).min(str_bytes.len())..],
-                spat_bytes,
-                false,
-                &mut matches,
-            )
-            .is_some()
+            let mut offset = 0;
+            while let Some(span) = env.vimgrep_span(&str_bytes[offset..], spat_bytes, &mut matches)
             {
                 if qf_add_entry(
                     qfl_rc,
@@ -5407,7 +5400,7 @@ fn vgr_match_buflines(
                     &str_cstr,
                     lnum,
                     0,
-                    matches[0] as Colnr + col + 1,
+                    (offset + span.start) as Colnr + 1,
                     0,
                     false,
                     None,
@@ -5428,10 +5421,7 @@ fn vgr_match_buflines(
                 if (flags & VGR_GLOBAL) == 0 {
                     break;
                 }
-                col = matches[pat_len - 1] as Colnr + col + 1;
-                if col > linelen {
-                    break;
-                }
+                offset += span.end;
             }
         }
         fast_breakcheck();

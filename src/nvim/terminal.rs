@@ -2076,7 +2076,7 @@ fn term_sb_push(cells: &[VTermScreenCell], term_id: Option<&mut TermId>) -> i32 
         let c = cells.len();
         let mut sbrow = if term.sb_buffer.len() == term.sb_size {
             term.sb_deleted += 1;
-            term.sb_buffer.pop_back().unwrap_or_default()
+            term.sb_buffer.pop_back().expect("full nonempty scrollback")
         } else {
             Vec::with_capacity(c)
         };
@@ -2100,17 +2100,15 @@ fn term_sb_push(cells: &[VTermScreenCell], term_id: Option<&mut TermId>) -> i32 
 fn term_sb_pop(cells: &mut [VTermScreenCell], term_id: Option<&mut TermId>) -> i32 {
     let term_id = *term_id.unwrap();
     with_term_mut(term_id, |term| {
-        if term.sb_buffer.is_empty() {
+        let Some(sbrow) = term.sb_buffer.pop_front() else {
             return 0;
-        }
+        };
 
         if term.sb_pending > 0 {
             term.sb_pending -= 1;
         } else {
             term.old_height += 1;
         }
-
-        let sbrow = term.sb_buffer.pop_front().unwrap();
 
         let cols_usize = cells.len();
         let cols_to_copy = cols_usize.min(sbrow.len());

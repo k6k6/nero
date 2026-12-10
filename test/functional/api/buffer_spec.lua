@@ -713,6 +713,21 @@ describe('api/buf', function()
       eq({ '' }, get_lines(0, 1, true))
     end)
 
+    it('returns clean and binary lines from a file without changing them', function()
+      local path = t.tmpname()
+      finally(function()
+        os.remove(path)
+      end)
+      local file = assert(io.open(path, 'wb'))
+      local first = ('a clean line read from a file '):rep(4)
+      assert(file:write(first .. '\nwith\0NUL\n'))
+      assert(file:close())
+      command('edit ' .. fn.fnameescape(path))
+      local expected = { first, 'with\0NUL' }
+      eq(expected, get_lines(0, -1, true))
+      eq(expected, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
     it('can get a single line with strict indexing', function()
       set_lines(0, 1, true, { 'line1.a' })
       eq(1, line_count()) -- sanity

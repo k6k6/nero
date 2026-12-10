@@ -495,6 +495,33 @@ describe('lua: nvim_buf_attach on_lines', function()
     }
     feed('<Esc>')
   end)
+
+  it('reports the old byte count at every edit of a growing line', function()
+    -- Which edit makes the line too long for its memline block depends on
+    -- the block layout, so check every one.
+    local lines = {}
+    for i = 1, 300 do
+      lines[i] = ('local v%03d = "%s"'):format(i, ('x'):rep(46))
+    end
+    api.nvim_buf_set_lines(0, 0, -1, true, lines)
+    local counts = exec_lua(function()
+      local counts = {}
+      vim.api.nvim_buf_attach(0, false, {
+        on_lines = function(_, _, _, _, _, _, old_byte_size)
+          table.insert(counts, old_byte_size)
+        end,
+      })
+      for _ = 1, 300 do
+        vim.cmd('normal! 100GAy')
+      end
+      return counts
+    end)
+    local expected = {}
+    for i = 1, 300 do
+      expected[i] = #lines[100] + i
+    end
+    eq(expected, counts)
+  end)
 end)
 
 describe('lua: nvim_buf_attach on_bytes', function()
@@ -602,6 +629,12 @@ describe('lua: nvim_buf_attach on_bytes', function()
     expect_followup_delete_bytes({ 'ab' }, function()
       command('setlocal tabstop=1')
     end, 'r<Tab>', 10)
+  end)
+
+  it('does not count moving a grown line as deleted bytes', function()
+    expect_followup_delete_bytes({ 'abc', 'def' }, function()
+      fn.setline(1, ('x'):rep(5000))
+    end, '2G', 4)
   end)
 
   -- Yes, we can do both

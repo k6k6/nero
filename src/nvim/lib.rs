@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod alloc_count;
 pub(crate) mod api;
 pub(crate) mod arabic;
 pub(crate) mod arglist;

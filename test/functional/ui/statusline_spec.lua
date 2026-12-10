@@ -684,12 +684,12 @@ describe('statusline', function()
   end)
 
   for _, opts in ipairs({ 'laststatus=2', 'laststatus=0 ruler' }) do
-    it(('does not crash with the cursor before column 1 (%s)'):format(opts), function()
+    it(('does not crash when scrolling the :s///c prompt (%s)'):format(opts), function()
       command('set ' .. opts)
       api.nvim_buf_set_lines(0, 0, -1, true, { 'alpha beta gamma alpha', 'alpha again' })
       feed(':%s/alpha/X/gc<CR>')
-      -- Scrolling the :s///c prompt moves the cursor left after a replacement.
-      -- Wait for each key so that the prompt redraws in between.
+      -- After a replacement the prompt shows the changed line. Wait for each
+      -- key so that the prompt redraws the statusline or ruler in between.
       for _, key in ipairs({ 'y', '<C-E>', '<C-E>', '<C-E>', '<C-E>', '<C-E>', '<C-E>' }) do
         n.poke_eventloop()
         feed(key)

@@ -599,11 +599,14 @@ ColorSchemePre						*ColorSchemePre*
 
 CompleteChanged						*CompleteChanged*
 				After each time the Insert mode completion
-				menu changed.  Not fired on popup menu hide,
-				use |CompleteDonePre| or |CompleteDone| for
-				that.
+				menu changes, including when filtering removes
+				the last match and hides the menu.  To detect
+				the end of completion, use |CompleteDonePre|
+				or |CompleteDone|.
 
-				Sets these |v:event| keys:
+				Sets these |v:event| keys when the menu is
+				visible.  When there are no matches, only
+				`completed_item` is set (an empty Dictionary).
 
 				    Key			Description ~
 				    completed_item	See |complete-items|.

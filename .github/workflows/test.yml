@@ -429,6 +429,24 @@ jobs:
         timeout-minutes: 10
         run: cargo xtask unittest --release
 
+      # The 8.3 filename tests need a volume that creates 8.3 filenames, and
+      # the workspace volume doesn't by default.
+      - if: ${{ matrix.test == 'functionaltest' }}
+        name: Enable 8.3 filenames
+        run: |
+          $volume = Split-Path -Qualifier $env:GITHUB_WORKSPACE
+          fsutil 8dot3name set $volume 0
+          $probe = Join-Path $env:GITHUB_WORKSPACE Xprobe_8dot3_name
+          New-Item -ItemType Directory $probe | Out-Null
+          $short = cmd /d /c "for %I in ($probe) do @echo %~sI"
+          Remove-Item $probe
+          if ((Split-Path -Leaf $short) -eq (Split-Path -Leaf $probe)) {
+            fsutil 8dot3name query $volume
+            fsutil fsinfo volumeinfo $volume
+            Write-Output "::error::$volume does not create 8.3 filenames"
+            exit 1
+          }
+
       - if: ${{ matrix.test == 'functionaltest' }}
         name: functionaltest
         env:

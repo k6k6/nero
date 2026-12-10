@@ -695,6 +695,7 @@ These existing features changed their behavior.
   (EOF), like RPC channels.
 • A look-behind limit, such as 123 in "\@123<=", counts characters instead
   of bytes. |/\@<=| |/\@<!|
+• |[:upper:]| and |[:lower:]| match multibyte letters in both regexp engines.
 
 ==============================================================================
 REMOVED FEATURES                                                 *news-removed*

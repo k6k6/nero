@@ -1188,8 +1188,8 @@ x	A single character, with no special meaning, matches itself
 	  each of which is either '-', '.', '/', alphabetic, numeric, '_' or
 	  '~'.
 	  These items only work for 8-bit characters, except [:lower:] and
-	  [:upper:] also work for multibyte characters when using the new
-	  regexp engine.  See |two-engines|.  In the future these items may
+	  [:upper:] also work for multibyte characters with either regexp
+	  engine.  See |two-engines|.  In the future other items may
 	  work for multibyte characters.  For now, to get all "alpha"
 	  characters you can use: [[:lower:][:upper:]].
 

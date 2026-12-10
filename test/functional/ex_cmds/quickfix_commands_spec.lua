@@ -213,7 +213,7 @@ describe('quickfix', function()
     end
   )
 
-  it(':vimgrep /f counts a character and its composing characters as one', function()
+  it(':vimgrep /f reports byte columns and resumes after each match', function()
     command('enew! | file Xtest_vgr_composing | setlocal buftype=nofile noswapfile')
     local function cols(pat, nlines, line)
       -- U+0301 COMBINING ACUTE ACCENT after the first "e".
@@ -226,18 +226,22 @@ describe('quickfix', function()
       end
       return result
     end
-    eq({ [5] = 1 }, cols('/gl/f', 1))
-    eq({ [2] = 1, [4] = 1, [9] = 1 }, cols('/te/fg', 1))
+    eq({ [7] = 1 }, cols('/gl/f', 1))
+    eq({ [4] = 1, [9] = 1 }, cols('/te/fg', 1))
     -- Large buffers are scanned in parallel.
-    eq({ [5] = 9000 }, cols('/gl/f', 9000))
-    eq({ [2] = 9000, [4] = 9000, [9] = 9000 }, cols('/te/fg', 9000))
+    eq({ [7] = 9000 }, cols('/gl/f', 9000))
+    eq({ [4] = 9000, [9] = 9000 }, cols('/te/fg', 9000))
     -- U+0644 ARABIC LETTER LAM and U+0627 ARABIC LETTER ALEF combine with 'arabicshape'.
     local lam_alef_x = '\217\132\216\167x'
     for _, nlines in ipairs({ 1, 9000 }) do
       command('set arabicshape')
-      eq({ [2] = nlines }, cols('/x/f', nlines, lam_alef_x))
+      eq({ [5] = nlines }, cols('/x/f', nlines, lam_alef_x))
       command('set noarabicshape')
-      eq({ [3] = nlines }, cols('/x/f', nlines, lam_alef_x))
+      eq({ [5] = nlines }, cols('/x/f', nlines, lam_alef_x))
+      eq({ [8] = nlines, [12] = nlines }, cols('/gl/fg', nlines, 'ééé gl  gl'))
+      eq({ [1] = nlines, [5] = nlines }, cols('/é/fg', nlines, 'é  é'))
+      -- Words match independently; 'b' is the jump location even when 'a' precedes it.
+      eq({ [6] = nlines }, cols('/b a/fg', nlines, 'é a b'))
     end
   end)
 

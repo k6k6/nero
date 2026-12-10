@@ -18,7 +18,7 @@ use crate::mark::mark_get;
 use crate::mbyte::{
     CaseMap, GraphemeState, mb_get_class_tab, mb_ptr2char_adv, mb_strnicmp, mb_tolower, mb_toupper,
     utf_char2bytes, utf_char2len, utf_composinglike, utf_fold, utf_iscomposing_legacy,
-    utf_ptr2char, utf_ptr2len, utf_strnicmp, utfc_ptr2len,
+    utf_ptr2char, utf_ptr2len, utf_slice2legal_char, utf_strnicmp, utfc_ptr2len,
 };
 use crate::memline::ml_get_buf_len;
 use crate::message::{emsg, iemsg, internal_error, msg_puts, semsg, verbose_enter, verbose_leave};
@@ -3008,13 +3008,12 @@ pub(crate) fn cstrchr_ic(s_bytes: &[u8], c: i32, reg_ic: bool) -> Option<usize> 
         let (cu, ccu) = (c as u8, cc as u8);
         while let Some(off) = crate::strings::find_pair_or_non_ascii(cu, ccu, &s_bytes[idx..]) {
             idx += off;
-            let b0 = s_bytes[idx];
-            if b0 < 0x80 {
+            if s_bytes[idx] < 0x80 {
                 return Some(idx);
             }
             let rem = &s_bytes[idx..];
-            let uc = crate::mbyte::utf_slice2char(rem);
-            if (uc < 0x80 || uc != i32::from(b0)) && utf_fold(uc) == lc {
+            // An illegal byte and an overlong ASCII character do not match.
+            if utf_slice2legal_char(rem).is_some_and(|uc| uc >= 0x80 && utf_fold(uc) == lc) {
                 return Some(idx);
             }
             idx += crate::mbyte::utfc_slice2len(rem);
@@ -3024,12 +3023,8 @@ pub(crate) fn cstrchr_ic(s_bytes: &[u8], c: i32, reg_ic: bool) -> Option<usize> 
 
     while idx < s_bytes.len() {
         let rem = &s_bytes[idx..];
-        let b0 = s_bytes[idx] as i32;
-        let uc = crate::mbyte::utf_slice2char(rem);
-        if uc == c || uc == cc {
-            return Some(idx);
-        }
-        if (uc < 0x80 || uc != b0) && utf_fold(uc) == lc {
+        // Do not match an illegal byte: 0xff matches 0xc3 0xbf, not 0xff.
+        if utf_slice2legal_char(rem).is_some_and(|uc| utf_fold(uc) == lc) {
             return Some(idx);
         }
         idx += crate::mbyte::utfc_slice2len(rem);
