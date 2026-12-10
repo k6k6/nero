@@ -103,12 +103,12 @@ impl AutocmdGlobalState {
     }
 
     #[inline]
-    pub fn block_enter(&'static self) -> ScopedCellDeltaGuard {
+    pub fn block_enter(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.autocmd_no_enter, 1)
     }
 
     #[inline]
-    pub fn block_leave(&'static self) -> ScopedCellDeltaGuard {
+    pub fn block_leave(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.autocmd_no_leave, 1)
     }
 

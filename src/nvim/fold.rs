@@ -40,7 +40,7 @@ use crate::search::{FORWARD, linewhite};
 use crate::statusline::Foldinfo;
 use crate::strings::{format_to_buf, gettext};
 use crate::syntax::syn_get_foldlevel;
-use crate::undo::u_save;
+use crate::undo::{ChangeRefused, LineSave, PreparedLines, u_save_line_or_rescan};
 use crate::window::WinInfoInfo;
 use std::ffi::CStr;
 
@@ -503,8 +503,21 @@ pub fn fold_create(wp: &WinInfoInfo, mut start: CursorPos, mut end: CursorPos) {
     }
 
     if foldmethod_is_marker(wp) {
-        fold_create_markers(wp, start, end);
-        return;
+        let buf = wp.buf();
+        let Ok(undo) = PreparedLines::new(&buf, end.lnum) else {
+            return;
+        };
+        if undo.hook_ran && (curwin() != wp || wp.buf() != buf || !fold_manual_allowed(true)) {
+            return;
+        }
+        if foldmethod_is_marker(wp) {
+            if undo.save(start.lnum).is_ok()
+                && (start.lnum == end.lnum || undo.save(end.lnum).is_ok())
+            {
+                fold_create_markers(wp, start, end);
+            }
+            return;
+        }
     }
 
     checkupdate(wp);
@@ -590,9 +603,7 @@ fn delete_fold_one(
     use_level: &mut bool,
     maybe_small: &mut bool,
     recursive: bool,
-    did_one: &mut bool,
-    first_lnum: &mut Linenr,
-    last_lnum: &mut Linenr,
+    marker_ranges: &mut Option<Vec<(Linenr, Linenr)>>,
 ) -> Option<Linenr> {
     let (true, idx) = fold_find(gap, lnum - lnum_off) else {
         return None;
@@ -609,38 +620,48 @@ fn delete_fold_one(
             use_level,
             maybe_small,
             recursive,
-            did_one,
-            first_lnum,
-            last_lnum,
+            marker_ranges,
         ) {
             return Some(next_lnum);
         }
     }
 
     let next_lnum = (gap[idx].fd_top + gap[idx].fd_len) + lnum_off;
-    if foldmethod_is_manual(wp) {
-        delete_fold_entry(gap, idx as i32, recursive);
+    if let Some(ranges) = marker_ranges {
+        collect_marker_ranges(&gap[idx], recursive, lnum_off, ranges);
     } else {
-        *first_lnum = (*first_lnum).min(gap[idx].fd_top + lnum_off);
-        *last_lnum = (*last_lnum).max(next_lnum);
-        if !*did_one {
-            parse_marker(wp);
-        }
-        delete_fold_markers(wp, &mut gap[idx], recursive, lnum_off);
+        delete_fold_entry(gap, idx as i32, recursive);
+        changed_window_setting(wp);
     }
-    *did_one = true;
-    changed_window_setting(wp);
     Some(next_lnum)
 }
 
-pub fn delete_fold(wp: &WinInfoInfo, start: Linenr, end: Linenr, recursive: i32, had_visual: bool) {
+fn collect_marker_ranges(
+    fold: &FoldEntry,
+    recursive: bool,
+    offset: Linenr,
+    ranges: &mut Vec<(Linenr, Linenr)>,
+) {
+    let start = offset + fold.fd_top;
+    if recursive {
+        for child in &fold.fd_nested {
+            collect_marker_ranges(child, true, start, ranges);
+        }
+    }
+    ranges.push((start, start + fold.fd_len - 1));
+}
+
+fn select_folds_for_deletion(
+    wp: &WinInfoInfo,
+    start: Linenr,
+    end: Linenr,
+    recursive: bool,
+    marker_ranges: &mut Option<Vec<(Linenr, Linenr)>>,
+) -> bool {
     let mut maybe_small = false;
     let mut level: i32 = 0;
     let mut lnum = start;
     let mut did_one = false;
-    let mut first_lnum = MAXLNUM;
-    let mut last_lnum: Linenr = 0;
-
     checkupdate(wp);
 
     let mut folds = wp.take_folds();
@@ -654,31 +675,96 @@ pub fn delete_fold(wp: &WinInfoInfo, start: Linenr, end: Linenr, recursive: i32,
             &mut level,
             &mut use_level,
             &mut maybe_small,
-            recursive != 0,
-            &mut did_one,
-            &mut first_lnum,
-            &mut last_lnum,
+            recursive,
+            marker_ranges,
         ) {
+            did_one = true;
             lnum = next_lnum;
         } else {
             lnum += 1;
         }
     }
     wp.set_folds(folds);
-    if !did_one {
-        emsg(gettext(E_NOFOLD));
-        if had_visual {
-            redraw_buf_later(&wp.buf(), UPD_INVERTED);
+    did_one
+}
+
+pub enum FoldDeleteRange {
+    All,
+    Lines(Linenr, Linenr),
+}
+
+pub fn delete_fold(wp: &WinInfoInfo, range: FoldDeleteRange, recursive: bool, had_visual: bool) {
+    let buf = wp.buf();
+    let mut rescanned = false;
+    let mut changed: Option<(Linenr, Linenr)> = None;
+    'select: loop {
+        let (start, end, required) = match range {
+            FoldDeleteRange::All if foldmethod_is_manual(wp) => {
+                clear_folding(wp);
+                changed_window_setting(wp);
+                return;
+            }
+            FoldDeleteRange::All if !foldmethod_is_marker(wp) => {
+                emsg(gettext(
+                    c"E352: Cannot erase folds with current 'foldmethod'",
+                ));
+                return;
+            }
+            FoldDeleteRange::All => (1, buf.b_ml.ml_line_count.get(), 0),
+            FoldDeleteRange::Lines(..) if !fold_manual_allowed(false) => return,
+            FoldDeleteRange::Lines(start, end) => (start, end, end),
+        };
+        let mut targets = foldmethod_is_marker(wp).then(Vec::new);
+        if !select_folds_for_deletion(wp, start, end, recursive, &mut targets) {
+            emsg(gettext(E_NOFOLD));
+            if had_visual {
+                redraw_buf_later(&buf, UPD_INVERTED);
+            }
+            return;
         }
-    } else {
+        let Some(targets) = targets else {
+            check_cursor_col(wp);
+            return;
+        };
+
+        // The window owns its fold tree again before any marker edit can
+        // invoke FileChangedRO or an on_bytes callback.
+        let fmr = wp.w_onebuf_opt.wo_fmr.as_bytes();
+        let Some((open, close)) = fold_marker_pair(&fmr) else {
+            return;
+        };
+        for (first, last) in targets {
+            for (lnum, marker) in [(first, open), (last, close)] {
+                match fold_del_marker(&buf, lnum, marker, required) {
+                    Ok(MarkerEdit::Missing) => (),
+                    Ok(MarkerEdit::Removed) => {
+                        let bounds = changed.get_or_insert((first, last));
+                        bounds.0 = bounds.0.min(first);
+                        bounds.1 = bounds.1.max(last);
+                    }
+                    Ok(MarkerEdit::Rescan) => {
+                        if curwin() != wp || wp.buf() != buf {
+                            break 'select;
+                        }
+                        if rescanned || changed.is_some() {
+                            emsg(gettext(E_AU_RECURSIVE));
+                            break 'select;
+                        }
+                        rescanned = true;
+                        continue 'select;
+                    }
+                    Err(_) => break 'select,
+                }
+            }
+        }
+        changed_window_setting(wp);
         check_cursor_col(wp);
+        break;
     }
-
-    if last_lnum > 0 {
-        changed_lines(&wp.buf(), first_lnum, 0, last_lnum, 0, false);
-
-        let num_changed = i64::from(last_lnum - first_lnum);
-        buf_updates_send_changes(&wp.buf(), first_lnum, num_changed, num_changed);
+    if let Some((first, last)) = changed {
+        changed_lines(&buf, first, 0, last + 1, 0, false);
+        let count = i64::from(last - first + 1);
+        buf_updates_send_changes(&buf, first, count, count);
     }
 }
 
@@ -1346,18 +1432,19 @@ fn set_small_maybe(gap: &mut [FoldEntry]) {
     }
 }
 
+fn fold_marker_pair(fmr: &[u8]) -> Option<(&[u8], &[u8])> {
+    let comma = fmr.iter().position(|&b| b == b',')?;
+    Some((&fmr[..comma], &fmr[comma + 1..]))
+}
+
 fn fold_create_markers(wp: &WinInfoInfo, start: CursorPos, end: CursorPos) {
     let buf = wp.buf();
-    if !buf.b_p_ma.get() {
-        emsg(gettext(E_MODIFIABLE));
+    let fmr = wp.w_onebuf_opt.wo_fmr.as_bytes();
+    let Some((open, close)) = fold_marker_pair(&fmr) else {
         return;
-    }
-    parse_marker(wp);
-
-    let start_len = FOLD_STATE.with(|st| st.foldstartmarkerlen.get());
-    let end_marker = clone_foldendmarker();
-    fold_add_marker(&buf, start, &wp.w_onebuf_opt.wo_fmr.as_bytes()[..start_len]);
-    fold_add_marker(&buf, end, &end_marker);
+    };
+    fold_add_marker(&buf, start.lnum, open);
+    fold_add_marker(&buf, end.lnum, close);
 
     changed_lines(&buf, start.lnum, 0, end.lnum, 0, false);
 
@@ -1365,22 +1452,16 @@ fn fold_create_markers(wp: &WinInfoInfo, start: CursorPos, end: CursorPos) {
     buf_updates_send_changes(&buf, start.lnum, num_changed, num_changed);
 }
 
-fn fold_add_marker(buf: &FileBuf, pos: CursorPos, marker: &[u8]) {
+fn fold_add_marker(buf: &FileBuf, lnum: Linenr, marker: &[u8]) {
     let markerlen = marker.len();
     let cms_owned = buf.b_p_cms.to_owned();
     let cms_bytes = cms_owned.as_bytes();
     let p_off_opt = cms_bytes.windows(2).position(|w| w == b"%s");
     let mut line_is_comment = false;
-    let lnum = pos.lnum;
 
     let line = crate::memline::ml_get_buf_slice(buf, lnum);
-
-    if !u_save(lnum - 1, lnum + 1) {
-        return;
-    }
 
     skip_comment(&line, false, false, false, &mut line_is_comment);
-    let line = crate::memline::ml_get_buf_slice(buf, lnum);
     let line_len = line.len();
     let cms_len = cms_bytes.len();
     let mut newline_vec = Vec::with_capacity(line_len + markerlen + cms_len + 1);
@@ -1417,26 +1498,21 @@ fn fold_add_marker(buf: &FileBuf, pos: CursorPos, marker: &[u8]) {
     }
 }
 
-fn delete_fold_markers(wp: &WinInfoInfo, fp: &mut FoldEntry, recursive: bool, lnum_off: Linenr) {
-    if recursive {
-        for child in &mut fp.fd_nested {
-            delete_fold_markers(wp, child, true, lnum_off + fp.fd_top);
-        }
-    }
-    let start_len = FOLD_STATE.with(|st| st.foldstartmarkerlen.get());
-    let end_marker = clone_foldendmarker();
-    fold_del_marker(
-        &wp.buf(),
-        fp.fd_top + lnum_off,
-        &wp.w_onebuf_opt.wo_fmr.as_bytes()[..start_len],
-    );
-    fold_del_marker(&wp.buf(), fp.fd_top + lnum_off + fp.fd_len - 1, &end_marker);
+enum MarkerEdit {
+    Missing,
+    Removed,
+    Rescan,
 }
 
-fn fold_del_marker(buf: &FileBuf, lnum: Linenr, marker_slice: &[u8]) {
+fn fold_del_marker(
+    buf: &FileBuf,
+    lnum: Linenr,
+    marker_slice: &[u8],
+    required: Linenr,
+) -> Result<MarkerEdit, ChangeRefused> {
     let markerlen = marker_slice.len();
     if lnum > buf.b_ml.ml_line_count.get() {
-        return;
+        return Ok(MarkerEdit::Missing);
     }
 
     let cms_owned = buf.b_p_cms.to_owned();
@@ -1466,22 +1542,17 @@ fn fold_del_marker(buf: &FileBuf, lnum: Linenr, marker_slice: &[u8]) {
                 len += cms_bytes.len() - 2;
             }
         }
-        if u_save(lnum - 1, lnum + 1) {
-            let mut newline_vec = Vec::with_capacity(line_slice.len() - len + 1);
-            newline_vec.extend_from_slice(&line_slice[..idx]);
-            newline_vec.extend_from_slice(&line_slice[idx + len..]);
-            newline_vec.push(0);
-            ml_replace_buf(
-                buf,
-                lnum,
-                crate::memory::bytes_until_nul(&newline_vec),
-                true,
-                false,
-            );
-            extmark_splice_cols(buf, lnum - 1, idx as Colnr, len as Colnr, 0, K_EXTMARK_UNDO);
+        if let LineSave::Rescan = u_save_line_or_rescan(buf, lnum, required)? {
+            return Ok(MarkerEdit::Rescan);
         }
-        break;
+        let mut newline = Vec::with_capacity(line_slice.len() - len);
+        newline.extend_from_slice(&line_slice[..idx]);
+        newline.extend_from_slice(&line_slice[idx + len..]);
+        ml_replace_buf(buf, lnum, &newline, true, false);
+        extmark_splice_cols(buf, lnum - 1, idx as Colnr, len as Colnr, 0, K_EXTMARK_UNDO);
+        return Ok(MarkerEdit::Removed);
     }
+    Ok(MarkerEdit::Missing)
 }
 
 /// Generates text to display.

@@ -189,12 +189,12 @@ impl EditGlobalState {
     }
 
     #[inline]
-    pub fn disable_u_sync(&'static self) -> crate::globals::ScopedCellDeltaGuard {
+    pub fn disable_u_sync(&self) -> crate::globals::ScopedCellDeltaGuard<'_> {
         crate::globals::ScopedCellDeltaGuard::new(&self.no_u_sync, 1)
     }
 
     #[inline]
-    pub fn pause_delete_count(&'static self) -> crate::globals::ScopedCellDeltaGuard {
+    pub fn pause_delete_count(&self) -> crate::globals::ScopedCellDeltaGuard<'_> {
         crate::globals::ScopedCellDeltaGuard::new(&self.inhibit_delete_count, 1)
     }
 
@@ -233,10 +233,10 @@ use crate::extmark::{K_FALSE, K_NONE, K_TRUE};
 use crate::file_search::grab_file_name;
 use crate::fileio::check_timestamps;
 use crate::fold::{
-    clear_folding, close_fold, close_fold_recurse, delete_fold, fold_adjust_visual,
+    FoldDeleteRange, close_fold, close_fold_recurse, delete_fold, fold_adjust_visual,
     fold_check_close, fold_manual_allowed, fold_move_to, fold_open_cursor,
-    fold_update_after_insert, foldmethod_is_manual, foldmethod_is_marker, get_deepest_nesting,
-    has_any_folding, has_folding, open_fold, open_fold_recurse,
+    fold_update_after_insert, get_deepest_nesting, has_any_folding, has_folding, open_fold,
+    open_fold_recurse,
 };
 use crate::globals::*;
 use crate::grid::{grid_line_flush, grid_line_puts, grid_line_start};
@@ -296,11 +296,10 @@ use crate::mouse::{
     MSCR_DOWN, MSCR_LEFT, MSCR_RIGHT, MSCR_UP, do_mouse, nv_mouse, nv_mousescroll, setmouse,
 };
 use crate::r#move::{
-    adjust_skipcol, changed_window_setting, cursor_correct, cursor_disp_vcol, do_check_cursorbind,
-    pagescroll, scroll_cursor_bot, scroll_cursor_halfway, scroll_cursor_top, scroll_redraw,
-    scrolldown, scrollup, update_curswant, update_curswant_force, update_topline,
-    validate_botline_win, validate_cheight, validate_cursor, validate_virtcol, win_col_off,
-    win_col_off2,
+    adjust_skipcol, cursor_correct, cursor_disp_vcol, do_check_cursorbind, pagescroll,
+    scroll_cursor_bot, scroll_cursor_halfway, scroll_cursor_top, scroll_redraw, scrolldown,
+    scrollup, update_curswant, update_curswant_force, update_topline, validate_botline_win,
+    validate_cheight, validate_cursor, validate_virtcol, win_col_off, win_col_off2,
 };
 use crate::ops::{
     OP_CHANGE, OP_COLON, OP_DELETE, OP_FOLD, OP_FORMAT, OP_LOWER, OP_LSHIFT, OP_MCURSOR, OP_NOP,
@@ -356,8 +355,8 @@ use crate::ui::{
     vim_beep,
 };
 use crate::undo::{
-    any_buf_is_changed, curbuf_is_changed_fn, u_clearline, u_redo, u_save, u_save_cursor,
-    u_savesub, u_undo, u_undoline, undo_time,
+    UndoTimeUnit, any_buf_is_changed, curbuf_is_changed_fn, u_clearline, u_redo, u_save,
+    u_save_cursor, u_savesub, u_undo, u_undoline, undo_time,
 };
 use crate::window::{
     WinInfoInfo, check_can_set_curbuf_disabled, do_window, goto_tabpage, goto_tabpage_lastused,
@@ -4199,25 +4198,18 @@ fn nv_zet(cap: &mut Cmdarg) {
                 if edit_state().visual_global.active.get() {
                     nv_operator(cap);
                 } else {
+                    let line = curwin().w_cursor.get().lnum;
                     delete_fold(
                         &curwin(),
-                        curwin().w_cursor.get().lnum,
-                        curwin().w_cursor.get().lnum,
-                        i32::from(nchar == b'D' as i32),
+                        FoldDeleteRange::Lines(line, line),
+                        nchar == b'D' as i32,
                         false,
                     );
                 }
             }
         }
         c if c == b'E' as i32 => {
-            if foldmethod_is_manual(&curwin()) {
-                clear_folding(&curwin());
-                changed_window_setting(&curwin());
-            } else if foldmethod_is_marker(&curwin()) {
-                delete_fold(&curwin(), 1, curbuf().b_ml.ml_line_count.get(), 1, false);
-            } else {
-                emsg(tr(c"E352: Cannot erase folds with current 'foldmethod'"));
-            }
+            delete_fold(&curwin(), FoldDeleteRange::All, true, false);
         }
         c if c == b'n' as i32 => {
             foldenable = 0;
@@ -6990,9 +6982,7 @@ fn nv_g_cmd(cap: &mut Cmdarg) {
                     } else {
                         cap.count1
                     },
-                    false,
-                    false,
-                    false,
+                    UndoTimeUnit::Changes,
                 );
             }
         }

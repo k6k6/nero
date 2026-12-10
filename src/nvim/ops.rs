@@ -36,7 +36,9 @@ use crate::extmark::{
     Bcount, Gravity, K_EXTMARK_UNDO, K_NONE, SpliceTracker, TriState, extmark_splice,
     extmark_splice_cols,
 };
-use crate::fold::{delete_fold, fold_create, fold_open_cursor, has_folding, op_fold_range};
+use crate::fold::{
+    FoldDeleteRange, delete_fold, fold_create, fold_open_cursor, has_folding, op_fold_range,
+};
 use crate::globals::*;
 use crate::indent::{
     INDENT_SET, SIN_CHANGED, change_indent, fix_indent, get_expr_indent, get_indent,
@@ -63,8 +65,8 @@ use crate::mbyte::{
 };
 use crate::mcursor::mc_zq;
 use crate::memline::{
-    dec, decl, gchar_pos, inc, ml_append, ml_get, ml_get_buf_len, ml_get_len, ml_get_pos_len,
-    ml_replace, ml_replace_len,
+    dec, decl, gchar_pos, ml_append, ml_get, ml_get_buf_len, ml_get_len, ml_replace,
+    ml_replace_len, with_ml_buf_line,
 };
 use crate::message::{emsg, internal_error, msg, msg_keep, msg_start, msgmore, smsg};
 use crate::mouse::setmouse;
@@ -88,7 +90,7 @@ use crate::state::{MODE_INSERT, MODE_REPLACE, VREPLACE_FLAG, virtual_active};
 use crate::strings::{format_to_buf, ngettext, tr};
 use crate::textformat::{Oparg, auto_format, has_format_option, op_format, op_formatexpr};
 use crate::ui::vim_beep;
-use crate::undo::{u_clearline, u_save, u_save_cursor};
+use crate::undo::{PreparedLines, u_clearline, u_save, u_save_cursor};
 
 use crate::arglist::ML_EMPTY;
 use crate::diff::K_OPT_BO_FLAG_OPERATOR;
@@ -1411,66 +1413,34 @@ fn op_replace(oap: &mut Oparg, mut c: i32) -> bool {
 
 /// Handle the (non-standard vi) tilde operator. Also for "gu", "gU" and "g?".
 pub fn op_tilde(oap: &mut Oparg) {
-    let mut bd = BlockDef::new();
-    let mut did_change = false;
-
-    if !u_save(oap.start.lnum - 1, oap.end.lnum + 1) {
+    let buf = curbuf();
+    let tick = buf_get_changedtick(&buf);
+    let Ok(undo) = PreparedLines::new(&buf, oap.end.lnum) else {
+        return;
+    };
+    if undo.hook_ran {
+        if curbuf() != buf {
+            return;
+        }
+        if oap.motion_type == MT_CHAR_WISE && buf_get_changedtick(&buf) != tick {
+            for pos in [&mut oap.start, &mut oap.end] {
+                pos.col = pos.col.min(ml_get_buf_len(&buf, pos.lnum));
+                mark_mb_adjustpos(&buf, pos);
+            }
+        }
+    }
+    if undo.save_range(oap.start.lnum, oap.end.lnum).is_err() {
         return;
     }
 
-    let mut pos = oap.start;
-    if oap.motion_type == MT_BLOCK_WISE {
-        while pos.lnum <= oap.end.lnum {
-            block_prep(oap, &mut bd, pos.lnum, false);
-            pos.col = bd.textcol;
-            let one_change = swapchars(oap.op_type, &mut pos, bd.textlen);
-            did_change |= one_change;
-            pos.lnum += 1;
-        }
-        if did_change {
-            changed_lines(&curbuf(), oap.start.lnum, 0, oap.end.lnum + 1, 0, true);
-        }
-    } else {
-        if oap.motion_type == MT_LINE_WISE {
-            oap.start.col = 0;
-            pos.col = 0;
-            oap.end.col = ml_get_len(oap.end.lnum);
-            if oap.end.col != 0 {
-                oap.end.col -= 1;
-            }
-        } else if !oap.inclusive {
-            dec(&mut oap.end);
-        }
-
-        if pos.lnum == oap.end.lnum {
-            let len = oap.end.col - pos.col + 1;
-            did_change = swapchars(oap.op_type, &mut pos, len);
+    if swap_case_range(&buf, oap) {
+        let col = if oap.motion_type == MT_BLOCK_WISE {
+            0
         } else {
-            loop {
-                let len = if pos.lnum == oap.end.lnum {
-                    oap.end.col + 1
-                } else {
-                    ml_get_pos_len(&mut pos)
-                };
-                did_change |= swapchars(oap.op_type, &mut pos, len);
-                if ltoreq(oap.end, pos) || inc(&mut pos) == -1 {
-                    break;
-                }
-            }
-        }
-        if did_change {
-            changed_lines(
-                &curbuf(),
-                oap.start.lnum,
-                oap.start.col,
-                oap.end.lnum + 1,
-                0,
-                true,
-            );
-        }
-    }
-
-    if !did_change && oap.is_visual {
+            oap.start.col
+        };
+        changed_lines(&buf, oap.start.lnum, col, oap.end.lnum + 1, 0, true);
+    } else if oap.is_visual {
         redraw_curbuf_later(UPD_INVERTED);
     }
 
@@ -1492,29 +1462,85 @@ pub fn op_tilde(oap: &mut Oparg) {
     }
 }
 
-fn swapchars(op_type: i32, pos: &mut CursorPos, length: i32) -> bool {
-    let mut did_change = false;
-    let mut todo = length;
-    while todo > 0 {
-        let len = crate::mbyte::utfc_slice2len(&crate::memline::ml_get_pos_slice(pos)) as i32;
-
-        if len > 0 {
-            todo -= len - 1;
+fn swap_case_range(buf: &FileBuf, oap: &mut Oparg) -> bool {
+    let blockwise = oap.motion_type == MT_BLOCK_WISE;
+    if oap.motion_type == MT_LINE_WISE {
+        oap.start.col = 0;
+        oap.end.col = (ml_get_buf_len(buf, oap.end.lnum) - 1).max(0);
+    } else if !blockwise && !oap.inclusive {
+        if !lt(oap.start, oap.end) {
+            return false;
         }
-        did_change |= swapchar(op_type, pos);
-        if inc(pos) == -1 {
+        dec(&mut oap.end);
+    }
+    let mut bd = BlockDef::new();
+    let mut did_change = false;
+    for lnum in oap.start.lnum..=oap.end.lnum {
+        let mut pos = CursorPos { lnum, ..oap.start };
+        let len = if blockwise {
+            block_prep(oap, &mut bd, lnum, false);
+            pos.col = bd.textcol;
+            bd.textlen
+        } else {
+            if lnum != oap.start.lnum {
+                pos.col = 0;
+                pos.coladd = 0;
+            }
+            let end = if lnum == oap.end.lnum {
+                oap.end.col.saturating_add(1)
+            } else {
+                ml_get_buf_len(buf, lnum)
+            };
+            end - pos.col
+        };
+        did_change |= swapchars_on_line(buf, oap.op_type, pos, len);
+    }
+    did_change
+}
+
+fn swapchars_on_line(
+    buf: &FileBuf,
+    op_type: i32,
+    mut pos: CursorPos,
+    mut remaining: Colnr,
+) -> bool {
+    let mut did_change = false;
+    while remaining > 0 {
+        let col = pos.col as usize;
+        let (width, c) = with_ml_buf_line(buf, pos.lnum, |line| {
+            let tail = line.get(col..).unwrap_or_default();
+            (
+                crate::mbyte::utfc_slice2len(tail) as Colnr,
+                crate::mbyte::utf_slice2char(tail),
+            )
+        });
+        if width == 0 {
             break;
         }
-        todo -= 1;
+        remaining -= width;
+        let mut advance = width;
+        if let Some(new) = swapchar_at(op_type, &pos, c) {
+            did_change = true;
+            if remaining > 0 && (c >= 0x80 || new >= 0x80) {
+                // Consume the old cluster's bytes but step over its replacement.
+                advance = with_ml_buf_line(buf, pos.lnum, |line| {
+                    crate::mbyte::utfc_slice2len(line.get(col..).unwrap_or_default()) as Colnr
+                });
+            }
+        }
+        pos.col += advance;
     }
     did_change
 }
 
 pub fn swapchar(op_type: i32, pos: &mut CursorPos) -> bool {
     let c = gchar_pos(pos);
+    swapchar_at(op_type, pos, c).is_some()
+}
 
+fn swapchar_at(op_type: i32, pos: &CursorPos, c: i32) -> Option<i32> {
     if c >= 0x80 && op_type == OP_ROT13 {
-        return false;
+        return None;
     }
 
     let mut nc = c;
@@ -1546,9 +1572,9 @@ pub fn swapchar(op_type: i32, pos: &mut CursorPos) -> bool {
         } else {
             pbyte(*pos, nc);
         }
-        return true;
+        return Some(nc);
     }
-    false
+    None
 }
 
 /// Where `I`, `A` and `c` find the text typed in the first row of a block, and
@@ -4133,9 +4159,8 @@ pub fn do_pending_operator(cap: &mut Cmdarg, old_col: i32, gui_yank: bool) {
                 edit_state().visual_global.reselect.set(0);
                 delete_fold(
                     &curwin(),
-                    oap.start.lnum,
-                    oap.end.lnum,
-                    i32::from(oap.op_type == OP_FOLDDELREC),
+                    FoldDeleteRange::Lines(oap.start.lnum, oap.end.lnum),
+                    oap.op_type == OP_FOLDDELREC,
                     oap.is_visual,
                 );
             }

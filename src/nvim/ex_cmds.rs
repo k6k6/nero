@@ -135,7 +135,8 @@ use crate::strings::{
 use crate::terminal::{terminal_check_size, terminal_running};
 use crate::ui::{ui_cursor_goto, ui_cursor_shape, ui_has};
 use crate::undo::{
-    u_inssub, u_save, u_save_cursor, u_savecommon, u_savedel, u_savesub, u_sync, u_unchanged,
+    Prepared, u_inssub, u_prepare_change, u_save, u_save_cursor, u_savecommon, u_savedel,
+    u_savesub, u_sync, u_unchanged,
 };
 use crate::winfloat::{win_float_anchor_preview, win_float_special, win_float_update_preview};
 use std::ffi::CStr;
@@ -1527,9 +1528,20 @@ fn do_filter(line1: Linenr, line2: Linenr, eap: &mut Exarg, cmd: &CStr, do_in: b
         let itmp_cstr = itmp_owned.as_deref();
         let otmp_cstr = otmp_owned.as_deref();
 
-        msg_state()
-            .no_wait_return
-            .set(msg_state().no_wait_return.get() + (1));
+        let no_wait = msg_state().suppress_wait_return();
+        if itmp_cstr.is_some() && do_out {
+            // Write the filter's input from the text left by FileChangedRO.
+            // Do not open an undo entry until the temporary write succeeds.
+            let prepared = u_prepare_change(&old_curbuf, line2);
+            if workspace_state().curbuf.get() != old_curbuf {
+                break 'filterend;
+            }
+            if prepared.is_err() {
+                curwin().w_cursor.set(cursor_save);
+                check_cursor(&curwin());
+                break 'filterend;
+            }
+        }
         if let Some(itmp_s) = itmp_cstr
             && !buf_write(
                 &curbuf(),
@@ -1547,9 +1559,7 @@ fn do_filter(line1: Linenr, line2: Linenr, eap: &mut Exarg, cmd: &CStr, do_in: b
             if !ui_has(K_UIMESSAGES) {
                 msg_putchar(b'\n' as i32);
             }
-            msg_state()
-                .no_wait_return
-                .set(msg_state().no_wait_return.get() - (1));
+            drop(no_wait);
             if !aborting() {
                 semsg!(gettext(c"E482: Can't create file %s"), itmp_s);
             }
@@ -1662,9 +1672,7 @@ fn do_filter(line1: Linenr, line2: Linenr, eap: &mut Exarg, cmd: &CStr, do_in: b
                 }
 
                 beginline(BL_WHITE | BL_FIX);
-                msg_state()
-                    .no_wait_return
-                    .set(msg_state().no_wait_return.get() - (1));
+                drop(no_wait);
 
                 if (linecount as OptInt) > opt_vars().p_report.get() {
                     if do_in {
@@ -1688,9 +1696,7 @@ fn do_filter(line1: Linenr, line2: Linenr, eap: &mut Exarg, cmd: &CStr, do_in: b
 
         // error:
         curwin().w_cursor.set(cursor_save);
-        msg_state()
-            .no_wait_return
-            .set(msg_state().no_wait_return.get() - (1));
+        drop(no_wait);
         if !ui_has(K_UIMESSAGES) {
             wait_return(0);
         }
@@ -1699,9 +1705,6 @@ fn do_filter(line1: Linenr, line2: Linenr, eap: &mut Exarg, cmd: &CStr, do_in: b
     // filterend:
     cmdline_state().set_cmod_flags(save_cmod_flags);
     if workspace_state().curbuf.get() != old_curbuf {
-        msg_state()
-            .no_wait_return
-            .set(msg_state().no_wait_return.get() - (1));
         emsg(gettext(
             c"E135: *Filter* Autocommands must not change current buffer",
         ));
@@ -3730,6 +3733,14 @@ fn push_preview_lines(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubStart {
+    Pending,
+    Restarted,
+    Ready,
+    Refused,
+}
+
 /// Perform a substitution from line `eap->line1` to line `eap->line2`.
 fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: ObjHandle) -> i32 {
     let mut i: i32;
@@ -3745,7 +3756,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
     let mut cmd_off = 0usize;
     let mut first_line: Linenr = 0;
     let mut last_line: Linenr = 0;
-    let old_line_count = curbuf().b_ml.ml_line_count.get();
+    let mut old_line_count = curbuf().b_ml.ml_line_count.get();
     let mut sub_firstline: SubBuf;
     let mut endcolumn = false;
     let keeppatterns = (cmdline_state().cmod_flags() & CMOD_KEEPPATTERNS) != 0;
@@ -3995,7 +4006,8 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
     let mut sub_text: Vec<u8> = Vec::new();
 
     let mut lnum = eap.line1;
-    while lnum <= line2
+    let mut start = SubStart::Pending;
+    'lines: while lnum <= line2
         && !got_quit
         && timed_out == 0
         && !aborting()
@@ -4028,7 +4040,9 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
             let mut line_matches: Vec<LineData> = Vec::new();
 
             if !got_match {
-                setpcmark();
+                if start != SubStart::Restarted {
+                    setpcmark();
+                }
                 got_match = true;
             }
 
@@ -4298,6 +4312,40 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                     }
 
                     if cmdpreview_ns <= 0 || has_second_delim {
+                        // Wait for a real, accepted match. Do not evaluate a
+                        // replacement expression or keep match offsets until
+                        // a checkout hook has had its opportunity to reload.
+                        let flags = EXCMDS_STATE.with(|s| s.subflags.get());
+                        if start != SubStart::Ready && !flags.do_count {
+                            let last = eap.line2.max(sub_firstlnum + nmatch - 1);
+                            let prepared = u_prepare_change(&curbuf(), last);
+                            EXCMDS_STATE.with(|s| s.subflags.set(flags));
+                            match prepared {
+                                Ok(Prepared::Unchanged) => start = SubStart::Ready,
+                                Ok(Prepared::TextChanged) if start == SubStart::Pending => {
+                                    start = SubStart::Restarted;
+                                    EXCMDS_STATE.with(|s| s.subflags.set(subflags));
+                                    curwin().w_cursor.set(old_cursor);
+                                    check_cursor(&curwin());
+                                    old_line_count = curbuf().b_ml.ml_line_count.get();
+                                    got_match = false;
+                                    line2 = eap.line2;
+                                    lnum = eap.line1;
+                                    sub_firstline.clear();
+                                    preview_lines.subresults.clear();
+                                    preview_lines.lines_needed = 0;
+                                    continue 'lines;
+                                }
+                                refused => {
+                                    if matches!(refused, Ok(Prepared::TextChanged)) {
+                                        emsg(gettext(E_AU_RECURSIVE));
+                                    }
+                                    start = SubStart::Refused;
+                                    got_quit = true;
+                                    break 'lines;
+                                }
+                            }
+                        }
                         lnum_start = lnum;
                         let save_ma = curbuf().b_p_ma.get();
                         let save_sandbox = input_state().sandbox.get();
@@ -4686,7 +4734,7 @@ fn do_sub(eap: &mut Exarg, tm: Proftime, cmdpreview_ns: i32, cmdpreview_bufnr: O
                 true,
             );
         }
-    } else if cmdline_state().global_busy.get() == 0 {
+    } else if cmdline_state().global_busy.get() == 0 && start != SubStart::Refused {
         if input_state().got_int.get() {
             emsg(gettext(E_INTERR));
         } else if got_match {

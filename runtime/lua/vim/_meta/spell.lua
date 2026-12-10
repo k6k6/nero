@@ -32,3 +32,9 @@ error('Cannot require a meta file')
 ---         "caps"  word should start with Capital
 ---     - The position in {str} where the word begins.
 function vim.spell.check(str) end
+
+--- @private
+--- @param rank integer? Nil if the displayed choices are stale.
+--- @param width integer? Width in bytes for a Visual selection.
+--- @param refreshed boolean Whether the user has already been asked again.
+function vim.spell._choose(rank, width, refreshed) end

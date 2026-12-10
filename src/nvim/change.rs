@@ -2,14 +2,14 @@
 
 //! Functions related to changing text (`src/nvim/change.c`).
 
-use crate::autocmd::{EVENT_FILECHANGEDRO, apply_autocmds, aucmd_defer_modified};
+use crate::autocmd::{EVENT_FILECHANGEDRO, apply_autocmds, aucmd_defer_modified, has_event};
 use crate::buffer::{
     BF_NEVERLOADED, BF_NEW, FileBuf, K_UIMESSAGES, MAXLNUM, bt_dontwrite, bt_prompt,
     buf_inc_changedtick, buf_is_empty, buf_meta_total,
 };
 use crate::buffer_updates::buf_updates_send_changes;
 use crate::charset::{ascii_isdigit, ascii_iswhite, getdigits_int, getwhitecols_curline};
-use crate::context::INIT_FMARKV;
+use crate::context::{INIT_FMARKV, with_buffer_context};
 use crate::cursor::{
     Colnr, CursorPos, Linenr, check_cursor_lnum, check_visual_pos, coladvance_force, getviscol,
 };
@@ -60,7 +60,7 @@ use crate::state::{MODE_INSERT, REPLACE_FLAG, VREPLACE_FLAG, virtual_active};
 use crate::strings::{concat_str, tr};
 use crate::textformat::{comp_textwidth, has_format_option};
 use crate::ui::{ui_active, ui_has};
-use crate::undo::{curbuf_is_changed_fn, u_clearline, u_save_cursor, u_savedel};
+use crate::undo::{buf_is_changed_fn, u_clearline, u_save_cursor, u_savedel};
 use crate::window::WinInfoInfo;
 use std::ffi::CStr;
 use std::ptr;
@@ -124,20 +124,24 @@ fn for_all_tab_windows(mut f: impl FnMut(&WinInfoInfo)) {
 }
 
 /// If the file is readonly, give a warning message with the first change.
-pub fn change_warning(buf: &FileBuf, col: i32) {
+/// Returns whether `FileChangedRO` autocommands were executed.
+pub fn change_warning(buf: &FileBuf, col: i32) -> bool {
     const W_READONLY: &CStr = c"W10: Warning: Changing a readonly file";
 
-    let buf_ptr = crate::globals::BufPtr::from(buf);
-    if !buf_ptr.b_did_warn.get()
-        && !curbuf_is_changed_fn()
+    let mut did_autocmds = false;
+    if buf.b_p_ro.get()
+        && !buf.b_did_warn.get()
         && !autocmd_state().autocmd_busy.get()
-        && buf_ptr.b_p_ro.get()
+        && !buf_is_changed_fn(buf)
     {
-        buf_ptr.b_ro_locked.set(buf_ptr.b_ro_locked.get() + (1));
-        apply_autocmds(EVENT_FILECHANGEDRO, None, None, false, buf_ptr.opt());
-        buf_ptr.b_ro_locked.set(buf_ptr.b_ro_locked.get() - (1));
-        if !buf_ptr.b_p_ro.get() {
-            return;
+        if has_event(EVENT_FILECHANGEDRO) {
+            did_autocmds = with_buffer_context(buf, || {
+                let _lock = ScopedCellDeltaGuard::new(&buf.b_ro_locked, 1);
+                apply_autocmds(EVENT_FILECHANGEDRO, None, None, false, Some(buf))
+            });
+        }
+        if !buf.b_p_ro.get() {
+            return did_autocmds;
         }
         msg_start();
         if msg_state().msg_row.get() == screen_state().rows_global.get() - 1 {
@@ -161,6 +165,7 @@ pub fn change_warning(buf: &FileBuf, col: i32) {
             showmode();
         }
     }
+    did_autocmds
 }
 
 /// Call this function when something in a buffer is changed.

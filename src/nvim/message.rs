@@ -175,17 +175,17 @@ impl MessageGlobalState {
     }
 
     #[inline]
-    pub fn suppress_emsg(&'static self) -> ScopedCellDeltaGuard {
+    pub fn suppress_emsg(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.emsg_off, 1)
     }
 
     #[inline]
-    pub fn skip_emsg(&'static self) -> ScopedCellDeltaGuard {
+    pub fn skip_emsg(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.emsg_skip, 1)
     }
 
     #[inline]
-    pub fn suppress_wait_return(&'static self) -> ScopedCellDeltaGuard {
+    pub fn suppress_wait_return(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.no_wait_return, 1)
     }
 

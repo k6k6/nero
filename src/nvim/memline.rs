@@ -3659,11 +3659,6 @@ pub fn ml_get_len(lnum: Linenr) -> Colnr {
     ml_get_buf_len(&crate::globals::curbuf(), lnum)
 }
 
-/// Return length (excluding NUL) of the text after position `pos`.
-pub fn ml_get_pos_len(pos: &mut CursorPos) -> Colnr {
-    ml_get_buf_len(&crate::globals::curbuf(), pos.lnum) - pos.col
-}
-
 /// Return length (excluding NUL) of the given line in `buf`.
 pub fn ml_get_buf_len(buf: &FileBuf, lnum: Linenr) -> Colnr {
     if buf.b_ml.ml_line_lnum.get() == lnum {

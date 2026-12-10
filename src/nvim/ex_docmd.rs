@@ -234,8 +234,9 @@ use crate::ui::{
     ui_active, ui_busy_start, ui_busy_stop, ui_call_error_exit, ui_call_suspend, ui_flush, ui_has,
 };
 use crate::undo::{
-    buf_is_changed_fn, curbuf_is_changed_fn, ex_undojoin, ex_undolist, u_clearline, u_compute_hash,
-    u_read_undo, u_redo, u_save, u_undo, u_undo_and_forget, u_write_undo, undo_time, with_uhp,
+    UndoTimeUnit, buf_is_changed_fn, curbuf_is_changed_fn, ex_undojoin, ex_undolist, u_clearline,
+    u_compute_hash, u_read_undo, u_redo, u_save, u_undo, u_undo_and_forget, u_write_undo,
+    undo_time, with_uhp,
 };
 use crate::usercmd::{
     do_ucmd, ex_comclear, ex_command, ex_delcommand, expand_user_command_name, find_ucmd,
@@ -11457,7 +11458,7 @@ fn ex_undo(eap: &mut Exarg) {
         }
         u_undo_and_forget(count, true);
     } else {
-        undo_time(step, false, false, true);
+        undo_time(step, UndoTimeUnit::Absolute);
     }
 }
 
@@ -11479,8 +11480,7 @@ fn ex_redo(_eap: &mut Exarg) {
 
 fn ex_later(eap: &mut Exarg) {
     let mut count: i32 = 0;
-    let mut sec = false;
-    let mut file = false;
+    let mut unit = UndoTimeUnit::Changes;
     let mut p = eap.arg.clone();
 
     if (p).is_empty() {
@@ -11496,26 +11496,26 @@ fn ex_later(eap: &mut Exarg) {
         match (p).first_byte() {
             b's' => {
                 p = p.wrapping_add(1);
-                sec = true;
+                unit = UndoTimeUnit::Seconds;
             }
             b'm' => {
                 p = p.wrapping_add(1);
-                sec = true;
+                unit = UndoTimeUnit::Seconds;
                 count *= 60;
             }
             b'h' => {
                 p = p.wrapping_add(1);
-                sec = true;
+                unit = UndoTimeUnit::Seconds;
                 count *= 60 * 60;
             }
             b'd' => {
                 p = p.wrapping_add(1);
-                sec = true;
+                unit = UndoTimeUnit::Seconds;
                 count *= 24 * 60 * 60;
             }
             b'f' => {
                 p = p.wrapping_add(1);
-                file = true;
+                unit = UndoTimeUnit::Writes;
             }
             _ => {}
         }
@@ -11530,9 +11530,7 @@ fn ex_later(eap: &mut Exarg) {
             } else {
                 count
             },
-            sec,
-            file,
-            false,
+            unit,
         );
     }
 }

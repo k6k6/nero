@@ -921,5 +921,385 @@ describe('autocmd', function()
       command('normal! x')
       eq({ 'bc' }, api.nvim_buf_get_lines(0, 0, -1, true))
     end)
+
+    -- Changes after which undo or redo makes the buffer unmodified: undoing
+    -- the change of a new buffer, redoing the change undone after 'modified'
+    -- was reset, or undoing the change made after it was reset.
+    local new = [[call setline(1, 'abc')]]
+    local redo = [[
+      call setline(1, 'x')
+      let &g:undolevels = &g:undolevels
+      call setline(1, 'abc')
+      let &g:undolevels = &g:undolevels
+      setlocal nomodified
+      undo
+    ]]
+    local mid = [[
+      call setline(1, 'x')
+      let &g:undolevels = &g:undolevels
+      call setline(1, 'abc')
+      let &g:undolevels = &g:undolevels
+      setlocal nomodified
+      call setline(1, 'abcd')
+    ]]
+    local w10 = 'W10: Warning: Changing a readonly file'
+
+    --- Sets 'readonly' after {setup} and runs {cmd}. Returns line 1 each time
+    --- FileChangedRO is triggered, v:warningmsg, line 1 afterwards and line 1
+    --- each time the next change triggers FileChangedRO.
+    local function run(setup, cmd)
+      clear()
+      exec(setup)
+      exec([[
+        let &g:undolevels = &g:undolevels
+        setlocal readonly
+        let g:fired = []
+        autocmd FileChangedRO * call add(g:fired, getline(1))
+      ]])
+      command(cmd)
+      local fired, warning, text = eval('g:fired'), eval('v:warningmsg'), fn.getline(1)
+      command([[let g:fired = [] | call setline(1, 'z')]])
+      return { fired = fired, warning = warning, text = text, next = eval('g:fired') }
+    end
+
+    it('is not triggered after the last step of an undo or redo command', function()
+      for _, cmd in ipairs({ 'normal! u', 'normal! 2u', 'undo 0', 'normal! g-', 'earlier 1f' }) do
+        eq({ fired = {}, warning = '', text = '', next = { '' } }, run(new, cmd), cmd)
+      end
+      for _, cmd in ipairs({ [[exe "normal! \<C-R>"]], [[exe "normal! 2\<C-R>"]] }) do
+        eq({ fired = {}, warning = '', text = 'abc', next = { 'abc' } }, run(redo, cmd), cmd)
+      end
+      eq({ fired = {}, warning = '', text = 'abc', next = { 'abc' } }, run(mid, 'undo 2'))
+    end)
+
+    it('is triggered when an undo or redo command starts and before each further step', function()
+      eq({ fired = { '' }, warning = w10, text = '', next = {} }, run('', 'normal! u'))
+      eq({ fired = { 'abc' }, warning = w10, text = 'x', next = {} }, run(mid, 'normal! 2u'))
+      local branch = [[
+        call setline(1, 'abc')
+        let &g:undolevels = &g:undolevels
+        undo
+        call setline(1, 'def')
+      ]]
+      eq({ fired = { '' }, warning = w10, text = 'abc', next = {} }, run(branch, 'undo 1'))
+    end)
+
+    it("cannot make the change when it sets 'nomodifiable'", function()
+      exec([[
+        call setline(1, 'abc')
+        setlocal nomodified readonly
+        autocmd FileChangedRO * ++once setlocal nomodifiable
+      ]])
+      eq(
+        "Vim(normal):E21: Cannot make changes, 'modifiable' is off",
+        pcall_err(command, 'normal! x')
+      )
+      eq({ 'abc' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it("cannot undo or redo when it sets 'nomodifiable'", function()
+      exec([[
+        call setline(1, 'abc')
+        setlocal nomodified readonly
+        autocmd FileChangedRO * setlocal nomodifiable
+      ]])
+      eq("Vim(undo):E21: Cannot make changes, 'modifiable' is off", pcall_err(command, 'undo'))
+      eq({ 'abc' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      command('setlocal modifiable noreadonly | undo | setlocal nomodified readonly')
+      eq("Vim(redo):E21: Cannot make changes, 'modifiable' is off", pcall_err(command, 'redo'))
+      eq({ '' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    describe('when it reloads before undo', function()
+      local fname = 'Xfilechangedro-undo'
+      before_each(function()
+        t.write_file(fname, 'a\n', true)
+        command('edit ' .. fname)
+        exec([[
+          call setline(1, 'b') | let &g:undolevels = &g:undolevels
+          call setline(1, 'c') | let &g:undolevels = &g:undolevels
+          write
+          setlocal readonly
+          autocmd FileChangedRO <buffer> ++once silent edit!
+        ]])
+        t.write_file(fname, 'd\n', true)
+      end)
+      t.after_each(function()
+        os.remove(fname)
+      end)
+
+      it('undoes the reload as the first step of a counted undo', function()
+        command('normal! 2u')
+        eq({ 'b', 1, 3 }, eval('[getline(1), undotree().seq_cur, undotree().seq_last]'))
+        command([[execute "normal! 2\<C-R>"]])
+        eq('d', fn.getline(1))
+      end)
+
+      it('keeps the direction for the next Vi-compatible undo', function()
+        command('set cpoptions+=u')
+        command('normal! u')
+        eq({ 'c', 2 }, eval('[getline(1), undotree().seq_cur]'))
+        command('normal! u')
+        eq({ 'd', 3 }, eval('[getline(1), undotree().seq_cur]'))
+      end)
+
+      it('resolves a relative timeline move from the reloaded state', function()
+        command('normal! g-')
+        eq({ 'c', 2 }, eval('[getline(1), undotree().seq_cur]'))
+        command('normal! g+')
+        eq({ 'd', 3 }, eval('[getline(1), undotree().seq_cur]'))
+      end)
+
+      it('finds an absolute undo number in the reloaded tree', function()
+        command('undo 1')
+        eq({ 'b', 1 }, eval('[getline(1), undotree().seq_cur]'))
+        command('undo 3')
+        eq({ 'd', 3 }, eval('[getline(1), undotree().seq_cur]'))
+      end)
+
+      it('keeps the original destination when it reloads between steps', function()
+        command('setlocal noreadonly')
+        command([[call setline(1, 'e') | let &g:undolevels = &g:undolevels]])
+        command('setlocal readonly')
+        command('earlier 2')
+        eq({ 'b', 1, 4 }, eval('[getline(1), undotree().seq_cur, undotree().seq_last]'))
+        command('undo 3')
+        eq({ 'e', 3 }, eval('[getline(1), undotree().seq_cur]'))
+        command('undo 4')
+        eq({ 'd', 4 }, eval('[getline(1), undotree().seq_cur]'))
+      end)
+
+      it('does not reload for a missing undo number', function()
+        matches('E830: Undo number 99 not found', pcall_err(command, 'undo 99'))
+        eq({ 'c', 2, 2 }, eval('[getline(1), undotree().seq_cur, undotree().seq_last]'))
+      end)
+
+      it('restores its path even if the hook only inspects the tree', function()
+        command('autocmd! FileChangedRO <buffer> silent undolist')
+        command('undo 1')
+        eq({ 'b', 1, 2 }, eval('[getline(1), undotree().seq_cur, undotree().seq_last]'))
+      end)
+    end)
+
+    describe('before an API edit to another buffer', function()
+      local foreground, win, target
+
+      before_each(function()
+        foreground = api.nvim_get_current_buf()
+        win = api.nvim_get_current_win()
+        api.nvim_buf_set_lines(0, 0, -1, true, { 'one', 'keep this cursor' })
+        api.nvim_win_set_cursor(win, { 2, 5 })
+        command('setlocal nomodified readonly')
+        target = api.nvim_create_buf(true, false)
+        api.nvim_buf_set_lines(target, 0, -1, true, { 'old', 'last' })
+        api.nvim_set_option_value('modified', false, { buf = target })
+        api.nvim_set_option_value('readonly', true, { buf = target })
+        command([[let g:seen = [] | let v:warningmsg = '']])
+      end)
+
+      local function on_checkout(cmd)
+        command(('autocmd FileChangedRO <buffer=%d> ++once %s'):format(target, cmd))
+      end
+
+      local function check_foreground()
+        eq(foreground, api.nvim_get_current_buf())
+        eq(win, api.nvim_get_current_win())
+        eq({ 2, 5 }, api.nvim_win_get_cursor(win))
+        eq(true, api.nvim_get_option_value('readonly', { buf = foreground }))
+      end
+
+      for _, setter in ipairs({ 'lines', 'text' }) do
+        local function replace(row)
+          if setter == 'lines' then
+            api.nvim_buf_set_lines(target, row, row + 1, true, { 'new' })
+          else
+            api.nvim_buf_set_text(target, row, 0, row, -1, { 'new' })
+          end
+        end
+
+        for _, visible in ipairs({ false, true }) do
+          local where = visible and 'displayed' or 'hidden'
+          it(('runs before set_%s in the %s target'):format(setter, where), function()
+            local target_win
+            if visible then
+              command('vsplit | buffer ' .. target)
+              target_win = api.nvim_get_current_win()
+              api.nvim_set_current_win(win)
+              command('setlocal modified')
+            end
+            on_checkout(
+              [[call add(g:seen, [bufnr(), str2nr(expand('<abuf>')), getline(1), win_getid()])]]
+                .. ' | setlocal noreadonly'
+            )
+            replace(0)
+            local seen = eval('g:seen')
+            eq(1, #seen)
+            local callback_win = table.remove(seen[1])
+            neq(win, callback_win)
+            if target_win then
+              eq(target_win, callback_win)
+            end
+            eq({ target, target, 'old' }, seen[1])
+            eq({ 'new', 'last' }, api.nvim_buf_get_lines(target, 0, -1, true))
+            eq(false, api.nvim_get_option_value('readonly', { buf = target }))
+            eq('', eval('v:warningmsg'))
+            check_foreground()
+          end)
+        end
+
+        it(('refuses set_%s when checkout removes its row'):format(setter), function()
+          on_checkout([[setlocal noreadonly | call deletebufline('', 2)]])
+          eq('Vim:E881: Line count changed unexpectedly', pcall_err(replace, 1))
+          eq({ 'old' }, api.nvim_buf_get_lines(target, 0, -1, true))
+          check_foreground()
+        end)
+      end
+
+      it('inserts above the first line left by checkout', function()
+        on_checkout([[setlocal noreadonly | call deletebufline('', 2) | call setline(1, 'kept')]])
+        api.nvim_buf_set_lines(target, 0, 0, true, { 'added' })
+        eq({ 'added', 'kept' }, api.nvim_buf_get_lines(target, 0, -1, true))
+        check_foreground()
+      end)
+
+      it('reloads the hidden file before applying a plugin edit and saves it for undo', function()
+        local fname = 'Xhidden-checkout'
+        t.finally(function()
+          os.remove(fname)
+        end)
+        command('set undoreload=0')
+        t.write_file(fname, 'old setting\n', true)
+        target = fn.bufadd(fname)
+        fn.bufload(target)
+        api.nvim_set_option_value('readonly', true, { buf = target })
+        t.write_file(fname, 'new setting\n', true)
+        on_checkout('silent edit! | setlocal noreadonly')
+        api.nvim_buf_set_text(target, 0, 4, 0, -1, { 'value' })
+        eq({ 'new value' }, api.nvim_buf_get_lines(target, 0, -1, true))
+        exec_lua(function(buf)
+          vim.api.nvim_buf_call(buf, function()
+            vim.cmd.undo()
+          end)
+        end, target)
+        eq({ 'new setting' }, api.nvim_buf_get_lines(target, 0, -1, true))
+        check_foreground()
+      end)
+
+      it('uses the modified state of the target for W10', function()
+        on_checkout([[call add(g:seen, getline(1))]])
+        api.nvim_set_option_value('modified', true, { buf = target })
+        api.nvim_buf_set_lines(target, 0, 1, true, { 'first' })
+        eq({}, eval('g:seen'))
+        eq('', eval('v:warningmsg'))
+        command('setlocal modified')
+        api.nvim_set_option_value('modified', false, { buf = target })
+        api.nvim_buf_set_lines(target, 0, 1, true, { 'second' })
+        eq({ 'first' }, eval('g:seen'))
+        matches('^W10:', eval('v:warningmsg'))
+        check_foreground()
+      end)
+    end)
+
+    describe('before nvim_buf_set_text()', function()
+      before_each(function()
+        exec([[
+          call setline(1, ['abc', 'def'])
+          setlocal nomodified readonly
+        ]])
+      end)
+
+      --- Calls nvim_buf_set_text() on the current buffer with the FileChangedRO
+      --- autocommand {au}. Returns the error, the lines, the copy of the lines
+      --- that on_bytes keeps and the last on_bytes event.
+      local function set_text(au, ...)
+        command('autocmd FileChangedRO * ++once ' .. au)
+        return exec_lua(function(...)
+          local buf = vim.api.nvim_get_current_buf()
+          -- The empty line after the last line break.
+          local copy = vim.list_extend(vim.api.nvim_buf_get_lines(buf, 0, -1, true), { '' })
+          local bytes
+          vim.api.nvim_buf_attach(buf, false, {
+            on_bytes = function(_, _, _, row, col, _, old_rows, old_cols, old, rows, cols, new)
+              bytes = { row, col, old_rows, old_cols, old, rows, cols, new }
+              local text = { '' }
+              if rows > 0 or cols > 0 then
+                local end_col = rows == 0 and col + cols or cols
+                text = vim.api.nvim_buf_get_text(buf, row, col, row + rows, end_col, {})
+              end
+              local old_end_col = old_rows == 0 and col + old_cols or old_cols
+              text[1] = copy[row + 1]:sub(1, col) .. text[1]
+              text[#text] = text[#text] .. copy[row + old_rows + 1]:sub(old_end_col + 1)
+              for _ = 0, old_rows do
+                table.remove(copy, row + 1)
+              end
+              for i, line in ipairs(text) do
+                table.insert(copy, row + i, line)
+              end
+            end,
+          })
+          local ok, err = pcall(vim.api.nvim_buf_set_text, buf, ...)
+          return {
+            err = not ok and err or nil,
+            lines = vim.api.nvim_buf_get_lines(buf, 0, -1, true),
+            copy = vim.list_slice(copy, 1, #copy - 1),
+            bytes = bytes,
+          }
+        end, ...)
+      end
+
+      it('changes the text that the autocommand left', function()
+        local r = set_text([[call setline(1, 'aBc')]], 0, 0, 0, 1, { 'Q' })
+        eq({ 'QBc', 'def' }, r.lines)
+        eq(r.lines, r.copy)
+      end)
+
+      it('resolves negative columns in that text', function()
+        local r = set_text([[call setline(1, 'aBBc')]], 0, -1, 0, -1, { '!' })
+        eq({ 'aBBc!', 'def' }, r.lines)
+        eq({ 0, 4, 0, 0, 0, 0, 1, 1 }, r.bytes)
+        eq(r.lines, r.copy)
+      end)
+
+      it('counts the replaced bytes in that text', function()
+        local r = set_text([[call setline(1, 'aBBc')]], 0, 1, 1, 1, { 'Q' })
+        eq({ 'aQef' }, r.lines)
+        eq({ 0, 1, 1, 1, 5, 0, 1, 1 }, r.bytes)
+        eq(r.lines, r.copy)
+      end)
+
+      it('rejects columns that are out of range in that text', function()
+        local r = set_text([[call setline(1, 'a')]], 0, 2, 0, 3, { 'Q' })
+        eq("Invalid 'start_col': out of range", r.err)
+        eq({ 'a', 'def' }, r.lines)
+        eq(r.lines, r.copy)
+      end)
+
+      it('gives E881 when the autocommand deletes its lines', function()
+        local r = set_text([[call deletebufline('', 2, '$')]], 0, 0, 1, 1, { 'Q' })
+        eq('Vim:E881: Line count changed unexpectedly', r.err)
+        eq({ 'abc' }, r.lines)
+        eq(r.lines, r.copy)
+      end)
+
+      it("gives E21 when the autocommand sets 'nomodifiable'", function()
+        local r = set_text('setlocal nomodifiable', 0, 0, 0, 1, { 'Q' })
+        eq("Vim:E21: Cannot make changes, 'modifiable' is off", r.err)
+        eq({ 'abc', 'def' }, r.lines)
+      end)
+
+      it('changes the text that the autocommand reloads', function()
+        local fname = 'Xfilechangedro'
+        t.finally(function()
+          os.remove(fname)
+        end)
+        t.write_file(fname, 'abc\ndef\n', true)
+        -- The reload cannot be undone, so undo restores the reloaded text.
+        command('set undoreload=0 | edit ' .. fname .. ' | setlocal readonly')
+        t.write_file(fname, 'xyz\ndef\n', true)
+        eq({ 'Qyz', 'def' }, set_text('edit!', 0, 0, 0, 1, { 'Q' }).lines)
+        command('undo')
+        eq({ 'xyz', 'def' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      end)
+    end)
   end)
 end)

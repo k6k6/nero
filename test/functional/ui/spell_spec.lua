@@ -28,6 +28,47 @@ describe("'spell'", function()
     }
   end)
 
+  describe(':spellrepall after FileChangedRO', function()
+    local fname = 'Xspellrepall-reload'
+
+    t.after_each(function()
+      os.remove(fname)
+    end)
+
+    before_each(function()
+      -- Record an actual z= replacement before editing the read-only file.
+      exec([[
+        set spell spelllang=en_us
+        call setline(1, 'A speling mistake.')
+        normal! ]s1z=
+      ]])
+      t.eq('A spelling mistake.', api.nvim_get_current_line())
+      t.write_file(fname, 'An old sentence.\nA speling mistake.\n', true)
+      exec('set undoreload=0 | edit! ' .. fname .. ' | setlocal readonly')
+      exec('autocmd FileChangedRO <buffer> ++once edit! | setlocal noreadonly')
+    end)
+
+    it('repeats the correction at the matches in the reloaded file', function()
+      local fresh = { 'A speling example.', 'This has a speling mistake.' }
+      t.write_file(fname, table.concat(fresh, '\n') .. '\n', true)
+      n.command('spellrepall')
+      t.eq(
+        { 'A spelling example.', 'This has a spelling mistake.' },
+        api.nvim_buf_get_lines(0, 0, -1, true)
+      )
+      n.command('undo')
+      t.eq(fresh, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('reports the missing word without changing the new text', function()
+      local fresh = { 'This line is correct.', 'This line is also correct.' }
+      t.write_file(fname, table.concat(fresh, '\n') .. '\n', true)
+      t.matches('E753: Not found: speling', t.pcall_err(n.command, 'spellrepall'))
+      t.eq(fresh, api.nvim_buf_get_lines(0, 0, -1, true))
+      t.eq(false, api.nvim_get_option_value('modified', { buf = 0 }))
+    end)
+  end)
+
   it('joins long lines #7937', function()
     if is_os('openbsd') then
       pending('FIXME #12104', function() end)

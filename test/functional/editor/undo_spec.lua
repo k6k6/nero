@@ -63,6 +63,26 @@ describe('u CTRL-R g- g+', function()
     undo_and_redo(1, 'g-', 'g+', '')
   end)
 
+  it('saves the line that U will restore after FileChangedRO', function()
+    exec([[
+      call setline(1, ['aaa', 'bbb'])
+      normal! gg0rA
+      function! ChangeOtherLine()
+        setlocal noreadonly
+        normal! 2G0rB
+        let &g:undolevels = &g:undolevels
+      endfunction
+      setlocal nomodified readonly
+      autocmd FileChangedRO <buffer> ++once call ChangeOtherLine()
+    ]])
+    command('normal! U')
+    eq({ 'Aaa', 'bbb' }, fn.getline(1, '$'))
+    command('undo')
+    eq({ 'Aaa', 'Bbb' }, fn.getline(1, '$'))
+    command('redo')
+    eq({ 'Aaa', 'bbb' }, fn.getline(1, '$'))
+  end)
+
   it('undoes a change when in a non-leaf', function()
     undo_and_redo(2, 'u', '<C-r>', '1')
     undo_and_redo(2, 'g-', 'g+', '1')

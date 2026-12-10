@@ -195,7 +195,7 @@ impl ScreenGlobalState {
     }
 
     #[inline]
-    pub fn disable_redrawing(&'static self) -> ScopedCellDeltaGuard {
+    pub fn disable_redrawing(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.redrawing_disabled, 1)
     }
 

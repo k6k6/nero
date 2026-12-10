@@ -1,6 +1,21 @@
 local N_ = vim.fn.gettext
 
 local M = {}
+local api = vim.api
+
+--- Resume in the input loop, not inside a picker or a fast callback.
+--- @private
+function M.choose(win, buf, tick, pos, idx, width, refreshed)
+  if api.nvim_get_current_win() ~= win or api.nvim_get_current_buf() ~= buf then
+    return
+  end
+  if pos[1] > api.nvim_buf_line_count(buf) then
+    return
+  end
+  api.nvim_win_set_cursor(win, pos)
+  local rank = api.nvim_buf_get_changedtick(buf) == tick and idx or nil
+  vim.spell._choose(rank, width, refreshed)
+end
 
 --- @class vim._core.spell.Suggestion
 --- @field word string The suggested replacement.
@@ -11,12 +26,18 @@ local M = {}
 
 --- Implements `spell_suggest()` (`z=`) via vim.ui.select().
 ---
---- async: returns immediately, the chosen suggestion is applied later
---- by re-running `:normal! [idx]z=` from `on_choice`.
+--- The picker may return asynchronously. Its rank belongs to the text shown
+--- in this window; changing that text requires a fresh choice.
 ---
 --- @param items vim._core.spell.Suggestion[]
 --- @param bad string The misspelled word being replaced.
-function M.select_suggest(items, bad)
+--- @param row integer
+--- @param col integer
+--- @param width integer? Visual selection width in bytes.
+--- @param refreshed boolean
+function M.select_suggest(items, bad, row, col, width, refreshed)
+  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  local tick = api.nvim_buf_get_changedtick(buf)
   vim.ui.select(items, {
     prompt = N_('Change "%s" to:'):format(bad),
     kind = 'spell',
@@ -31,12 +52,21 @@ function M.select_suggest(items, bad)
       return ('"%s"%s%s'):format(s.word, extra, score)
     end,
   }, function(_, idx)
-    if not idx then
+    if not idx or not items[idx] then
       return
     end
-    -- Queue ":normal! [idx]z=" as user input, so the recursive spell_suggest runs via the normal
-    -- input-dispatch loop. Using vim.schedule + vim.cmd can hang bc of "Press ENTER".
-    vim.fn.feedkeys(vim.keycode(('<Cmd>normal! %dz=<CR>'):format(idx)), 'in')
+    -- As with other built-in pickers, queued input works during "Press ENTER".
+    local cmd = ('<Cmd>lua require("vim._core.spell").choose(%d,%d,%d,{%d,%d},%d,%s,%s)<CR>'):format(
+      win,
+      buf,
+      tick,
+      row,
+      col,
+      idx,
+      type(width) == 'number' and width or 'nil',
+      tostring(refreshed == true)
+    )
+    vim.fn.feedkeys(vim.keycode(cmd), 'in')
   end)
 end
 

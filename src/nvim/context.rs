@@ -804,6 +804,26 @@ pub fn ctx_saved_curwin() -> Option<crate::globals::WinPtr> {
     }
 }
 
+/// Run a callback with `buf` current, restoring the caller's context on exit.
+pub(crate) fn with_buffer_context<T>(buf: &FileBuf, callback: impl FnOnce() -> T) -> T {
+    if curbuf() == buf {
+        return callback();
+    }
+
+    struct Restore(CtxSwitch);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ctx_restore(&mut self.0);
+        }
+    }
+
+    let mut saved = CtxSwitch::new();
+    ctx_switch(&mut saved, None, None, Some(buf), 0);
+    let _restore = Restore(saved);
+    callback()
+}
+
 pub fn ctx_switch(
     cs: &mut CtxSwitch,
     wp_opt: Option<&WinInfoInfo>,

@@ -30,20 +30,20 @@ pub(crate) const PROF_NONE: i32 = 0;
 
 /// RAII guard that adds `delta` to a `Cell<i32>` on creation and subtracts `delta` on `Drop`.
 #[must_use = "if unused, the scoped counter will be decremented immediately"]
-pub struct ScopedCellDeltaGuard<C: CellAccess<i32> + 'static = std::cell::Cell<i32>> {
-    cell: &'static C,
+pub struct ScopedCellDeltaGuard<'a, C: CellAccess<i32> = std::cell::Cell<i32>> {
+    cell: &'a C,
     delta: i32,
 }
 
-impl<C: CellAccess<i32> + 'static> ScopedCellDeltaGuard<C> {
+impl<'a, C: CellAccess<i32>> ScopedCellDeltaGuard<'a, C> {
     #[inline]
-    pub fn new(cell: &'static C, delta: i32) -> Self {
+    pub fn new(cell: &'a C, delta: i32) -> Self {
         cell.set(cell.get() + delta);
         Self { cell, delta }
     }
 }
 
-impl<C: CellAccess<i32> + 'static> Drop for ScopedCellDeltaGuard<C> {
+impl<C: CellAccess<i32>> Drop for ScopedCellDeltaGuard<'_, C> {
     #[inline]
     fn drop(&mut self) {
         self.cell.set(self.cell.get() - self.delta);
@@ -324,17 +324,17 @@ impl WorkspaceState {
     }
 
     #[inline]
-    pub fn disallow_tabpage_move(&'static self) -> ScopedCellDeltaGuard {
+    pub fn disallow_tabpage_move(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.tabpage_move_disallowed, 1)
     }
 
     #[inline]
-    pub fn pause_fold_update(&'static self) -> ScopedCellDeltaGuard {
+    pub fn pause_fold_update(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.disable_fold_update, 1)
     }
 
     #[inline]
-    pub fn pause_check_timestamps(&'static self) -> ScopedCellDeltaGuard {
+    pub fn pause_check_timestamps(&self) -> ScopedCellDeltaGuard<'_> {
         ScopedCellDeltaGuard::new(&self.no_check_timestamps, 1)
     }
 }

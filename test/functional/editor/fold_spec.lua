@@ -24,6 +24,80 @@ describe('Folding', function()
     os.remove(tempfname)
   end)
 
+  it('creates a manual fold if FileChangedRO switches the fold method', function()
+    fn.setline(1, { 'one', 'two', 'three' })
+    command('setlocal foldmethod=marker nomodified readonly')
+    command('autocmd FileChangedRO <buffer> ++once setlocal foldmethod=manual noreadonly')
+    command('1,3fold')
+    eq({ 'one', 'two', 'three' }, fn.getline(1, '$'))
+    eq(3, fn.foldclosedend(1))
+    eq(false, n.api.nvim_get_option_value('modified', { buf = 0 }))
+  end)
+
+  it('uses the post-checkout comment format for both fold markers', function()
+    fn.setline(1, { 'one', 'two', 'three' })
+    command('setlocal foldmethod=marker commentstring=/*%s*/ nomodified readonly')
+    command('autocmd FileChangedRO <buffer> ++once setlocal commentstring=#%s noreadonly')
+    command('1,3fold')
+    eq({ 'one#{{{', 'two', 'three#}}}' }, fn.getline(1, '$'))
+    command('undo')
+    eq({ 'one', 'two', 'three' }, fn.getline(1, '$'))
+    command('redo')
+    eq({ 'one#{{{', 'two', 'three#}}}' }, fn.getline(1, '$'))
+    eq(1, fn.foldlevel(2))
+  end)
+
+  it('exposes the current marker folds to FileChangedRO before deletion', function()
+    fn.setline(1, { 'outer {{{', 'inner {{{', 'body', 'end }}}', 'end }}}' })
+    command('setlocal foldmethod=marker foldlevel=0 nomodified readonly')
+    eq(2, fn.foldlevel(3))
+    command(
+      'autocmd FileChangedRO <buffer> ++once let g:level = foldlevel(3) | setlocal noreadonly'
+    )
+    command('normal! ggzD')
+    eq(2, n.eval('g:level'))
+    eq({ 'outer ', 'inner ', 'body', 'end ', 'end ' }, fn.getline(1, '$'))
+    command('undo')
+    eq(2, fn.foldlevel(3))
+  end)
+
+  it('deletes the fold that is closed after FileChangedRO', function()
+    local original = { 'outer {{{', 'inner {{{', 'body', 'inner }}}', 'outer }}}' }
+    fn.setline(1, original)
+    command('setlocal foldmethod=marker foldlevel=99 nomodified readonly')
+    command('autocmd FileChangedRO <buffer> ++once setlocal foldlevel=0 noreadonly')
+    command('normal! 3Gzd')
+    eq({ 'outer ', 'inner {{{', 'body', 'inner }}}', 'outer ' }, fn.getline(1, '$'))
+    command('undo')
+    eq(original, fn.getline(1, '$'))
+  end)
+
+  it('erases all marker folds in the checked-out file, including new ones', function()
+    eq(0, fn.writefile({ 'old {{{', 'end }}}' }, tempfname))
+    command('edit ' .. tempfname)
+    command('setlocal foldmethod=marker readonly')
+    local reloaded = { 'new {{{', 'end }}}', 'more {{{', 'end }}}' }
+    eq(0, fn.writefile(reloaded, tempfname))
+    exec([[
+      autocmd FileChangedRO <buffer> ++once silent edit!
+        \ | setlocal noreadonly | let &l:undolevels = &l:undolevels
+    ]])
+    command('normal! zE')
+    eq({ 'new ', 'end ', 'more ', 'end ' }, fn.getline(1, '$'))
+    command('undo')
+    eq(reloaded, fn.getline(1, '$'))
+    eq(1, fn.foldlevel(4))
+  end)
+
+  it('does not request write access when zd cannot find a fold', function()
+    fn.setline(1, { 'plain', 'start {{{', 'end }}}' })
+    command('setlocal foldmethod=marker nomodified readonly')
+    command('autocmd FileChangedRO <buffer> ++once setlocal noreadonly')
+    t.matches('E490:', t.pcall_err(command, 'normal! ggzd'))
+    eq(true, n.api.nvim_get_option_value('readonly', { buf = 0 }))
+    eq(false, n.api.nvim_get_option_value('modified', { buf = 0 }))
+  end)
+
   it('manual folding adjusts with filter', function()
     insert([[
     1

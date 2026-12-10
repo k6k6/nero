@@ -4,10 +4,12 @@
 use crate::errors::*;
 use crate::globals::*;
 use crate::lua::converter::{
-    LUA_TSTRING, lua_Integer, lua_State, lua_createtable_safe, lua_push_bytes,
-    lua_pushinteger_safe, lua_pushstring, lua_rawseti_safe, lua_register_funcs, lua_tolstring_cstr,
-    lua_type_safe, luaL_argerror, luaL_error_cstr, nlua_gettop,
+    LUA_TBOOLEAN, LUA_TSTRING, lua_Integer, lua_State, lua_createtable_safe, lua_isnil,
+    lua_push_bytes, lua_pushinteger_safe, lua_pushstring, lua_rawseti_safe, lua_register_funcs,
+    lua_toboolean_safe, lua_tolstring_cstr, lua_type_safe, luaL_argerror, luaL_checkinteger_safe,
+    luaL_checktype_safe, luaL_error_cstr, nlua_fast_api_disabled_error, nlua_gettop,
 };
+use crate::lua::executor::nlua_is_deferred_safe;
 use crate::message::emsg;
 use crate::spell::{parse_spelllang, spell_check};
 use crate::strings::gettext;
@@ -88,10 +90,42 @@ pub extern "C-unwind" fn nlua_spell_check(lstate: *mut lua_State) -> i32 {
     1
 }
 
+extern "C-unwind" fn nlua_spell_choose(lstate: *mut lua_State) -> i32 {
+    if !nlua_is_deferred_safe() {
+        return nlua_fast_api_disabled_error(lstate, c"vim.spell._choose");
+    }
+    let positive = |idx| {
+        i32::try_from(luaL_checkinteger_safe(lstate, idx))
+            .ok()
+            .filter(|&n| n > 0)
+    };
+    let rank = if lua_isnil(lstate, 1) {
+        None
+    } else {
+        let Some(rank) = positive(1) else {
+            return luaL_argerror(lstate, 1, c"expected a positive suggestion index");
+        };
+        Some(rank)
+    };
+    let width = if lua_isnil(lstate, 2) {
+        None
+    } else {
+        let Some(width) = positive(2) else {
+            return luaL_argerror(lstate, 2, c"expected a positive selection width");
+        };
+        Some(width)
+    };
+    luaL_checktype_safe(lstate, 3, LUA_TBOOLEAN);
+    crate::spellsuggest::spell_accept_choice(rank, width, lua_toboolean_safe(lstate, 3));
+    0
+}
+
 /// Open the `vim.spell` Lua library (`luaopen_spell`).
 pub extern "C" fn luaopen_spell(lstate: *mut lua_State) -> i32 {
-    const SPELL_FUNCTIONS: [(&CStr, extern "C-unwind" fn(*mut lua_State) -> i32); 1] =
-        [(c"check", nlua_spell_check)];
+    const SPELL_FUNCTIONS: [(&CStr, extern "C-unwind" fn(*mut lua_State) -> i32); 2] = [
+        (c"check", nlua_spell_check),
+        (c"_choose", nlua_spell_choose),
+    ];
     lua_createtable_safe(lstate, 0, 0);
     lua_register_funcs(lstate, &SPELL_FUNCTIONS);
     1

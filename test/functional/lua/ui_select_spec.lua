@@ -245,8 +245,7 @@ describe('vim.ui.select()', function()
         end
         vim.cmd('normal! z=')
       end)
-      -- z= delegates to vim.ui.select, see `_core/spell:select_suggest`. on_choice queues
-      -- `:normal! [idx]z=` via feedkeys; let typeahead drain.
+      -- on_choice queues the accepted rank in the input loop.
       retry(nil, 1000, function()
         t.neq('helo', api.nvim_buf_get_lines(0, 0, -1, false)[1])
       end)
@@ -255,6 +254,91 @@ describe('vim.ui.select()', function()
       eq('spell', got.kind)
       t.matches('helo', got.prompt)
       eq(got.items[1].word, api.nvim_buf_get_lines(0, 0, -1, false)[1])
+    end)
+
+    describe('after a FileChangedRO reload', function()
+      local fname = 'Xspell-choice'
+
+      t.after_each(function()
+        os.remove(fname)
+      end)
+
+      before_each(function()
+        write_file(fname, 'A speling mistake.\n', true)
+        n.command('set spell spelllang=en_us | edit ' .. fname .. ' | setlocal readonly')
+        n.command('normal! gg02l')
+        n.command('autocmd FileChangedRO <buffer> ++once edit! | setlocal noreadonly')
+        write_file(fname, 'A baord game.\n', true)
+      end)
+
+      it('uses the requested rank for the new word without opening a picker', function()
+        n.command('normal! 2z=')
+        eq('A bard game.', api.nvim_get_current_line())
+      end)
+
+      it('offers the new word before using an interactive choice', function()
+        exec_lua(function()
+          _G.words = {}
+          vim.ui.select = function(items, opts, choose)
+            table.insert(_G.words, opts.prompt)
+            -- Choose a different rank the second time.
+            local i = #_G.words
+            choose(items[i], i)
+          end
+          vim.cmd('normal! z=')
+        end)
+        retry(nil, 1000, function()
+          eq({ 'Change "speling" to:', 'Change "baord" to:' }, exec_lua('return _G.words'))
+          eq('A bard game.', api.nvim_get_current_line())
+        end)
+      end)
+
+      it('keeps the Visual span and can cancel the reloaded choice', function()
+        exec_lua(function()
+          _G.words = {}
+          vim.ui.select = function(items, opts, choose)
+            table.insert(_G.words, opts.prompt)
+            if #_G.words == 1 then
+              choose(items[1], 1)
+            else
+              choose(nil, nil)
+            end
+          end
+          vim.cmd('normal! v3lz=')
+        end)
+        retry(nil, 1000, function()
+          eq({ 'Change "spel" to:', 'Change "baor" to:' }, exec_lua('return _G.words'))
+        end)
+        eq('A baord game.', api.nvim_get_current_line())
+        eq(false, api.nvim_get_option_value('modified', { buf = 0 }))
+      end)
+
+      it('does not reload for an unavailable rank', function()
+        n.command('set spellsuggest=1 | normal! 2z=')
+        eq('A speling mistake.', api.nvim_get_current_line())
+        eq(true, api.nvim_get_option_value('readonly', { buf = 0 }))
+      end)
+
+      it('stops if the file is reloaded again after the second choice', function()
+        exec_lua(function()
+          _G.prompts = 0
+          vim.ui.select = function(items, _, choose)
+            _G.prompts = _G.prompts + 1
+            if _G.prompts == 2 then
+              vim.fn.writefile({ 'A third version.' }, vim.api.nvim_buf_get_name(0))
+              vim.cmd('setlocal readonly')
+              vim.cmd('autocmd FileChangedRO <buffer> ++once edit! | setlocal noreadonly')
+            end
+            choose(items[1], 1)
+          end
+        end)
+        t.matches(
+          'E952: Autocommand caused recursive behavior',
+          t.pcall_err(n.command, 'normal! z=')
+        )
+        eq(2, exec_lua('return _G.prompts'))
+        eq('A third version.', api.nvim_get_current_line())
+      end)
     end)
 
     it('does not produce E315 when picker changes the current window', function()
@@ -300,6 +384,44 @@ describe('vim.ui.select()', function()
       end)
 
       eq('helo', api.nvim_buf_get_lines(0, 0, -1, false)[1])
+    end)
+
+    it('does not apply an outstanding choice to a different buffer', function()
+      prepare_test()
+      local origin = api.nvim_get_current_buf()
+      exec_lua(function()
+        vim.ui.select = function(items, _, choose)
+          _G.finish_spell = function()
+            choose(items[1], 1)
+          end
+        end
+        vim.cmd('normal! z=')
+        vim.cmd('hide enew')
+        vim.api.nvim_set_current_line('A baord game.')
+        _G.finish_spell()
+        vim.fn.feedkeys('', 'x')
+      end)
+      eq('A baord game.', api.nvim_get_current_line())
+      eq({ 'helo' }, api.nvim_buf_get_lines(origin, 0, -1, true))
+    end)
+
+    it('reoffers a choice when the text changes while the picker is open', function()
+      prepare_test()
+      exec_lua(function()
+        _G.words = {}
+        vim.ui.select = function(items, opts, choose)
+          table.insert(_G.words, opts.prompt)
+          _G.finish_spell = function()
+            choose(items[1], 1)
+          end
+        end
+        vim.cmd('normal! z=')
+        vim.api.nvim_set_current_line('wrld')
+        _G.finish_spell()
+        vim.fn.feedkeys('', 'x')
+      end)
+      eq({ 'Change "helo" to:', 'Change "wrld" to:' }, exec_lua('return _G.words'))
+      eq('wrld', api.nvim_get_current_line())
     end)
 
     it('+ async picker', function()

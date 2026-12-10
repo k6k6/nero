@@ -34,13 +34,14 @@ use crate::mark::{K_MARK_ADJUST_API, K_MARK_ALL_NO_RESOLVE, mark_adjust_buf, mar
 use crate::marktree::K_MTMETA_LINES;
 use crate::memline::{
     ML_LINE_DIRTY, ml_append_buf, ml_delete_buf, ml_find_line_or_offset, ml_get_buf_len,
+    ml_get_buf_shared,
 };
 use crate::r#move::{changed_cline_bef_curs, invalidate_botline_win, update_topline};
 use crate::msgpack_rpc::packer::Integer;
 use crate::ops::get_region_bytecount;
 use crate::option_vars::*;
 use crate::path::fix_fname;
-use crate::undo::{u_save_buf, with_uhp};
+use crate::undo::{ChangeRefused, Prepared, u_prepare_change, u_save_buf, with_uhp};
 use crate::window::{VALID_BOTLINE_AP, WinInfoInfo};
 
 use crate::search::FORWARD;
@@ -685,10 +686,10 @@ pub fn nvim_buf_set_lines(
 pub fn nvim_buf_set_text(
     channel_id: u64,
     buf: Buffer,
-    mut start_row: Integer,
-    mut start_col: Integer,
-    mut end_row: Integer,
-    mut end_col: Integer,
+    start_row: Integer,
+    start_col: Integer,
+    end_row: Integer,
+    end_col: Integer,
     text: Object,
 ) -> Result<(), Error> {
     let disallow_nl = channel_id != VIML_INTERNAL_CALL;
@@ -705,134 +706,35 @@ pub fn nvim_buf_set_text(
 
     let mut oob = false;
 
-    start_row = normalize_index(&b, start_row, false, &mut oob);
+    let start_row = normalize_index(&b, start_row, false, &mut oob);
 
     if oob {
         return Err(api_err_range(c"start_row"));
     }
 
-    end_row = normalize_index(&b, end_row, false, &mut oob);
+    let end_row = normalize_index(&b, end_row, false, &mut oob);
 
     if oob {
         return Err(api_err_range(c"end_row"));
     }
 
-    let str_at_start = crate::memline::with_ml_buf_line(&b, start_row as Linenr, <[u8]>::to_vec);
-    let len_at_start = str_at_start.len() as Colnr;
-    if start_col < 0 {
-        start_col = i64::from(len_at_start) + start_col + 1;
-    }
-    if start_col < 0 || start_col > i64::from(len_at_start) {
-        return Err(api_err_range(c"start_col"));
-    }
-
-    let str_at_end = crate::memline::with_ml_buf_line(&b, end_row as Linenr, <[u8]>::to_vec);
-    let len_at_end = str_at_end.len() as Colnr;
-    if end_col < 0 {
-        end_col = i64::from(len_at_end) + end_col + 1;
-    }
-    if end_col < 0 || end_col > i64::from(len_at_end) {
-        return Err(api_err_range(c"end_col"));
-    }
-
-    if start_row > end_row || (end_row == start_row && start_col > end_col) {
-        return Err(api_error!(
-            ErrorType::ErrorTypeValidation,
-            c"%s",
-            c"'start' is higher than 'end'",
-        ));
-    }
-
-    let new_len = replacement_slice.len();
-    let mut new_byte: Bcount = 0;
-    let mut old_byte: Bcount = 0;
-
-    if start_row == end_row {
-        old_byte = (end_col - start_col) as Bcount;
-    } else {
-        old_byte += (i64::from(len_at_start) - start_col) as Bcount;
-        for i in 1..(end_row - start_row) {
-            let lnum = start_row + i;
-
-            old_byte += (ml_get_buf_len(&b, lnum as Linenr) as Bcount) + 1;
-        }
-        old_byte += (end_col as Bcount) + 1;
-    }
-
-    let first_item = replacement_slice[0]
-        .as_string()
-        .expect("string Object")
-        .clone();
-    let last_item = replacement_slice[new_len - 1]
-        .as_string()
-        .expect("string Object")
-        .clone();
-
-    let mut firstlen = (start_col as usize) + first_item.size;
-    let last_part_len = (len_at_end as usize) - (end_col as usize);
-    if new_len == 1 {
-        firstlen += last_part_len;
-    }
-    let mut first = vec![0u8; firstlen];
-    let mut last: Option<Vec<u8>> = None;
-
-    first[..start_col as usize].copy_from_slice(&str_at_start[..start_col as usize]);
-
-    if first_item.size > 0 {
-        let start_idx = start_col as usize;
-        let first_dst = &mut first[start_idx..start_idx + first_item.size];
-        first_dst.copy_from_slice(first_item.as_bytes());
-        for b in first_dst {
-            if *b == 0 {
-                *b = b'\n';
-            }
-        }
-    }
-    if new_len == 1 {
-        let off = (start_col as usize) + first_item.size;
-        first[off..off + last_part_len]
-            .copy_from_slice(&str_at_end[end_col as usize..end_col as usize + last_part_len]);
-    } else {
-        let mut last_buf = vec![0u8; last_item.size + last_part_len];
-        if last_item.size > 0 {
-            let last_dst = &mut last_buf[..last_item.size];
-            last_dst.copy_from_slice(last_item.as_bytes());
-            for b in last_dst {
-                if *b == 0 {
-                    *b = b'\n';
-                }
-            }
-        }
-
-        last_buf[last_item.size..last_item.size + last_part_len]
-            .copy_from_slice(&str_at_end[end_col as usize..end_col as usize + last_part_len]);
-        last = Some(last_buf);
-    }
-
-    let mut lines: Vec<Vec<u8>> = Vec::with_capacity(new_len);
-    lines.push(first);
-    new_byte += first_item.size as Bcount;
-    for item in replacement_slice
-        .iter()
-        .take(new_len.saturating_sub(1))
-        .skip(1)
-    {
-        let l = item.as_string().expect("string Object").clone();
-        let mut p = l.as_bytes().to_vec();
-        for b in &mut p {
-            if *b == 0 {
-                *b = b'\n';
-            }
-        }
-        lines.push(p);
-        new_byte += (l.size as Bcount) + 1;
-    }
-    if new_len > 1 {
-        lines.push(last.unwrap_or_default());
-        new_byte += (last_item.size as Bcount) + 1;
-    }
+    let change = TextChange::resolve(
+        &b,
+        start_row as Linenr,
+        start_col,
+        end_row as Linenr,
+        end_col,
+        replacement_slice,
+    )?;
 
     try_wrap_err(|| {
+        let undo_failed = || {
+            api_error!(
+                ErrorType::ErrorTypeException,
+                c"Failed to save undo information",
+            )
+        };
+
         if !b.b_p_ma.get() {
             return Err(api_error!(
                 ErrorType::ErrorTypeException,
@@ -840,13 +742,24 @@ pub fn nvim_buf_set_text(
             ));
         }
 
+        let change = match u_prepare_change(&b, end_row as Linenr) {
+            Ok(Prepared::Unchanged) => change,
+            Ok(Prepared::TextChanged) => TextChange::resolve(
+                &b,
+                start_row as Linenr,
+                start_col,
+                end_row as Linenr,
+                end_col,
+                replacement_slice,
+            )?,
+            Err(ChangeRefused) => return Err(undo_failed()),
+        };
+
         if !u_save_buf(&b, (start_row as Linenr) - 1, (end_row as Linenr) + 1) {
-            return Err(api_error!(
-                ErrorType::ErrorTypeException,
-                c"Failed to save undo information",
-            ));
+            return Err(undo_failed());
         }
 
+        let new_len = change.lines.len();
         let mut extra: isize = 0;
         let old_len = (end_row - start_row + 1) as usize;
 
@@ -865,7 +778,7 @@ pub fn nvim_buf_set_text(
         }
 
         let to_replace = old_len.min(new_len);
-        for (i, line) in lines.iter().enumerate().take(to_replace) {
+        for (i, line) in change.lines.iter().enumerate().take(to_replace) {
             let lnum = start_row + (i as i64);
             if lnum >= MAXLNUM {
                 return Err(api_error!(
@@ -890,7 +803,7 @@ pub fn nvim_buf_set_text(
             }
         }
 
-        for (i, line) in lines.iter().enumerate().take(new_len).skip(to_replace) {
+        for (i, line) in change.lines.iter().enumerate().skip(to_replace) {
             let lnum = start_row + (i as i64) - 1;
             if lnum >= MAXLNUM {
                 return Err(api_error!(
@@ -910,7 +823,11 @@ pub fn nvim_buf_set_text(
             extra += 1;
         }
 
-        let col_extent = (end_col - if end_row == start_row { start_col } else { 0 }) as Colnr;
+        let col_extent = if end_row == start_row {
+            change.end_col - change.start_col
+        } else {
+            change.end_col
+        };
 
         let adjust = if end_row >= start_row {
             MAXLNUM as Linenr
@@ -938,11 +855,11 @@ pub fn nvim_buf_set_text(
                 &b,
                 &mut vstart,
                 start_row as Linenr,
-                start_col as Colnr,
+                change.start_col,
                 end_row as Linenr,
-                end_col as Colnr,
+                change.end_col,
                 new_len as Linenr,
-                last_item.size as Colnr,
+                change.new_cols_at_end_row,
                 1,
             );
             edit_state().visual_global.start.set(vstart);
@@ -953,20 +870,20 @@ pub fn nvim_buf_set_text(
         extmark_splice(
             &b,
             (start_row as i32) - 1,
-            start_col as Colnr,
+            change.start_col,
             (end_row - start_row) as i32,
             col_extent,
-            old_byte,
+            change.old_byte,
             (new_len as i32) - 1,
-            last_item.size as Colnr,
-            new_byte,
+            change.new_cols_at_end_row,
+            change.new_byte,
             K_EXTMARK_UNDO,
         );
 
         changed_lines(
             &b,
             start_row as Linenr,
-            start_col as Colnr,
+            change.start_col,
             (end_row as Linenr) + 1,
             extra as Linenr,
             true,
@@ -981,11 +898,11 @@ pub fn nvim_buf_set_text(
                         fix_cursor_cols(
                             &win,
                             start_row as Linenr,
-                            start_col as Colnr,
+                            change.start_col,
                             end_row as Linenr,
-                            end_col as Colnr,
+                            change.end_col,
                             new_len as Linenr,
-                            last_item.size as Colnr,
+                            change.new_cols_at_end_row,
                         );
                     } else {
                         fix_cursor(
@@ -1590,6 +1507,100 @@ pub fn nvim_buf_stats(buf: Buffer) -> Result<Dict, Error> {
     }
 
     Ok(rv)
+}
+
+/// A `nvim_buf_set_text()` change, resolved against the lines of the buffer.
+struct TextChange {
+    start_col: Colnr,
+    end_col: Colnr,
+    /// The bytes replaced, counting line breaks.
+    old_byte: Bcount,
+    /// The bytes inserted, counting line breaks.
+    new_byte: Bcount,
+    /// The length of the last replacement line, which ends the change.
+    new_cols_at_end_row: Colnr,
+    /// The lines that replace rows `start_row..=end_row`.
+    lines: Vec<Vec<u8>>,
+}
+
+impl TextChange {
+    /// Resolves the columns in rows `start_row` and `end_row` of `b`, and joins
+    /// `replacement`, which holds at least one line, to the text around them.
+    fn resolve(
+        b: &FileBuf,
+        start_row: Linenr,
+        start_col: Integer,
+        end_row: Linenr,
+        end_col: Integer,
+        replacement: &[Object],
+    ) -> Result<Self, Error> {
+        let start_line = ml_get_buf_shared(b, start_row);
+        let start_line = start_line.to_bytes();
+        let start_col =
+            resolve_col(start_col, start_line.len()).ok_or_else(|| api_err_range(c"start_col"))?;
+        let end_line = ml_get_buf_shared(b, end_row);
+        let end_line = end_line.to_bytes();
+        let end_col =
+            resolve_col(end_col, end_line.len()).ok_or_else(|| api_err_range(c"end_col"))?;
+        if start_row > end_row || (start_row == end_row && start_col > end_col) {
+            return Err(api_error!(
+                ErrorType::ErrorTypeValidation,
+                c"%s",
+                c"'start' is higher than 'end'",
+            ));
+        }
+
+        let old_byte = if start_row == end_row {
+            end_col - start_col
+        } else {
+            let middle: usize = (start_row + 1..end_row)
+                .map(|lnum| ml_get_buf_len(b, lnum) as usize + 1)
+                .sum();
+            start_line.len() - start_col + middle + end_col + 1
+        };
+
+        let last = replacement.len() - 1;
+        let before = &start_line[..start_col];
+        let after = &end_line[end_col..];
+        let mut new_byte = last;
+        let mut lines = Vec::with_capacity(replacement.len());
+        for (i, item) in replacement.iter().enumerate() {
+            let head: &[u8] = if i == 0 { before } else { &[] };
+            let tail: &[u8] = if i == last { after } else { &[] };
+            let text = replacement_line(item);
+            new_byte += text.len();
+            let mut line = Vec::with_capacity(head.len() + text.len() + tail.len());
+            line.extend_from_slice(head);
+            // A NUL in a buffer line is stored as NL (|NL-used-for-Nul|).
+            line.extend(text.iter().map(|&c| if c == 0 { b'\n' } else { c }));
+            line.extend_from_slice(tail);
+            lines.push(line);
+        }
+
+        Ok(Self {
+            start_col: start_col as Colnr,
+            end_col: end_col as Colnr,
+            old_byte: old_byte as Bcount,
+            new_byte: new_byte as Bcount,
+            new_cols_at_end_row: replacement_line(&replacement[last]).len() as Colnr,
+            lines,
+        })
+    }
+}
+
+/// Resolves `col` in a line of `len` bytes, where -1 is the end of the line.
+fn resolve_col(col: Integer, len: usize) -> Option<usize> {
+    let col = if col < 0 {
+        len as Integer + col + 1
+    } else {
+        col
+    };
+    usize::try_from(col).ok().filter(|&col| col <= len)
+}
+
+/// The text of a replacement line from `api_object_to_lines()`.
+fn replacement_line(item: &Object) -> &[u8] {
+    item.as_string().expect("string Object").as_bytes()
 }
 
 fn fix_cursor(win: &WinInfoInfo, lo: Linenr, hi: Linenr, extra: Linenr) {

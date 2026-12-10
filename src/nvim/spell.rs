@@ -11,7 +11,7 @@ use crate::charset::{
     NUL, ascii_isdigit, ascii_iswhite, getwhitecols, skipbin_slice, skipdigits_slice,
     skiphex_slice, vim_is_fname_char,
 };
-use crate::cursor::{Colnr, CursorPos, Linenr, get_cursor_line_slice};
+use crate::cursor::{Colnr, CursorPos, Linenr, check_cursor, get_cursor_line_slice};
 use crate::decoration::{decor_redraw_col, decor_redraw_line, decor_redraw_reset};
 use crate::decoration_provider::decor_providers_invoke_spell;
 use crate::drawscreen::{UPD_NOT_VALID, redraw_later};
@@ -51,7 +51,7 @@ use crate::spellfile::{MAXREGIONS, spell_load_file};
 use crate::spellsuggest::{Idx, Langp, Slang, SlangId, Spelltab, spell_suggest_list};
 use crate::strings::{concat_str, format_to_buf, gettext};
 use crate::syntax::{syn_get_id, syntax_present};
-use crate::undo::u_save_cursor;
+use crate::undo::{ChangeRefused, Prepared, u_prepare_change, u_save_cursor};
 use crate::window::{WinInfoInfo, win_valid_any_tab};
 pub type Smt = i32;
 use crate::cmdexpand::MB_MAXBYTES;
@@ -2331,29 +2331,44 @@ pub fn check_need_cap(wp: &WinInfoInfo, lnum: Linenr, col: Colnr) -> bool {
     need_cap
 }
 pub fn ex_spellrepall(_eap: &mut Exarg) {
-    let pos = curwin().w_cursor.get();
-    let save_ws = opt_vars().p_ws.get();
-    let mut prev_lnum: Linenr = 0;
-    let (Some(repl_from_cstr), Some(repl_to_cstr)) =
+    let (Some(from), Some(to)) =
         with_spell_ext(|ext| (ext.repl_from.borrow().clone(), ext.repl_to.borrow().clone()))
     else {
         emsg(gettext(c"E752: No previous spell replacement"));
         return;
     };
-    let repl_from_len = repl_from_cstr.as_bytes().len();
-    let repl_to_slice = repl_to_cstr.as_bytes();
+    let pos = curwin().w_cursor.get();
+    let save_ws = opt_vars().p_ws.replace(false);
+    let result = repeat_spell_replacement(&from, to.as_bytes());
+    opt_vars().p_ws.set(save_ws);
+    curwin().w_cursor.set(pos);
+    check_cursor(&curwin());
+    if let Ok((subs, lines)) = result {
+        search_state().sub_nsubs.set(subs);
+        search_state().sub_nlines.set(lines);
+        if subs == 0 {
+            semsg!(gettext(c"E753: Not found: %s"), &from);
+        } else {
+            do_sub_msg(false);
+        }
+    }
+}
+
+fn repeat_spell_replacement(
+    from: &CStr,
+    repl_to_slice: &[u8],
+) -> Result<(i32, Linenr), ChangeRefused> {
+    let repl_from_len = from.to_bytes().len();
     let repl_to_len = repl_to_slice.len();
     let addlen = repl_to_len as i64 - repl_from_len as i64;
     let frompatsize = repl_from_len + 7;
     let mut frompat_vec: Vec<u8> = vec![0; frompatsize];
-    let frompatlen = format_to_buf!(
-        &mut frompat_vec[..frompatsize],
-        c"\\V\\<%s\\>",
-        &repl_from_cstr,
-    ) as usize;
-    opt_vars().p_ws.set(false);
-    search_state().sub_nsubs.set(0);
-    search_state().sub_nlines.set(0);
+    let frompatlen =
+        format_to_buf!(&mut frompat_vec[..frompatsize], c"\\V\\<%s\\>", from,) as usize;
+    let mut subs = 0;
+    let mut lines = 0;
+    let mut prev_lnum = 0;
+    let mut restarted = false;
     curwin().w_cursor.set_lnum(0);
     while !input_state().got_int.get() {
         let frompat_bytes = &frompat_vec[..frompatlen];
@@ -2368,15 +2383,31 @@ pub fn ex_spellrepall(_eap: &mut Exarg) {
             false,
             None,
         ) == 0
-            || !u_save_cursor()
         {
             break;
         }
+        let pos = curwin().w_cursor.get();
         let line_slice = get_cursor_line_slice();
-        let col = curwin().w_cursor.get().col as usize;
+        let col = pos.col as usize;
         if addlen <= 0
             || &line_slice[col..(col + repl_to_len).min(line_slice.len())] != repl_to_slice
         {
+            // This is a whole-buffer search: a checkout may move the first
+            // occurrence to an earlier line, or remove every occurrence.
+            if u_prepare_change(&curbuf(), 0)? == Prepared::TextChanged {
+                if restarted {
+                    emsg(gettext(E_AU_RECURSIVE));
+                    return Err(ChangeRefused);
+                }
+                restarted = true;
+                opt_vars().p_ws.set(false);
+                curwin().w_cursor.set_lnum(0);
+                continue;
+            }
+            curwin().w_cursor.set(pos);
+            if !u_save_cursor() {
+                return Err(ChangeRefused);
+            }
             let mut p_vec: Vec<u8> =
                 Vec::with_capacity((line_slice.len() as i64 + addlen + 1) as usize);
             p_vec.extend_from_slice(&line_slice[..col]);
@@ -2394,25 +2425,15 @@ pub fn ex_spellrepall(_eap: &mut Exarg) {
                 repl_from_len as i32,
                 repl_to_len as i32,
             );
-            if curwin().w_cursor.get().lnum != prev_lnum {
-                search_state()
-                    .sub_nlines
-                    .set(search_state().sub_nlines.get() + (1));
-                prev_lnum = curwin().w_cursor.get().lnum;
+            if pos.lnum != prev_lnum {
+                lines += 1;
+                prev_lnum = pos.lnum;
             }
-            search_state()
-                .sub_nsubs
-                .set(search_state().sub_nsubs.get() + (1));
+            subs += 1;
         }
         curwin().w_cursor.add_col(repl_to_len as Colnr);
     }
-    opt_vars().p_ws.set(save_ws);
-    curwin().w_cursor.set(pos);
-    if search_state().sub_nsubs.get() == 0 {
-        semsg!(gettext(c"E753: Not found: %s"), &repl_from_cstr);
-    } else {
-        do_sub_msg(false);
-    }
+    Ok((subs, lines))
 }
 pub fn onecap_copy(word: &[u8], wcopy: &mut [u8], upper: bool) {
     SpellCase::current().onecap_copy(word, wcopy, upper);

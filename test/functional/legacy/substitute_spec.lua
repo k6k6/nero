@@ -185,6 +185,94 @@ end)
 describe(':substitute', function()
   before_each(clear)
 
+  describe('after a FileChangedRO reload', function()
+    local fname = 'Xfilechangedro-substitute'
+    before_each(function()
+      t.write_file(fname, 'abc\ndef\nghi\n', true)
+      n.command('edit ' .. fname)
+      exec([[
+        set undoreload=0 inccommand=
+        setlocal readonly
+        let g:events = 0
+        autocmd FileChangedRO <buffer> ++once let g:events += 1 | silent edit!
+      ]])
+      t.write_file(fname, 'xey\nuvw\nrst\n', true)
+    end)
+    t.after_each(function()
+      os.remove(fname)
+    end)
+
+    it('finds a match that moved to an earlier line in the range', function()
+      n.command('%s/e/Q/')
+      eq({ 'xQy', 'uvw', 'rst' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+      n.command('undo')
+      eq({ 'xey', 'uvw', 'rst' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('evaluates the replacement only for the new matches', function()
+      n.command('let g:seen = []')
+      n.command([[%s/^./\=toupper(add(g:seen, submatch(0))[-1])/]])
+      eq({ 'x', 'u', 'r' }, eval('g:seen'))
+      eq({ 'Xey', 'Uvw', 'Rst' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('does not run the replacement if the reload removed its range', function()
+      t.write_file(fname, 'xey\n', true)
+      n.command('let g:seen = []')
+      t.matches('E881:', t.pcall_err(n.command, [[%s/^./\=add(g:seen, submatch(0))[-1]/]]))
+      eq({}, eval('g:seen'))
+      eq({ 'xey' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('does not run the replacement if the hook refuses the change', function()
+      n.command('autocmd! FileChangedRO <buffer> ++once setlocal nomodifiable')
+      n.command('let g:seen = []')
+      t.matches('E21:', t.pcall_err(n.command, [[%s/^./\=add(g:seen, submatch(0))[-1]/]]))
+      eq({}, eval('g:seen'))
+      eq({ 'abc', 'def', 'ghi' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('asks before replacing a different match', function()
+      feed_command('%s/^./Q/c')
+      feed('yyny')
+      eq({ 'Qey', 'uvw', 'Qst' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('stops if reconfirming the match triggers another reload', function()
+      local screen = Screen.new(60, 8)
+      n.command(
+        [[autocmd! FileChangedRO <buffer> let g:events += 1 | silent edit! | setlocal noreadonly]]
+      )
+      n.exec_lua(function()
+        local armed = false
+        vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace('rearm'), {
+          on_win = function()
+            if not armed and vim.g.events == 1 then
+              armed = true
+              vim.bo.readonly = true
+            end
+          end,
+        })
+      end)
+      feed_command('%s/^./Q/c')
+      screen:expect({ any = 'replace with Q' })
+      feed('yy')
+      screen:expect({ any = 'E952: Autocommand caused recursive behavior' })
+      feed('<CR>')
+      eq(2, eval('g:events'))
+      eq({ 'xey', 'uvw', 'rst' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+
+    it('does not reload when no replacement was requested', function()
+      n.command('%s/e/Q/n')
+      n.command('%s/missing/Q/e')
+      feed_command('%s/^./Q/c')
+      feed('q')
+      eq(0, eval('g:events'))
+      eq({ 'abc', 'def', 'ghi' }, n.api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+  end)
+
   it('with \\ze and \\zs and confirmation dialog (TEST_8)', function()
     insert([[
       ,,X

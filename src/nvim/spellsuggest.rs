@@ -4,7 +4,7 @@
 use crate::buffer::FileBuf;
 use crate::change::inserted_bytes;
 use crate::charset::{ascii_iswhite, getdigits_int};
-use crate::cursor::{Colnr, check_cursor, get_cursor_line_len, get_cursor_line_slice};
+use crate::cursor::{Colnr, CursorPos, check_cursor, get_cursor_line_len, get_cursor_line_slice};
 use crate::errors::*;
 use crate::eval::typval::{
     TvValue, TypVal, VarType, tv_clear, tv_dict_add_bool, tv_dict_add_nr, tv_dict_add_str,
@@ -38,9 +38,9 @@ use crate::spell::{
     spell_soundfold, spell_valid_case, valid_word_prefix, with_spell_ext,
 };
 use crate::spellfile::{MAXREGIONS, WF_NOSUGGEST, suggest_load_files};
-use crate::strings::{format_to_buf, gettext};
+use crate::strings::gettext;
 use crate::ui::vim_beep;
-use crate::undo::u_save_cursor;
+use crate::undo::{Prepared, u_prepare_change, u_save_cursor};
 use crate::viml::parser::expressions::TAB;
 use std::ffi::{CStr, CString};
 use std::ptr;
@@ -584,7 +584,12 @@ pub fn spell_apply_sps(flags: i32, limit: i32) {
         st.sps_limit.set(limit);
     });
 }
-fn select_spell_suggestion(sug: &mut Suginfo) {
+fn select_spell_suggestion(
+    sug: &Suginfo,
+    origin: CursorPos,
+    visual_width: Option<Colnr>,
+    refreshed: bool,
+) {
     let mut items_tv = TypVal {
         v_lock: 0,
         value: crate::eval::typval::TvValue::Unknown,
@@ -641,21 +646,79 @@ fn select_spell_suggestion(sug: &mut Suginfo) {
         value: crate::eval::typval::TvValue::Unknown,
     };
     tv_set_string(&mut bad_tv, Some(bad_cstr.as_c_str()));
+    let arg = |value| TypVal { v_lock: 0, value };
     let mut lua_args = [
         items_tv,
         bad_tv,
-        TypVal {
-            v_lock: 0,
-            value: crate::eval::typval::TvValue::Unknown,
-        },
+        arg(TvValue::Number(origin.lnum.into())),
+        arg(TvValue::Number(origin.col.into())),
+        arg(visual_width.map_or(TvValue::Null, |v| TvValue::Number(v.into()))),
+        arg(TvValue::Bool(refreshed)),
+        TypVal::new(),
     ];
     nlua_call_typval(c"vim._core.spell", c"select_suggest", &mut lua_args, None);
     tv_clear(&mut lua_args[0]);
     tv_clear(&mut lua_args[1]);
 }
-/// "z=": Find badly spelled word under or after the cursor.
+#[derive(Clone, Copy)]
+enum SpellChoice {
+    Prompt,
+    Count(i32),
+    Pick(i32),
+}
+
+fn suggestion_span(visual_width: Option<Colnr>) -> Option<Colnr> {
+    let start = curwin().w_cursor.get();
+    if let Some(width) = visual_width {
+        return Some(width.min(get_cursor_line_len() - start.col));
+    }
+    if spell_move_to(&curwin(), FORWARD, SMT_ALL, true, None) == 0
+        || curwin().w_cursor.get().col > start.col
+    {
+        curwin().w_cursor.set(start);
+        let line = get_cursor_line_slice();
+        let mut col = (start.col as usize).min(line.len());
+        while col > 0 && spell_iswordp_nmw(&line[col..], &curwin()) {
+            crate::mbyte::mb_idx_back(&line, &mut col);
+        }
+        while col < line.len() && !spell_iswordp_nmw(&line[col..], &curwin()) {
+            col += crate::mbyte::utfc_slice2len(&line[col..]);
+        }
+        if !spell_iswordp_nmw(&line[col..], &curwin()) {
+            beep_flush();
+            return None;
+        }
+        curwin().w_cursor.set_col(col as Colnr);
+    }
+    Some(0) // spell_find_suggest determines the length of an unselected word.
+}
+
 pub fn spell_suggest(count: i32) {
-    let mut badlen: i32 = 0;
+    let choice = if count > 0 {
+        SpellChoice::Count(count)
+    } else {
+        SpellChoice::Prompt
+    };
+    run_spell_suggest(choice, None, false);
+}
+
+/// Resume a picker in the input loop. An index selected on different text
+/// identifies no suggestion in the new list.
+pub(crate) fn spell_accept_choice(rank: Option<i32>, width: Option<Colnr>, refreshed: bool) {
+    match rank {
+        Some(rank) => run_spell_suggest(SpellChoice::Pick(rank), width, refreshed),
+        None if refreshed => {
+            emsg(gettext(E_AU_RECURSIVE));
+        }
+        None => run_spell_suggest(SpellChoice::Prompt, width, true),
+    }
+}
+
+fn run_spell_suggest(
+    mut choice: SpellChoice,
+    mut visual_width: Option<Colnr>,
+    mut refreshed: bool,
+) {
     let msg_scroll_save = msg_state().msg_scroll.get();
     let wo_spell_save = curwin().w_onebuf_opt.wo_spell.get();
     if !curwin().w_onebuf_opt.wo_spell.get() {
@@ -675,143 +738,125 @@ pub fn spell_suggest(count: i32) {
                 vim_beep(K_OPT_BO_FLAG_SPELL);
                 break 'skip;
             }
-            badlen = curwin().w_cursor.get().col - edit_state().visual_global.start.get().col;
-            if badlen < 0 {
-                badlen = -badlen;
-            } else {
+            let span = curwin().w_cursor.get().col - edit_state().visual_global.start.get().col;
+            if span >= 0 {
                 curwin()
                     .w_cursor
                     .set_col(edit_state().visual_global.start.get().col);
             }
-            badlen += 1;
+            visual_width = Some(span.abs().saturating_add(1));
             end_visual_mode();
-            badlen = badlen.min(get_cursor_line_len() - curwin().w_cursor.get().col);
-        } else if spell_move_to(&curwin(), FORWARD, SMT_ALL, true, None) == 0
-            || curwin().w_cursor.get().col > prev_cursor.col
-        {
-            curwin().w_cursor.set(prev_cursor);
-            let curline_bytes = get_cursor_line_slice();
-            let mut p_idx = (curwin().w_cursor.get().col as usize).min(curline_bytes.len());
-            while p_idx > 0 && spell_iswordp_nmw(&curline_bytes[p_idx..], &curwin()) {
-                crate::mbyte::mb_idx_back(&curline_bytes, &mut p_idx);
-            }
-            while p_idx < curline_bytes.len()
-                && !spell_iswordp_nmw(&curline_bytes[p_idx..], &curwin())
-            {
-                p_idx += crate::mbyte::utfc_slice2len(&curline_bytes[p_idx..]);
-            }
-            if !spell_iswordp_nmw(&curline_bytes[p_idx..], &curwin()) {
-                beep_flush();
-                break 'skip;
-            }
-            curwin().w_cursor.set_col(p_idx as Colnr);
         }
-        let need_cap = check_need_cap(
-            &curwin(),
-            curwin().w_cursor.get().lnum,
-            curwin().w_cursor.get().col,
-        );
-        let mut line_vec = get_cursor_line_slice().to_vec();
-        let line_len = line_vec.len();
-        line_vec.push(0);
-        let line_cstr = crate::memory::bytes_as_cstr(&line_vec);
-        let limit = sps_st(|st| {
-            st.spell_suggest_timeout.set(5000);
-            st.sps_limit.get().min(screen_state().rows_global.get() - 2)
-        });
-        let mut sug = Suginfo::default();
-        let cursor_col = (curwin().w_cursor.get().col as usize).min(line_len);
-        spell_find_suggest(
-            &line_cstr[cursor_col..],
-            badlen,
-            &mut sug,
-            limit,
-            true,
-            need_cap,
-            true,
-        );
-        let selected = count;
-        let sug_len = sug.su_ga.len() as i32;
-        if sug_len <= 0 {
-            msg_ext_set_kind(c"wmsg");
-            msg(gettext(c"No suggestions"), 0);
-        } else if count > 0 {
-            if count > sug_len {
-                msg_ext_set_kind(c"wmsg");
-                smsg!(0, gettext(c"Only %lld suggestions"), sug_len as i64,);
-            }
-        } else {
-            curwin().w_onebuf_opt.wo_spell.set(wo_spell_save);
-            select_spell_suggestion(&mut sug);
-            msg_state().lines_left.set(screen_state().rows_global.get());
-            msg_state().msg_scroll.set(msg_scroll_save);
-            return;
-        }
-        if selected > 0 && selected <= sug_len && u_save_cursor() {
-            let stp = &sug.su_ga[(selected - 1) as usize];
-            let badptr_bytes = sug.su_badptr.as_bytes();
-            let org_off = (stp.st_orglen as usize).min(badptr_bytes.len());
-            if sug.su_badlen > stp.st_orglen {
-                let bad_off = (sug.su_badlen as usize).min(badptr_bytes.len());
-                let from = Some(crate::memory::bytes_to_cstring(&badptr_bytes[..bad_off]));
-                let tail_cstr = &sug.su_badptr.as_c_str()[org_off..];
-                let mut iobuff = [0u8; IOSIZE];
-                format_to_buf!(
-                    &mut iobuff,
-                    c"%s%.*s",
-                    &stp.st_word,
-                    sug.su_badlen - stp.st_orglen,
-                    tail_cstr,
-                );
-                let to = Some(crate::memory::cstring_until_nul(&iobuff));
-                with_spell_ext(|ext| {
-                    *ext.repl_from.borrow_mut() = from;
-                    *ext.repl_to.borrow_mut() = to;
-                });
-            } else {
-                let from = Some(crate::memory::bytes_to_cstring(&badptr_bytes[..org_off]));
-                let to = Some((*stp.st_word).to_owned());
-                with_spell_ext(|ext| {
-                    *ext.repl_from.borrow_mut() = from;
-                    *ext.repl_to.borrow_mut() = to;
-                });
-            }
-            let c = (line_len - badptr_bytes.len()) as i32;
-            let mut p_vec: Vec<u8> =
-                Vec::with_capacity(line_len - stp.st_orglen as usize + stp.st_wordlen as usize + 1);
-            p_vec.extend_from_slice(&line_vec[..c as usize]);
-            p_vec.extend_from_slice(stp.st_word.to_bytes());
-            p_vec.extend_from_slice(sug.su_badptr.as_c_str()[org_off..].to_bytes_with_nul());
-            prep_redo(
-                false,
-                false,
-                CmdSpec {
-                    op: b'c' as i32,
-                    cmd: b'i' as i32,
-                    cmd2: b'w' as i32,
-                    ..CmdSpec::default()
-                },
-            );
-            let rep_len = (stp.st_wordlen + sug.su_badlen - stp.st_orglen).max(0) as usize;
-            redo_append_lit(&p_vec[c as usize..c as usize + rep_len]);
-            redo_append_char(ESC);
-            let _ = ml_replace(
-                curwin().w_cursor.get().lnum,
-                crate::memory::bytes_until_nul(&p_vec),
+        let origin = curwin().w_cursor.get();
+        while let Some(badlen) = suggestion_span(visual_width) {
+            let word = curwin().w_cursor.get();
+            let need_cap = check_need_cap(&curwin(), word.lnum, word.col);
+            let line = crate::memline::ml_get(word.lnum);
+            let line_len = line.to_bytes().len();
+            let limit = sps_st(|st| {
+                st.spell_suggest_timeout.set(5000);
+                st.sps_limit.get().min(screen_state().rows_global.get() - 2)
+            });
+            let mut sug = Suginfo::default();
+            let cursor_col = (word.col as usize).min(line_len);
+            spell_find_suggest(
+                &line[cursor_col..],
+                badlen,
+                &mut sug,
+                limit,
+                true,
+                need_cap,
                 true,
             );
-            curwin().w_cursor.set_col(c);
-            inserted_bytes(
-                curwin().w_cursor.get().lnum,
-                c,
-                stp.st_orglen,
-                stp.st_wordlen,
-            );
-        } else {
-            curwin().w_cursor.set(prev_cursor);
+            let sug_len = sug.su_ga.len() as i32;
+            if sug_len <= 0 {
+                msg_ext_set_kind(c"wmsg");
+                msg(gettext(c"No suggestions"), 0);
+                curwin().w_cursor.set(prev_cursor);
+                check_cursor(&curwin());
+                break;
+            }
+            let selected = match choice {
+                SpellChoice::Count(rank) | SpellChoice::Pick(rank) if rank <= sug_len => rank,
+                SpellChoice::Count(_) | SpellChoice::Pick(_) => {
+                    msg_ext_set_kind(c"wmsg");
+                    smsg!(0, gettext(c"Only %lld suggestions"), sug_len as i64,);
+                    curwin().w_cursor.set(prev_cursor);
+                    check_cursor(&curwin());
+                    break;
+                }
+                SpellChoice::Prompt => {
+                    curwin().w_onebuf_opt.wo_spell.set(wo_spell_save);
+                    select_spell_suggestion(&sug, origin, visual_width, refreshed);
+                    msg_state().lines_left.set(screen_state().rows_global.get());
+                    msg_state().msg_scroll.set(msg_scroll_save);
+                    return;
+                }
+            };
+            match u_prepare_change(&curbuf(), word.lnum) {
+                Ok(Prepared::Unchanged) => curwin().w_cursor.set(word),
+                Ok(Prepared::TextChanged) if !refreshed => {
+                    refreshed = true;
+                    if matches!(choice, SpellChoice::Pick(_)) {
+                        choice = SpellChoice::Prompt;
+                    }
+                    curwin().w_cursor.set(origin);
+                    check_cursor(&curwin());
+                    continue;
+                }
+                refused => {
+                    if matches!(refused, Ok(Prepared::TextChanged)) {
+                        emsg(gettext(E_AU_RECURSIVE));
+                    }
+                    curwin().w_cursor.set(prev_cursor);
+                    check_cursor(&curwin());
+                    break;
+                }
+            }
+            if u_save_cursor() {
+                apply_spell_suggestion(&sug, &sug.su_ga[(selected - 1) as usize], &line, word);
+            } else {
+                curwin().w_cursor.set(prev_cursor);
+                check_cursor(&curwin());
+            }
+            break;
         }
     }
     curwin().w_onebuf_opt.wo_spell.set(wo_spell_save);
+}
+
+fn apply_spell_suggestion(sug: &Suginfo, stp: &Suggest, line: &CStr, pos: CursorPos) {
+    let bad = sug.su_badptr.as_bytes();
+    let original = (stp.st_orglen as usize).min(bad.len());
+    let word = stp.st_word.to_bytes();
+    let span = (sug.su_badlen as usize).min(bad.len()).max(original);
+    let col = line.to_bytes().len() - bad.len();
+    let mut new_line = Vec::with_capacity(line.to_bytes().len() - original + word.len());
+    new_line.extend_from_slice(&line.to_bytes()[..col]);
+    new_line.extend_from_slice(word);
+    new_line.extend_from_slice(&bad[original..]);
+    // :spellrepall repeats the whole word, including its unchanged suffix.
+    let replacement = &new_line[col..col + word.len() + (span - original)];
+    with_spell_ext(|ext| {
+        *ext.repl_from.borrow_mut() = Some(crate::memory::bytes_to_cstring(&bad[..span]));
+        *ext.repl_to.borrow_mut() = Some(crate::memory::bytes_to_cstring(replacement));
+    });
+    prep_redo(
+        false,
+        false,
+        CmdSpec {
+            op: b'c' as i32,
+            cmd: b'i' as i32,
+            cmd2: b'w' as i32,
+            ..CmdSpec::default()
+        },
+    );
+    let rep_len = (stp.st_wordlen + sug.su_badlen - stp.st_orglen).max(0) as usize;
+    redo_append_lit(&new_line[col..col + rep_len]);
+    redo_append_char(ESC);
+    ml_replace(pos.lnum, &new_line, true);
+    curwin().w_cursor.set_col(col as Colnr);
+    inserted_bytes(pos.lnum, col as Colnr, stp.st_orglen, stp.st_wordlen);
 }
 /// Find spell suggestions for "word".
 pub fn spell_suggest_list(

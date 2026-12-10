@@ -14,6 +14,69 @@ local eq = t.eq
 describe('operator', function()
   before_each(clear)
 
+  it('counts the original bytes when case conversion changes a character width', function()
+    local long_s, accent = fn.nr2char(0x17f), fn.nr2char(0x301)
+    local original = { long_s .. accent .. 'ab', 'next' }
+    api.nvim_buf_set_lines(0, 0, -1, true, original)
+    command('normal! gg0vlU')
+    eq({ 'S' .. accent .. 'Ab', 'next' }, fn.getline(1, '$'))
+    command('undo')
+    eq(original, fn.getline(1, '$'))
+  end)
+
+  local function checkout(old, new)
+    local file = t.tmpname()
+    t.finally(function()
+      os.remove(file)
+    end)
+    eq(0, fn.writefile(old, file))
+    command('edit ' .. fn.fnameescape(file))
+    eq(0, fn.writefile(new, file))
+    n.exec([[
+      setlocal readonly
+      autocmd FileChangedRO <buffer> ++once silent edit!
+        \ | setlocal noreadonly | let &l:undolevels = &l:undolevels
+    ]])
+  end
+
+  it('keeps a case change within the selected rows after a checkout', function()
+    local new = { 'id:', 'abcdefghijk', 'untouched' }
+    checkout({ 'prefix: start', 'second word', 'untouched' }, new)
+    command('normal! gg08|vjU')
+    eq({ 'id:', 'ABCDEFGHijk', 'untouched' }, fn.getline(1, '$'))
+    command('undo')
+    eq(new, fn.getline(1, '$'))
+    command('redo')
+    eq({ 'id:', 'ABCDEFGHijk', 'untouched' }, fn.getline(1, '$'))
+  end)
+
+  it('does not continue case conversion onto the next line', function()
+    local new = { 'id', 'leave this label alone' }
+    checkout({ 'identifier', new[2] }, new)
+    command('normal! gg0v$U')
+    eq({ 'ID', new[2] }, fn.getline(1, '$'))
+    command('undo')
+    eq(new, fn.getline(1, '$'))
+  end)
+
+  it('limits a counted character motion to the line saved for undo', function()
+    local new = { 'id', 'leave this label alone' }
+    checkout({ 'identifier', new[2] }, new)
+    command('normal! gg02|gU4l')
+    eq({ 'iD', new[2] }, fn.getline(1, '$'))
+    command('undo')
+    eq(new, fn.getline(1, '$'))
+  end)
+
+  it('keeps the marks on the selected row when an exclusive range disappears', function()
+    local new = { 'before', '', 'after' }
+    checkout({ 'before', 'identifier', 'after' }, new)
+    command('normal! 2G05|gU2l')
+    eq(new, fn.getline(1, '$'))
+    eq({ 2, 1 }, { fn.line("'["), fn.col("'[") })
+    eq({ 2, 1 }, { fn.line("']"), fn.col("']") })
+  end)
+
   it('forced-blockwise motion (o_CTRL-V): g@ and y get the block #42309', function()
     local marks = [=[[getpos("'[")[1:3], getpos("']")[1:3]]]=]
     n.exec(([[

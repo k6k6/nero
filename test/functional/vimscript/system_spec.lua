@@ -572,6 +572,54 @@ end)
 describe('shell :!', function()
   before_each(clear)
 
+  for _, split in ipairs({ false, true }) do
+    local grouping = split and 'with an undo break' or 'in one undo block'
+    it('filters the reloaded range with shelltemp ' .. grouping, function()
+      local fname = 'Xfilechangedro-filter'
+      finally(function()
+        os.remove(fname)
+      end)
+      t.write_file(fname, 'a\nold2\nold1\n', true)
+      command('edit ' .. fname)
+      command('set shelltemp readonly')
+      command('let g:events = []')
+      command(
+        [[autocmd FileChangedRO <buffer> ++once call add(g:events, 'reload') | silent edit!]]
+          .. (split and ' | let &g:undolevels = &g:undolevels' or '')
+      )
+      command([[autocmd FilterWritePre * call add(g:events, getline(2))]])
+      t.write_file(fname, 'z\nnew2\nnew1\n', true)
+
+      command('2,3!sort')
+      eq({ 'reload', 'new2' }, eval('g:events'))
+      eq({ 'z', 'new1', 'new2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      command('undo')
+      eq(
+        split and { 'z', 'new2', 'new1' } or { 'a', 'old2', 'old1' },
+        api.nvim_buf_get_lines(0, 0, -1, true)
+      )
+      command('redo')
+      eq({ 'z', 'new1', 'new2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+    end)
+  end
+
+  it('does not write filter input if the reload removed the range', function()
+    local fname = 'Xfilechangedro-filter-short'
+    finally(function()
+      os.remove(fname)
+    end)
+    t.write_file(fname, 'a\nb\nc\n', true)
+    command('edit ' .. fname)
+    command('set shelltemp readonly')
+    command('let g:writes = 0')
+    command('autocmd FileChangedRO <buffer> ++once silent edit!')
+    command('autocmd FilterWritePre * let g:writes += 1')
+    t.write_file(fname, 'z\n', true)
+    t.matches('E881:', t.pcall_err(command, '2,3!cat'))
+    eq(0, eval('g:writes'))
+    eq({ 'z' }, api.nvim_buf_get_lines(0, 0, -1, true))
+  end)
+
   it('preserves newlines (including CR) in binary-mode buffer #39424', function()
     local fname = 'Xbinaryfile'
     finally(function()
