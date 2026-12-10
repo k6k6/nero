@@ -1,0 +1,14 @@
+# Codec  direction  byte pair / scalar  source scalar  reference scalar / bytes.
+# The Shift-JIS text omits C0 controls and DEL; both decode identically to ASCII.
+shift_jis decode 815F 005C FF3C
+cp932 decode 8160 FF5E 301C
+cp932 decode 8161 2225 2016
+cp932 decode 817C FF0D 2212
+cp932 decode 8191 FFE0 00A2
+cp932 decode 8192 FFE1 00A3
+cp932 decode 81CA FFE2 00AC
+cp932 encode 2225 - 8161
+cp932 encode FF0D - 817C
+cp932 encode FF5E - 8160
+cp932 encode FFE0 - 8191
+cp932 encode FFE1 - 8192

@@ -167,11 +167,7 @@ describe('fileio', function()
     eq(0, fn.writefile({ prefix }, file, 'b'))
     command('set nobackup backupskip=')
     command('edit ++enc=utf-7 ' .. fn.fnameescape(file))
-    local enc = api.nvim_get_option_value('fileencoding', { buf = 0 })
-    if skip(is_os('win') and enc == '', 'Windows backend does not support UTF-7 (#240)') then
-      return
-    end
-    eq('utf-7', enc)
+    eq('utf-7', api.nvim_get_option_value('fileencoding', { buf = 0 }))
     api.nvim_buf_set_lines(0, 0, -1, false, { prefix .. fn.nr2char(0xa3) })
     command('setlocal nofixeol')
     for _, backup in ipairs({ 'nowritebackup', 'writebackup' }) do

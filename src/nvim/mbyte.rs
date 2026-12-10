@@ -3675,6 +3675,19 @@ impl Drop for FileIconv {
     }
 }
 
+/// Consume the rejected character and return whether the next conversion
+/// needs a larger buffer to retain its two reserved bytes.
+fn replace_iconv_input(src: &mut &[u8], dst: &mut [u8], done: &mut usize) -> bool {
+    let marks = if utf_ptr2cells(*src) > 1 { 2 } else { 1 };
+    dst[*done..*done + marks].fill(b'?');
+    *done += marks;
+    // The string-length helper treats a NUL as a terminator. Here the
+    // input is counted, and a rejected NUL is one byte.
+    let n = (utfc_ptr2len_len(src, src.len() as i32) as usize).max(1);
+    *src = &src[n.min(src.len())..];
+    dst.len() - *done < 2
+}
+
 fn iconv_string(
     vcp: &Vimconv,
     src: &[u8],
@@ -3687,12 +3700,15 @@ fn iconv_string(
     let fd = vcp.vc_fd? as isize;
 
     let mut from_rem = src;
+    let mut grow = true;
     loop {
-        if len == 0 || os_errno() == ICONV_E2BIG {
+        if grow {
             len = len + from_rem.len() * 2 + 40;
             result_vec.resize(len, 0);
         }
 
+        // Keep two bytes for the NUL or for the marks that replace a
+        // character.
         let avail = len - done - 2;
         let mut to_rem: &mut [u8] = &mut result_vec[done..done + avail];
         let ok = call_iconv(fd, Some(&mut from_rem), &mut to_rem) != usize::MAX;
@@ -3709,15 +3725,10 @@ fn iconv_string(
             *unconvlenp.as_deref_mut().unwrap() = from_rem.len();
             break;
         } else if !vcp.vc_fail && (err == ICONV_EILSEQ || err == ICONV_EINVAL) {
-            result_vec[done] = b'?';
-            done += 1;
-            if utf_ptr2cells(from_rem) > 1 {
-                result_vec[done] = b'?';
-                done += 1;
-            }
-            let l = utfc_ptr2len_len(from_rem, from_rem.len() as i32) as usize;
-            from_rem = &from_rem[l.min(from_rem.len())..];
-        } else if err != ICONV_E2BIG {
+            grow = replace_iconv_input(&mut from_rem, &mut result_vec, &mut done);
+        } else if err == ICONV_E2BIG {
+            grow = true;
+        } else {
             return None;
         }
     }
@@ -4140,6 +4151,21 @@ mod tests {
         assert_eq!(ci.ptr, b"\xe2\x82");
         assert_eq!(ci.chr, CharInfo { value: -1, len: 1 });
         assert!(utf_slice2_str_char_info(b"\0ignored").is_empty());
+    }
+
+    #[test]
+    fn replacement_consumes_one_character_and_preserves_output_reserve() {
+        let _editor = crate::main_init::test_editor();
+        let mut out = [0; 5];
+        let mut done = 0;
+        let mut input = "界A\0B".as_bytes();
+        assert!(!replace_iconv_input(&mut input, &mut out, &mut done));
+        assert_eq!((&out[..done], input), (&b"??"[..], &b"A\0B"[..]));
+        assert!(!replace_iconv_input(&mut input, &mut out, &mut done));
+        assert_eq!(input, b"\0B");
+        assert!(replace_iconv_input(&mut input, &mut out, &mut done));
+        assert_eq!(input, b"B");
+        assert!(out[..done].iter().all(|&b| b == b'?'));
     }
 
     #[test]

@@ -1,0 +1,4 @@
+# Codec  direction  scalar  bytes
+# libiconv writes the yen sign in its Big5 pair, which CP950 reads as the
+# fullwidth yen sign.
+cp950 encode 00A5 A244

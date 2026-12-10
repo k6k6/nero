@@ -2766,18 +2766,62 @@ describe('lua stdlib', function()
     end)
 
     it('finishes encoding a complete UTF-7 string', function()
-      local encoded = exec_lua(function()
-        local sterling = '\194\163'
-        return {
-          vim.iconv(sterling, 'utf-8', 'utf-7') or false,
-          vim.fn.iconv(sterling, 'utf-8', 'utf-7'),
-        }
-      end)
-      local unsupported = t.is_os('win') and encoded[1] == false
-      if t.skip(unsupported, 'Windows backend does not support UTF-7 (#240)') then
+      eq(
+        { '+AKM-', '+AKM-' },
+        exec_lua(function()
+          local sterling = '\194\163'
+          return {
+            vim.iconv(sterling, 'utf-8', 'utf-7'),
+            vim.fn.iconv(sterling, 'utf-8', 'utf-7'),
+          }
+        end)
+      )
+    end)
+
+    it('replaces characters that UCS-2 cannot hold as libiconv does on Windows', function()
+      if t.skip(not t.is_os('win'), 'other platforms use their system iconv') then
         return
       end
-      eq({ '+AKM-', '+AKM-' }, encoded)
+      -- U+1F600 becomes U+FFFD, and the language tag U+E0041 is dropped.
+      eq(
+        { '\0A\255\253\0B', 'A\0\253\255B\0', '\0A\0B' },
+        exec_lua(function()
+          return {
+            vim.iconv('A\240\159\152\128B', 'utf-8', 'ucs-2'),
+            vim.iconv('A\240\159\152\128B', 'utf-8', 'ucs-2le'),
+            vim.iconv('A\243\160\129\129B', 'utf-8', 'ucs-2'),
+          }
+        end)
+      )
+    end)
+
+    it('reads and writes Unicode forms as libiconv does on Windows', function()
+      if t.skip(not t.is_os('win'), 'other platforms use their system iconv') then
+        return
+      end
+      eq(
+        {
+          -- UTF-16 starts with a byte order mark, and marks switch the order.
+          '\254\255\0A\0B',
+          'AB',
+          -- UCS-4 holds any value, which UTF-8 replaces with U+FFFD.
+          '\0\0\17\0',
+          '\239\191\189',
+          -- Only the forms named without a byte order cannot hold U+FFFE.
+          '\255\253',
+          '\255\254',
+        },
+        exec_lua(function()
+          return {
+            vim.iconv('AB', 'utf-8', 'utf-16'),
+            vim.iconv('\255\254A\0\254\255\0B', 'utf-16', 'utf-8'),
+            vim.iconv('\0\17\0\0', 'ucs-4', 'ucs-4le'),
+            vim.iconv('\0\17\0\0', 'ucs-4', 'utf-8'),
+            vim.iconv('\239\191\190', 'utf-8', 'ucs-2'),
+            vim.iconv('\239\191\190', 'utf-8', 'unicodebig'),
+          }
+        end)
+      )
     end)
 
     it('can convert strings', function()

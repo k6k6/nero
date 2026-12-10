@@ -6,11 +6,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod bench;
+mod big5;
 #[path = "../branding.rs"]
 mod branding;
+mod chinese;
+mod cns;
+mod codec_source;
+mod composing;
+mod cp50221;
+mod dbcs_table;
+mod gb18030;
 mod ghostty;
+mod hkscs;
 mod install;
+mod ir165;
+mod jis_x0212;
+mod korean;
 mod plugins;
+mod shift_jis;
+mod single_byte;
 use branding::{DISPLAY_NAME, EXECUTABLE_NAME};
 
 #[path = "../deps_build.rs"]
@@ -1336,6 +1350,18 @@ fn print_help() {
         "Usage: cargo xtask <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 deps [--force]              Download and compile bundled C dependencies (.deps)\n\
+         \x20 gen-single-byte [map-dir]   Regenerate the pinned Windows single-byte character mappings\n\
+         \x20 gen-shift-jis [map-dir]     Regenerate the pinned Windows Shift-JIS and CP932 mappings\n\
+         \x20 gen-korean [map-dir]        Regenerate the pinned Windows Korean character mappings\n\
+         \x20 gen-chinese [map-dir]       Regenerate the pinned Windows GB2312, GBK and CP936 mappings\n\
+         \x20 gen-composing [map-dir]     Regenerate the pinned Windows CP1255, CP1258 and TCVN mappings\n\
+         \x20 gen-jis-x0212 [map-dir]     Regenerate the pinned Windows JIS X 0212 mapping\n\
+         \x20 gen-cp50221 [map-dir]       Regenerate the pinned Windows CP50221 extension mappings\n\
+         \x20 gen-big5 [map-dir]          Regenerate the pinned Windows Big5 and CP950 mappings\n\
+         \x20 gen-cns [map-dir]           Regenerate the Windows CNS 11643 mappings\n\
+         \x20 gen-ir165 [map-dir]         Regenerate the Windows ISO-IR-165 extension\n\
+         \x20 gen-hkscs [map-dir]         Regenerate the Windows Big5-HKSCS extension\n\
+         \x20 gen-gb18030 [map-dir]       Regenerate the pinned Windows GB18030 and GB18030:2022 mappings\n\
          \x20 build [--release] [--ghostty-vt] Compile binaries and stage runtime in target/nvim-build/\n\
          \x20 runtime [--release]         Generate runtime files (tags, generated.vim) in target/nvim-build/\n\
          \x20 install [--prefix <dir>] [--ghostty-vt] Build release and install {DISPLAY_NAME} (default: %LOCALAPPDATA%\\Programs\\{DISPLAY_NAME} on Windows, ~/.local on Unix)\n\
@@ -1508,6 +1534,32 @@ fn main() -> ExitCode {
                 };
                 plugins::test(&root, &build_dir, &binary, &cache)
                     .expect("plugin compatibility tests failed");
+            }
+        }
+        "gen-single-byte" | "gen-shift-jis" | "gen-korean" | "gen-chinese" | "gen-composing"
+        | "gen-jis-x0212" | "gen-cp50221" | "gen-big5" | "gen-cns" | "gen-ir165" | "gen-hkscs"
+        | "gen-gb18030" => {
+            if extra_args.len() > 1 {
+                eprintln!("Supply at most one local mapping directory.");
+                return ExitCode::FAILURE;
+            }
+            let generate = match subcmd {
+                "gen-single-byte" => single_byte::generate,
+                "gen-shift-jis" => shift_jis::generate,
+                "gen-korean" => korean::generate,
+                "gen-chinese" => chinese::generate,
+                "gen-composing" => composing::generate,
+                "gen-jis-x0212" => jis_x0212::generate,
+                "gen-cp50221" => cp50221::generate,
+                "gen-big5" => big5::generate,
+                "gen-cns" => cns::generate,
+                "gen-ir165" => ir165::generate,
+                "gen-hkscs" => hkscs::generate,
+                _ => gb18030::generate,
+            };
+            if let Err(err) = generate(&root, extra_args.first().map(Path::new)) {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
             }
         }
         "runtime" => {

@@ -1,0 +1,11 @@
+# Where Windows' CP50221 departs from the rules in cp50221.rs. libiconv
+# follows Windows in each case.
+# Row 0x2D: Windows reads U+301E where CP932 has U+301D. libiconv writes
+# both there.
+decode 2D60 301D 301E
+# Rows 0x73-0x74: Windows numbers the IBM extensions without U+FFE4,
+skip FFE4
+# leaves the cell of U+663B empty,
+empty 663B 734E
+# and moves U+974D to another cell.
+move 974D 7423 7463

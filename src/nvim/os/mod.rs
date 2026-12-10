@@ -39,11 +39,45 @@ pub mod scandir;
 pub use pty_proc_unix as pty_proc;
 #[cfg(windows)]
 pub use pty_proc_win as pty_proc;
+#[cfg(windows)]
+mod big5;
+#[cfg(windows)]
+mod chinese;
+#[cfg(windows)]
+mod cns;
+#[cfg(windows)]
+mod composing;
+#[cfg(windows)]
+mod dbcs;
+#[cfg(windows)]
+mod escaped;
+#[cfg(windows)]
+mod gb18030;
+#[cfg(windows)]
+mod hkscs;
+#[cfg(windows)]
+mod hz;
+#[cfg(windows)]
+mod ir165;
+#[cfg(windows)]
+mod iso2022_jp;
+#[cfg(windows)]
+mod iso2022_shift;
+#[cfg(windows)]
+mod jis;
+#[cfg(windows)]
+mod korean;
 pub mod shell;
+#[cfg(windows)]
+mod shift_jis;
 #[allow(unsafe_code)]
 pub mod signal;
+#[cfg(windows)]
+mod single_byte;
 pub mod stdpaths;
 #[allow(unsafe_code)]
 pub mod time;
 #[allow(unsafe_code)]
 pub mod users;
+#[cfg(windows)]
+mod utf7;

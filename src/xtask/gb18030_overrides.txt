@@ -1,0 +1,74 @@
+# Where libiconv departs from ICU's gb-18030-2005.ucm.
+# Edition  direction  from  to
+# Both editions write the CJK Extension B characters that ICU puts at
+# FE51, FE52, FE53, FE6C, FE76 and FE91 as their four-byte sequences.
+2005 encode 20087 95329031
+2005 encode 20089 95329033
+2005 encode 200CC 95329730
+2005 encode 215D7 9536B937
+2005 encode 2298F 9630BA35
+2005 encode 241FE 9635B630
+2022 encode 20087 95329031
+2022 encode 20089 95329033
+2022 encode 200CC 95329730
+2022 encode 215D7 9536B937
+2022 encode 2298F 9630BA35
+2022 encode 241FE 9635B630
+# GB 18030-2005 has private-use characters at those pairs. The 2005
+# edition reads the pairs as the Extension B characters, as ICU does, and
+# writes the private-use characters as the same sequences.
+2005 encode E816 95329031
+2005 encode E817 95329033
+2005 encode E818 95329730
+2005 encode E831 9536B937
+2005 encode E83B 9630BA35
+2005 encode E855 9635B630
+# The 2022 edition reads and writes them at the pairs.
+2022 decode FE51 E816
+2022 decode FE52 E817
+2022 decode FE53 E818
+2022 decode FE6C E831
+2022 decode FE76 E83B
+2022 decode FE91 E855
+# GB 18030-2022 moves characters Unicode has since assigned from their
+# four-byte sequences to pairs that held private-use characters. Each
+# private-use character takes the sequence of the character that replaced
+# it: A6DA holds U+FE12, and A6DB U+FE11. ICU already reads the pairs as
+# the characters, but reads the sequences as the characters too and
+# writes the private-use characters at the pairs.
+2022 decode 82359037 E81E
+2022 decode 82359038 E826
+2022 decode 82359039 E82B
+2022 decode 82359130 E82C
+2022 decode 82359131 E832
+2022 decode 82359132 E843
+2022 decode 82359133 E854
+2022 decode 82359134 E864
+2022 encode E81E 82359037
+2022 encode E826 82359038
+2022 encode E82B 82359039
+2022 encode E82C 82359130
+2022 encode E832 82359131
+2022 encode E843 82359132
+2022 encode E854 82359133
+2022 encode E864 82359134
+2022 decode 84318236 E78D
+2022 decode 84318237 E78F
+2022 decode 84318238 E78E
+2022 decode 84318239 E790
+2022 decode 84318330 E791
+2022 decode 84318331 E792
+2022 decode 84318332 E793
+2022 decode 84318333 E794
+2022 decode 84318334 E795
+2022 decode 84318335 E796
+2022 encode E78D 84318236
+2022 encode E78E 84318238
+2022 encode E78F 84318237
+2022 encode E790 84318239
+2022 encode E791 84318330
+2022 encode E792 84318331
+2022 encode E793 84318332
+2022 encode E794 84318333
+2022 encode E795 84318334
+2022 encode E796 84318335

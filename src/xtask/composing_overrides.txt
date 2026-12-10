@@ -1,0 +1,10 @@
+# Codec(s)  rule  fields
+# decode <byte> <published scalar or -> <reference scalar or ->
+# hold <scalar>: the reference converter waits for a mark after this
+#   character, although no mark composes with it.
+# decompose <scalar> <scalar>...: an encoding-only decomposition outside the
+#   canonical rules.
+cp1255 decode CA - 05BA
+cp1258 hold 00A5
+cp1258,tcvn decompose 00B4 0020 0301
+cp1258,tcvn decompose 02DC 0020 0303
