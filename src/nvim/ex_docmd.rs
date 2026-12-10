@@ -11335,6 +11335,11 @@ fn ex_copymove(eap: &mut Exarg) {
     }
     get_flags(eap);
 
+    if eap.arg.first_byte() != 0 {
+        semsg!(gettext(E_TRAILING_ARG), eap.arg);
+        return;
+    }
+
     if n == MAXLNUM || n < 0 || n > curbuf().b_ml.ml_line_count.get() {
         let _ = emsg(gettext(E_INVRANGE));
         return;
@@ -11614,6 +11619,9 @@ fn ex_redraw(eap: &mut Exarg) {
     } else if edit_state().visual_global.active.get() {
         redraw_curbuf_later(UPD_INVERTED);
     }
+    if edit_state().state_global.get() != crate::state::MODE_HITRETURN {
+        msg_state().need_wait_return.set(false);
+    }
     let redrawn = update_screen();
     if screen_state().need_maketitle.get() {
         maketitle();
@@ -11624,7 +11632,6 @@ fn ex_redraw(eap: &mut Exarg) {
     if redrawn {
         msg_state().msg_didout.set(false);
         msg_state().msg_col.set(0);
-        msg_state().need_wait_return.set(false);
     }
 
     ui_flush();

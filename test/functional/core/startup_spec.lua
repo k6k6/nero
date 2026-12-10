@@ -532,28 +532,23 @@ describe('startup', function()
       os.remove('Xtest_startup_pipe')
     end)
     -- BSD cat can fail with EAGAIN when writing back to the shared PTY.
-    local job = fn.jobstart(
-      (
-        [["%s" -u NONE -i NONE --cmd "%s"]]
-        .. [[ -c "call writefile([has('ttyin'), has('ttyout')], 'Xtest_startup_ttyout')"]]
-        .. [[ -c q | cat -v > Xtest_startup_pipe]]
-      ):format(nvim_prog, nvim_set),
-      {
-        term = true,
-        env = {
-          VIMRUNTIME = os.getenv('VIMRUNTIME'),
-        },
-      }
-    )
-    retry(nil, 3000, function()
-      sleep(1)
-      eq(
-        '1\n0\n', -- stdin is a TTY, stdout is a pipe
-        read_file('Xtest_startup_ttyout')
-      )
+    local cmd = (
+      [["%s" -u NONE -i NONE --cmd "%s"]]
+      .. [[ -c "call writefile([has('ttyin'), has('ttyout')], 'Xtest_startup_ttyout')"]]
+      .. [[ -c q | cat -v > Xtest_startup_pipe]]
+    ):format(nvim_prog, nvim_set)
+    local env = { VIMRUNTIME = os.getenv('VIMRUNTIME') }
+    -- Wait in the request that starts the job: jobwait() returns -3 once
+    -- the editor has processed the job's exit.
+    local status = exec_lua(function()
+      local job = vim.fn.jobstart(cmd, { term = true, env = env })
+      return vim.fn.jobwait({ job }, 10000)
     end)
-    local status = fn.jobwait({ job }, 5000)
     eq({ 0 }, status, table.concat(api.nvim_buf_get_lines(0, 0, -1, false), '\n'))
+    eq(
+      '1\n0\n', -- stdin is a TTY, stdout is a pipe
+      read_file('Xtest_startup_ttyout')
+    )
   end)
 
   it('input from pipe: has("ttyin")==0 has("ttyout")==1', function()

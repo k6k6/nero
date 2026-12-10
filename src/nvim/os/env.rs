@@ -1026,7 +1026,7 @@ pub fn get_env_name(xp: &mut ExpandCtx, idx: i32) -> Option<&CStr> {
     None
 }
 
-/// Appends the head of `fname` to `$PATH` and sets it in the environment.
+/// Appends the head of `fname` to `$PATH` if absent and sets it in the environment.
 #[cfg_attr(not(windows), cfg(test))]
 pub fn os_setenv_append_path(fname_cstr: &CStr) -> bool {
     let fname_bytes = fname_cstr.to_bytes();
@@ -1039,8 +1039,13 @@ pub fn os_setenv_append_path(fname_cstr: &CStr) -> bool {
     let path_cstr = os_getenv_cstr(c"PATH");
     let pathlen = path_cstr.as_ref().map_or(0, |c| c.as_bytes().len());
     let newlen = pathlen + dirlen + 2;
+    let dir = &fname_bytes[..dirlen];
+    let found = path_cstr.as_ref().is_some_and(|path| {
+        vim_env_iter(ENV_SEPCHAR, path.as_bytes())
+            .any(|entry| path_cmp(cfg!(windows), entry, dir, MAXPATHL).is_eq())
+    });
     let mut retval = false;
-    if newlen < MAX_ENVPATHLEN {
+    if !found && newlen < MAX_ENVPATHLEN {
         let mut temp_vec = vec![0u8; newlen];
         if let Some(ref path) = path_cstr {
             crate::memory::copy_bytes_to_c_buf(&mut temp_vec, path.as_bytes());
@@ -1230,6 +1235,27 @@ mod tests {
                     assert_eq!(os_setenv(c"PATH", base, 1), 0);
                     assert!(os_setenv_append_path(abs_path));
                     assert_eq!(os_getenv_cstr(c"PATH").as_deref(), Some(appended));
+                    assert!(!os_setenv_append_path(abs_path));
+                    assert_eq!(os_getenv_cstr(c"PATH").as_deref(), Some(appended));
+                }
+                let redundant = if cfg!(windows) {
+                    c"C:/FOO/bar/;C:\\base"
+                } else {
+                    c"/foo/bar/:/base"
+                };
+                assert_eq!(os_setenv(c"PATH", redundant, 1), 0);
+                assert!(!os_setenv_append_path(abs_path));
+                assert_eq!(os_getenv_cstr(c"PATH").as_deref(), Some(redundant));
+                let different = if cfg!(windows) {
+                    c"C:\\foo\\barley"
+                } else {
+                    c"/foo/barley"
+                };
+                assert_eq!(os_setenv(c"PATH", different, 1), 0);
+                assert!(os_setenv_append_path(abs_path));
+                if !cfg!(windows) {
+                    assert_eq!(os_setenv(c"PATH", c"/FOO/bar", 1), 0);
+                    assert!(os_setenv_append_path(abs_path));
                 }
             }
             assert_eq!(os_getenv_cstr(c"PATH"), path);

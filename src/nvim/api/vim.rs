@@ -2831,7 +2831,7 @@ fn redraw_status(wp: &WinInfoInfo, opts: &mut KeyDictRedraw) {
     }
 }
 
-/// Instruct Nvim to redraw various components.
+/// Redraw various components. Unlike |:redraw|, doesn't dismiss messages.
 ///
 /// @see |:redraw|
 ///

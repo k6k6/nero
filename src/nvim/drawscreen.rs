@@ -792,6 +792,10 @@ pub fn update_screen() -> bool {
         || cmdline_number_prompt()
         || edit_state().state_global.get() == MODE_HITRETURN
         || edit_state().state_global.get() == MODE_SETWSIZE
+        || (msg_state().msg_scrolled.get() != 0
+            && msg_state().need_wait_return.get()
+            && msg_state().no_wait_return.get() != 0
+            && crate::ui::ui_active() != 0)
     {
         return false;
     }
@@ -1349,6 +1353,9 @@ pub fn showmode() -> i32 {
             need_clear = true;
         }
         if input_state().reg_recording.get() != 0 && edit_state().edit_submode.get().is_none() {
+            if do_mode {
+                msg_puts_hl(c" ", hl_id, false);
+            }
             recording_mode(hl_id);
             need_clear = true;
         }

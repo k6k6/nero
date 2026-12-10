@@ -463,8 +463,15 @@ describe(':terminal', function()
     assert_alive()
     screen:try_resize(50, 50)
     command('call jobresize(b:terminal_job_id, 50, 50)')
-    fn.chansend(job, 'exit\n')
-    eq({ 0 }, fn.jobwait({ job }, 30000))
+    -- Wait in the request that sends "exit": jobwait() returns -3 once
+    -- the editor has processed the job's exit.
+    eq(
+      { 0 },
+      n.exec_lua(function()
+        vim.fn.chansend(job, 'exit\n')
+        return vim.fn.jobwait({ job }, 30000)
+      end)
+    )
     eq(0, n.quit_wait(30000))
   end)
 end)

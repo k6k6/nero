@@ -2981,6 +2981,19 @@ fn set_ctrl_x_mode(c: i32) -> bool {
     retval
 }
 
+fn ins_compl_skip(matched: &ComplMeta) -> usize {
+    if cpt_sources_is_empty() || matched.cp_cpt_source_idx < 0 {
+        return 0;
+    }
+    let startcol = cpt_source_at(matched.cp_cpt_source_idx as usize).cs_startcol;
+    let compl_col = INSEXPAND.with(|s| s.compl_col.get());
+    if startcol < 0 || startcol >= compl_col {
+        return 0;
+    }
+    let skip = (compl_col - startcol) as usize;
+    if skip <= matched.cp_str.size { skip } else { 0 }
+}
+
 fn ins_compl_stop(c: i32, prev_mode: i32, mut retval: bool) -> bool {
     if ins_compl_preinsert_effect() && ins_compl_win_active(&curwin()) {
         ins_compl_delete(false);
@@ -2992,9 +3005,11 @@ fn ins_compl_stop(c: i32, prev_mode: i32, mut retval: bool) -> bool {
         || c == CTRL_E
     {
         let ptr_opt = if INSEXPAND.with(|s| s.compl_used_match.get()) && c != CTRL_E {
-            curr_meta
-                .as_ref()
-                .and_then(|curr| curr.cp_str.as_opt_cstr())
+            curr_meta.as_ref().and_then(|curr| {
+                curr.cp_str.as_opt_cstr().map(|text| {
+                    crate::memory::bytes_as_cstr(&text.to_bytes_with_nul()[ins_compl_skip(curr)..])
+                })
+            })
         } else {
             None
         };
@@ -5630,6 +5645,7 @@ pub fn ins_compl_insert(move_cursor: bool, insert_prefix: bool) {
     let compl_len = get_compl_len();
     let preinsert = ins_compl_has_preinsert();
     let shown = compl_meta_opt(INSEXPAND.with(|s| s.compl_shown_idx.get())).unwrap();
+    let skip = ins_compl_skip(&shown);
     let mut cp_str = shown.cp_str;
     let mut cp_slice = cp_str.as_bytes();
     let mut cp_str_len = cp_str.size;
@@ -5649,18 +5665,9 @@ pub fn ins_compl_insert(move_cursor: bool, insert_prefix: bool) {
             cp_slice = cp_str.as_bytes();
             cp_str_len = cp_str.size;
         }
-    } else if !cpt_sources_is_empty() {
-        let cpt_idx = shown.cp_cpt_source_idx;
-        if cpt_idx >= 0 && INSEXPAND.with(|s| s.compl_col.get()) >= 0 {
-            let startcol = cpt_source_at(cpt_idx as usize).cs_startcol;
-            if startcol >= 0 && startcol < INSEXPAND.with(|s| s.compl_col.get()) {
-                let skip = (INSEXPAND.with(|s| s.compl_col.get()) - startcol) as usize;
-                if skip <= cp_str_len {
-                    cp_str_len -= skip;
-                    cp_slice = &cp_slice[skip.min(cp_slice.len())..];
-                }
-            }
-        }
+    } else {
+        cp_str_len -= skip;
+        cp_slice = &cp_slice[skip..];
     }
 
     if compl_len < cp_str_len as i32 {
