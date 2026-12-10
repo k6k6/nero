@@ -374,6 +374,15 @@ fn find_newline_fixing_nuls(bytes: &mut [u8]) -> Option<usize> {
     None
 }
 
+fn is_curbuf_fname(fname: Option<&CStr>) -> bool {
+    let Some(fname) = fname else {
+        return curbuf().fname_opt().is_none();
+    };
+    // Resolve even unchanged text: a raw chdir can make it name another file.
+    let full_name = crate::path::fix_fname(Some(fname.to_bytes()));
+    !crate::buffer::otherfile(full_name.as_deref())
+}
+
 /// Read lines from file "fname" into the buffer after line "from".
 pub fn readfile(
     fname_opt: Option<&CStr>,
@@ -700,8 +709,7 @@ pub fn readfile(
                                     != curbuf()
                                         .ffname_opt()
                                         .map_or(ptr::null_mut(), |s| s.as_ptr().cast_mut()))
-                            || (using_b_fname
-                                && old_b_fname.as_deref() != curbuf().fname_opt().as_deref())
+                            || (using_b_fname && !is_curbuf_fname(old_b_fname.as_deref()))
                         {
                             emsg(tr(E_AUCHANGEDBUF));
                             break 'theend;
@@ -787,8 +795,7 @@ pub fn readfile(
                                 != curbuf()
                                     .ffname_opt()
                                     .map_or(ptr::null_mut(), |s| s.as_ptr().cast_mut()))
-                        || (using_b_fname
-                            && old_b_fname.as_deref() != curbuf().fname_opt().as_deref()))
+                        || (using_b_fname && !is_curbuf_fname(old_b_fname.as_deref())))
                 {
                     emsg(tr(E_AUCHANGEDBUF));
                     if !read_buffer {
@@ -933,8 +940,7 @@ pub fn readfile(
                                 != curbuf()
                                     .ffname_opt()
                                     .map_or(ptr::null_mut(), |s| s.as_ptr().cast_mut()))
-                        || (using_b_fname
-                            && old_b_fname.as_deref() != curbuf().fname_opt().as_deref())
+                        || (using_b_fname && !is_curbuf_fname(old_b_fname.as_deref()))
                         || {
                             fd = os_open(fname.unwrap_or(c""), O_RDONLY, 0);
                             fd < 0
@@ -1155,15 +1161,16 @@ pub fn readfile(
                             buffer_vec[ptr_idx] = b'\n';
                             size = 1;
                         } else if !skip_read {
-                            let mut new_buffer_vec: Vec<u8> =
-                                vec![0; (size as usize) + (linerest as usize) + 1];
-                            if linerest != 0 {
-                                let lr = linerest as usize;
-                                new_buffer_vec[..lr]
-                                    .copy_from_slice(&buffer_vec[ptr_idx - lr..ptr_idx]);
+                            let lr = linerest as usize;
+                            if lr != 0 && ptr_idx != lr {
+                                buffer_vec.copy_within(ptr_idx - lr..ptr_idx, 0);
                             }
-                            buffer_vec = new_buffer_vec;
-                            ptr_idx = linerest as usize;
+                            let need = size as usize + lr + 1;
+                            if buffer_vec.len() < need {
+                                // Vec grows geometrically and reuses space across reads.
+                                buffer_vec.resize(need, 0);
+                            }
+                            ptr_idx = lr;
                             line_start_idx = 0;
 
                             real_size = size as i32;

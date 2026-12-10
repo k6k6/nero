@@ -281,6 +281,8 @@ pub fn f_append(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData)
             &mut argvars[1],
             rettv,
         );
+    } else {
+        rettv.value = crate::eval::typval::TvValue::Number(1);
     }
 }
 
@@ -294,6 +296,8 @@ fn buf_set_append_line(argvars: &mut [TypVal], rettv: &mut TypVal, append: bool)
     let lnum = tv_get_lnum_buf(&argvars[1], Some(&buf));
     if msg_state().did_emsg.get() == did_emsg_before {
         set_buffer_lines(Some(&buf), lnum, append, &mut argvars[2], rettv);
+    } else {
+        rettv.value = crate::eval::typval::TvValue::Number(1);
     }
 }
 
@@ -899,6 +903,8 @@ pub fn f_setline(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData
             &mut argvars[1],
             rettv,
         );
+    } else {
+        rettv.value = crate::eval::typval::TvValue::Number(1);
     }
 }
 

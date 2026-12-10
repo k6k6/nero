@@ -3239,7 +3239,9 @@ fn enter_buffer(buf_in: &FileBuf) {
 }
 
 /// Change to the directory of the current buffer.
-pub fn do_autochdir() {
+///
+/// Returns whether 'autochdir' set the current directory.
+pub fn do_autochdir() -> bool {
     if opt_vars().p_acd.get()
         && starting_val() == 0
         && curbuf().b_ffname.get().is_some()
@@ -3247,7 +3249,9 @@ pub fn do_autochdir() {
     {
         workspace_state().last_chdir_reason.set(Some(c"autochdir"));
         shorten_fnames(true);
+        return true;
     }
+    false
 }
 
 pub fn no_write_message_buf(buf: &FileBuf) {

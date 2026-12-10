@@ -3076,24 +3076,11 @@ fn get_function_body(
 
             let range_len = p_cstr.to_bytes().len() - skip_range(p_cstr.to_bytes(), None).len();
             p_cstr = &p_cstr[range_len..];
-            let tp_cstr = p_cstr;
-            if (checkforcmd(p_cstr.to_bytes(), b"append", 1)
-                .inspect(|&n| p_cstr = &p_cstr[n..])
-                .is_some()
-                || checkforcmd(p_cstr.to_bytes(), b"change", 1)
-                    .inspect(|&n| p_cstr = &p_cstr[n..])
-                    .is_some()
-                || checkforcmd(p_cstr.to_bytes(), b"insert", 1)
-                    .inspect(|&n| p_cstr = &p_cstr[n..])
-                    .is_some())
-                && {
-                    let b0 = p_cstr.to_bytes().first().copied().unwrap_or(0);
-                    b0 == b'!' || b0 == b'|' || ascii_iswhite_nl_or_nul(i32::from(b0))
-                }
+            if checkforcmd(p_cstr.to_bytes(), b"append", 1).is_some()
+                || checkforcmd(p_cstr.to_bytes(), b"change", 1).is_some()
+                || checkforcmd(p_cstr.to_bytes(), b"insert", 1).is_some()
             {
                 skip_until = Some(c".".to_owned());
-            } else {
-                p_cstr = tp_cstr;
             }
 
             let mut arg_cstr = crate::charset::skipwhite_at(

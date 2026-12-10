@@ -1925,7 +1925,7 @@ pub fn path_shorten_fname<'a>(full_path: Option<&'a [u8]>, dir_name: &[u8]) -> O
 
     let ic = opt_vars().p_fic.get();
 
-    if path_cmp(ic, dir_bytes, full_bytes, len).is_ne() {
+    if !full_bytes.starts_with(dir_bytes) && path_cmp(ic, dir_bytes, full_bytes, len).is_ne() {
         return None;
     }
 

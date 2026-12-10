@@ -5312,7 +5312,7 @@ fn open_cmdwin() -> i32 {
         beep_flush();
         return K_IGNORE;
     }
-    if !cmdline_state().cmdwin_buf.get().is_null() {
+    if cmdwin_in_curtab() {
         beep_flush();
         return K_IGNORE;
     }
@@ -5346,6 +5346,13 @@ fn open_cmdwin() -> i32 {
 /// @return true if `curbuf` is the cmdwin and we're not editing the command line.
 pub fn is_in_cmdwin() -> bool {
     bt_cmdwin(workspace_state().curbuf.get().opt()) && get_cmdline_type() == NUL as i32
+}
+
+pub fn cmdwin_in_curtab() -> bool {
+    let buf = cmdline_state().cmdwin_buf.get();
+    !buf.is_null()
+        && crate::globals::for_all_windows_in_tab_ptr(&curtab())
+            .any(|win| win.w_buffer.get() == buf)
 }
 
 /// Get script string.

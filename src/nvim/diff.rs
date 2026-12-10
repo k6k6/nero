@@ -3038,8 +3038,8 @@ pub fn diff_find_change(wp: &WinInfoInfo, lnum: Linenr, diffline: &mut Diffline)
         diff_find_change_inline_diff(dp_idx);
     }
     let ct = curtab();
-    ct.with_diffs_mut(|diffs| {
-        let Some(dp) = diffs.get_mut(dp_idx) else {
+    let added = ct.with_diffs(|diffs| {
+        let Some(dp) = diffs.get(dp_idx) else {
             return false;
         };
         let changes_len = dp.df_changes.len() as i32;
@@ -3079,7 +3079,19 @@ pub fn diff_find_change(wp: &WinInfoInfo, lnum: Linenr, diffline: &mut Diffline)
             }
         }
         added
-    })
+    });
+    if added {
+        let change = &diffline.changes[0];
+        if change.dc_start_lnum_off[u_idx] == off {
+            let leading_white = crate::memline::with_ml_buf_line(&wp.buf(), lnum, |line| {
+                line.len() - crate::charset::skipwhite_slice(line).len()
+            });
+            if change.dc_start[u_idx] > leading_white as i32 {
+                return false;
+            }
+        }
+    }
+    added
 }
 pub fn diff_infold(wp: &WinInfoInfo, tp: Option<crate::globals::TabpagePtr>, lnum: Linenr) -> bool {
     if !wp.w_onebuf_opt.wo_diff.get() {

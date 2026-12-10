@@ -671,15 +671,20 @@ fn ctx_dirs_restore(cs: &mut CtxSwitch) {
     }
     cs.cs_globaldir = None;
 
-    if cs.cs_apply_acd {
-        do_autochdir();
-    } else if let Some(ref cs_cwd) = cs.cs_cwd
+    let did_acd = cs.cs_apply_acd && do_autochdir();
+    if !did_acd
+        && let Some(ref cs_cwd) = cs.cs_cwd
         && ((cs.cs_flags & K_CTX_KEEP_DIRS) != 0
             || !CTX_STATE.with(|st| st.ctx_did_chdir.get())
             || ctx_in_entered_dir(cs))
     {
-        os_chdir(cs_cwd);
-        shorten_fnames(true);
+        // A :bcd round trip can leave names relative to the entered directory.
+        if cs.cs_entered_dir.is_some()
+            || os_dirname_cstr().is_none_or(|cwd| cwd.as_bytes() != cs_cwd.as_bytes())
+        {
+            os_chdir(cs_cwd);
+            shorten_fnames(true);
+        }
     }
     cs.cs_cwd = None;
     cs.cs_entered_dir = None;

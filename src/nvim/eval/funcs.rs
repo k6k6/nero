@@ -295,7 +295,8 @@ enum SomeMatchType {
 }
 
 pub struct GetListLineCookie {
-    li: crate::globals::CloneCell<crate::eval::typval::ListitemId>,
+    list: crate::eval::typval::ListId,
+    index: std::cell::Cell<i32>,
 }
 
 struct EvalFuncsState {
@@ -2003,13 +2004,11 @@ pub fn get_list_line(
     _indent: i32,
     _do_concat: bool,
 ) -> Option<std::ffi::CString> {
-    let item = p.li.get();
-    let item_ref = item.opt()?;
+    let item = tv_list_find(p.list.opt(), p.index.get())?;
     let mut buf = [0u8; NUMBUFLEN];
-    let item_tv = item_ref.tv();
+    let item_tv = item.tv().clone();
     let s = tv_get_string_buf_chk(&item_tv, &mut buf).map(std::ffi::CStr::to_owned);
-    drop(item_tv);
-    p.li.set(item_ref.li_next.get());
+    p.index.set(p.index.get() + 1);
     s
 }
 
@@ -2062,10 +2061,10 @@ pub fn execute_common(argvars: &mut [TypVal], rettv: &mut TypVal, arg_off: i32) 
         do_cmdline_cmd(tv_get_string(&argvars[off]).to_bytes());
     } else if let Some(list) = argvars[off].value.list_opt() {
         let list_id = argvars[off].value.list();
-        let first_li = list.lv_first.get();
         tv_list_ref(Some(list));
         let cookie = std::rc::Rc::new(GetListLineCookie {
-            li: crate::globals::CloneCell::new(first_li),
+            list: list_id.clone(),
+            index: std::cell::Cell::new(0),
         });
         do_cmdline(
             None,

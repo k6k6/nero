@@ -7588,7 +7588,7 @@ fn nv_q(cap: &mut Cmdarg) {
             K_FALSE
         });
     } else if cap.nchar == b':' as i32 || cap.nchar == b'/' as i32 || cap.nchar == b'?' as i32 {
-        if !cmdline_state().cmdwin_buf.get().is_null() {
+        if crate::ex_getln::cmdwin_in_curtab() {
             emsg(tr(E_CMDLINE_WINDOW_ALREADY_OPEN));
             return;
         }

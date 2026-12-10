@@ -1354,47 +1354,53 @@ pub fn ex_let_vars(
     }
     let l = l.unwrap();
 
-    let mut item = l.first_opt();
-    let mut rest_len = tv_list_len(Some(l)) as usize;
-    while arg.first() != Some(&b']') {
-        let cur = item.unwrap();
-        let next_arg = crate::charset::skipwhite_slice(&arg[1..]);
-        let mut cur_tv = cur.tv().clone();
-        let Some(after_one) =
-            ex_let_one(next_arg, &mut cur_tv, true, is_const != 0, Some(c",;]"), op)
-        else {
-            return false;
-        };
-        rest_len -= 1;
+    // Evaluating a target can change the source list.
+    let copy_l = crate::eval::typval::tv_list_copy(None, Some(l), false, 0).unwrap();
+    let result = (|| {
+        let mut item = copy_l.first_opt();
+        let mut rest_len = tv_list_len(Some(&copy_l)) as usize;
+        while arg.first() != Some(&b']') {
+            let Some(cur) = item else {
+                return false;
+            };
+            let next_arg = crate::charset::skipwhite_slice(&arg[1..]);
+            let mut cur_tv = cur.tv().clone();
+            let Some(after_one) =
+                ex_let_one(next_arg, &mut cur_tv, true, is_const != 0, Some(c",;]"), op)
+            else {
+                return false;
+            };
+            rest_len -= 1;
 
-        item = cur.next_opt();
-        arg = crate::charset::skipwhite_slice(after_one);
-        if arg.first() == Some(&b';') {
-            let rest_list = tv_list_alloc(rest_len as isize);
-            while let Some(rem) = item {
-                tv_list_append_tv(&rest_list, &rem.tv());
-                item = rem.next_opt();
-            }
+            item = cur.next_opt();
+            arg = crate::charset::skipwhite_slice(after_one);
+            if arg.first() == Some(&b';') {
+                let rest_list = tv_list_alloc(rest_len as isize);
+                while let Some(rem) = item {
+                    tv_list_append_tv(&rest_list, &rem.tv());
+                    item = rem.next_opt();
+                }
 
-            tv_list_ref(Some(&rest_list));
-            ltv.value = crate::eval::typval::TvValue::List(crate::eval::typval::ListId::NULL);
-            ltv.v_lock = VAR_UNLOCKED;
-            ltv.value = crate::eval::typval::TvValue::List(rest_list);
+                tv_list_ref(Some(&rest_list));
+                ltv.v_lock = VAR_UNLOCKED;
+                ltv.value = crate::eval::typval::TvValue::List(rest_list);
 
-            let semi_arg = crate::charset::skipwhite_slice(&arg[1..]);
-            let res = ex_let_one(semi_arg, &mut ltv, false, is_const != 0, Some(c"]"), op);
-            tv_clear(&mut ltv);
-            if res.is_none() {
+                let semi_arg = crate::charset::skipwhite_slice(&arg[1..]);
+                let res = ex_let_one(semi_arg, &mut ltv, false, is_const != 0, Some(c"]"), op);
+                tv_clear(&mut ltv);
+                if res.is_none() {
+                    return false;
+                }
+                break;
+            } else if !matches!(arg.first(), Some(&b',' | &b']')) {
+                internal_error(c"ex_let_vars()");
                 return false;
             }
-            break;
-        } else if !matches!(arg.first(), Some(&b',' | &b']')) {
-            internal_error(c"ex_let_vars()");
-            return false;
         }
-    }
-
-    true
+        true
+    })();
+    crate::eval::typval::tv_list_unref(Some(&copy_l));
+    result
 }
 
 /// Skip over assignable variable "var" or list of variables "[var, var]".
