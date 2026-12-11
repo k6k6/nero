@@ -1,5 +1,8 @@
 local version, suffix = assert(vim.env.PACKAGE_VERSION):match('^(%d+%.%d+%.%d+)(.*)$')
 assert(version)
+local api_prerelease = ({ ['true'] = true, ['false'] = false })[vim.env.API_PRERELEASE]
+assert(api_prerelease ~= nil, 'API_PRERELEASE must be true or false')
+assert(suffix ~= '' or not api_prerelease, 'a stable release cannot have a prerelease API')
 local major, minor, patch = version:match('^(%d+)%.(%d+)%.(%d+)$')
 local plugin = vim.version()
 assert(
@@ -16,7 +19,7 @@ local result = vim.system({ vim.v.progpath, '--api-info' }):wait()
 assert(result.code == 0)
 local api = vim.mpack.decode(result.stdout).version
 assert(api.major == plugin.major and api.minor == plugin.minor and api.patch == plugin.patch)
-assert(api.prerelease == (suffix ~= '') and api.api_prerelease == (suffix ~= '' and patch == '0'))
+assert(api.prerelease == (suffix ~= '') and api.api_prerelease == api_prerelease)
 assert(api.api_level == tonumber(vim.env.API_LEVEL) and api.api_compatible == 0)
 local expected = assert(vim.uv.fs_realpath(vim.env.PACKAGE_RUNTIME))
 assert(vim.uv.fs_realpath(vim.env.VIMRUNTIME) == expected, 'not using the packaged runtime')

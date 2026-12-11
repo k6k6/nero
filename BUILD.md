@@ -58,6 +58,9 @@ cargo xtask benchmark --release
 cargo xtask benchmark --nvim-bin /path/to/upstream/build/bin/nvim
 ```
 
+The functional suite needs `unzip` for the ZIP plugin tests. Windows CI installs
+it explicitly.
+
 ### Functional test sharding
 
 `TEST_SHARD=N/M` selects one of `M` disjoint partitions of the sorted functional test groups, using one-based shard numbers. For example, set `TEST_SHARD=1/3` and run `cargo xtask functionaltest --release`; repeat with `2/3` and `3/3` to cover the full suite. Without the variable, the command still runs every group.

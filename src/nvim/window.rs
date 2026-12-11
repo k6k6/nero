@@ -4699,7 +4699,9 @@ pub fn winframe_remove(
         );
     }
 
-    if frp_close.fr_prev.get() != altfr {
+    // If the altframe wasn't adjacent and left/above, or if it contains nested frames, resizing
+    // it may have changed window positions within the parent frame.  Recompute them.
+    if frp_close.fr_prev.get() != altfr || altfr_ref.fr_layout.get() != FR_LEAF {
         frame_comp_pos(&frp_close.parent(), &mut row, &mut col);
     }
 
@@ -4902,7 +4904,9 @@ pub fn winframe_restore(wp: &WinInfoInfo, dir: i32, unflat_altfr: &Frame) {
         );
     }
 
-    if frp.fr_prev.get() != unflat_altfr {
+    // Recompute window positions within the parent frame to restore them.  Positions were
+    // unchanged if the altframe was a single window adjacent and left/above.
+    if frp.fr_prev.get() != unflat_altfr || unflat_altfr.fr_layout.get() != FR_LEAF {
         let topleft = frame2win(&frp.parent());
         let mut row = topleft.w_winrow.get();
         let mut col = topleft.w_wincol.get();

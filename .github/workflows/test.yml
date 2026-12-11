@@ -424,6 +424,11 @@ jobs:
           }
           "$env:NPM_CONFIG_PREFIX\node_modules\.bin" >> $env:GITHUB_PATH
 
+          # For nvim.zip (runner images no longer ship it).
+          choco install unzip --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Command -CommandType Application unzip.exe
+
       - if: ${{ matrix.test == 'functionaltest' && matrix.shard == '1/3' }}
         name: unittest
         timeout-minutes: 10

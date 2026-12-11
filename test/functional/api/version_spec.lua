@@ -155,7 +155,7 @@ describe('api metadata', function()
           errstr = (
             errstr
             .. 'If api_level was bumped, '
-            .. "don't forget to use a -dev prerelease version in Cargo.toml."
+            .. "don't forget to set api_prerelease = true in Cargo.toml."
           )
         end
         error(errstr)
@@ -174,6 +174,11 @@ describe('api metadata', function()
     eq('ArrayOf(String)', funcs.nvim_list_runtime_paths.return_type)
     eq('ArrayOf(Integer, 2)', funcs.nvim_buf_get_mark.return_type)
     eq('ArrayOf(Array)', funcs.nvim_echo.parameters[1][1])
+  end)
+
+  it('reports API prerelease only before the level is frozen', function()
+    local path = ('test/functional/fixtures/api_level_%d.mpack'):format(api_level)
+    eq(read_mpack_file(path) == nil, api_info.version.api_prerelease)
   end)
 
   it('function parameters', function()
@@ -214,8 +219,8 @@ describe('api metadata', function()
             if not api_info.version.api_prerelease then
               errstr = (
                 errstr
-                .. ' Also bump api_level and use a '
-                .. '-dev prerelease version in Cargo.toml.'
+                .. ' Also bump api_level and set '
+                .. 'api_prerelease = true in Cargo.toml.'
               )
             end
             error(errstr)
@@ -231,8 +236,8 @@ describe('api metadata', function()
             'function '
               .. f.name
               .. ' has since value > api_level. '
-              .. 'Bump api_level and use a '
-              .. '-dev prerelease version in Cargo.toml.'
+              .. 'Bump api_level and set '
+              .. 'api_prerelease = true in Cargo.toml.'
           )
         end
       end
@@ -323,8 +328,8 @@ describe('api metadata', function()
           if not api_info.version.api_prerelease then
             errstr = (
               errstr
-              .. ' Also bump api_level and use a '
-              .. '-dev prerelease version in Cargo.toml.'
+              .. ' Also bump api_level and set '
+              .. 'api_prerelease = true in Cargo.toml.'
             )
           end
           error(errstr)
@@ -337,8 +342,8 @@ describe('api metadata', function()
             'UI event '
               .. e.name
               .. ' has since value > api_level. '
-              .. 'Bump api_level and use a '
-              .. '-dev prerelease version in Cargo.toml.'
+              .. 'Bump api_level and set '
+              .. 'api_prerelease = true in Cargo.toml.'
           )
         end
       end

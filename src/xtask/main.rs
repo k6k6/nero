@@ -85,6 +85,28 @@ fn run_status(cmd: &mut Command, desc: &str) {
     }
 }
 
+/// Returns the version a packaged binary reports, such as `v0.14.0-dev-12+gabcdef`.
+fn packaged_version(exe: &Path) -> String {
+    let output = Command::new(exe)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to execute {} --version: {e}", exe.display()));
+    assert!(
+        output.status.success(),
+        "{} --version failed: {}",
+        exe.display(),
+        output.status
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(concat!(branding::display_name!(), " ")))
+        .filter(|version| version.starts_with('v'))
+        .unwrap_or_else(|| panic!("unexpected {} --version output: {stdout:?}", exe.display()))
+        .to_string()
+}
+
 fn build_cargo_bins(root: &Path, release: bool, prefer_lua: bool, ghostty_vt: bool) -> PathBuf {
     let deps_prefix = default_deps_prefix(root);
     deps_build::ensure_deps(root, &deps_prefix, prefer_lua, false);
@@ -1729,25 +1751,12 @@ fn main() -> ExitCode {
                     if msi_path.exists() {
                         let _ = fs::remove_file(&msi_path);
                     }
-                    let ver = Command::new(
-                        stage_root
+                    let version = packaged_version(
+                        &stage_root
                             .join("bin")
                             .join(concat!(branding::executable_name!(), ".exe")),
-                    )
-                    .arg("--version")
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        let s = String::from_utf8_lossy(&o.stdout);
-                        let first = s
-                            .lines()
-                            .next()?
-                            .trim_start_matches(concat!(branding::display_name!(), " v"))
-                            .trim_start_matches("NERO v")
-                            .trim_start_matches("NVIM v");
-                        Some(first.split('-').next()?.to_string())
-                    })
-                    .unwrap_or_else(|| "0.13.0".to_string());
+                    );
+                    let ver = &version[1..version.find('-').unwrap_or(version.len())];
                     let arch_attr = if cfg!(target_arch = "aarch64") {
                         "arm64"
                     } else {
@@ -1869,21 +1878,7 @@ fn main() -> ExitCode {
                     if appimage_out.exists() {
                         let _ = fs::remove_file(&appimage_out);
                     }
-                    let ver_out = Command::new(stage_root.join("bin").join(EXECUTABLE_NAME))
-                        .arg("--version")
-                        .output()
-                        .ok()
-                        .map(|o| {
-                            String::from_utf8_lossy(&o.stdout)
-                                .lines()
-                                .next()
-                                .unwrap_or("v0.13.0-dev")
-                                .trim_start_matches(concat!(branding::display_name!(), " "))
-                                .trim_start_matches("NERO ")
-                                .trim_start_matches("NVIM ")
-                                .to_string()
-                        })
-                        .unwrap_or_else(|| "v0.13.0-dev".to_string());
+                    let ver_out = packaged_version(&stage_root.join("bin").join(EXECUTABLE_NAME));
 
                     let mut ld_cmd = Command::new(&linuxdeploy);
                     ld_cmd

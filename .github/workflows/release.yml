@@ -24,6 +24,7 @@ jobs:
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       api_level: ${{ steps.metadata.outputs.api_level }}
+      api_prerelease: ${{ steps.metadata.outputs.api_prerelease }}
       commit: ${{ steps.metadata.outputs.commit }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -37,14 +38,15 @@ jobs:
         run: |
           version=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[] | select(.name == "nero") | .version')
           api_level=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[] | select(.name == "nero") | .metadata.nvim.api_level')
+          api_prerelease=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[] | select(.name == "nero") | .metadata.nvim.api_prerelease | if type == "boolean" then tostring else error("api_prerelease must be a boolean") end')
           if [[ $GITHUB_EVENT_NAME == push ]]; then
-            [[ $GITHUB_REF_NAME == "v$version" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ $GITHUB_REF_NAME == "v$version" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $api_prerelease == false ]]
             [[ $(git rev-parse "$GITHUB_REF^{commit}") == "$(git rev-parse HEAD)" ]]
             git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
           elif [[ $NIGHTLY == true ]]; then
             [[ $GITHUB_REF == "refs/heads/$DEFAULT_BRANCH" ]]
           fi
-          printf 'version=%s\napi_level=%s\ncommit=%s\n' "$version" "$api_level" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\napi_level=%s\napi_prerelease=%s\ncommit=%s\n' "$version" "$api_level" "$api_prerelease" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: setup
@@ -64,6 +66,7 @@ jobs:
       PACKAGE_ARCH: ${{ matrix.arch }}
       PACKAGE_VERSION: ${{ needs.setup.outputs.version }}
       API_LEVEL: ${{ needs.setup.outputs.api_level }}
+      API_PRERELEASE: ${{ needs.setup.outputs.api_prerelease }}
       APPIMAGE_TAG: ${{ inputs.publish_nightly && 'nightly' || 'latest' }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
@@ -157,13 +160,13 @@ jobs:
           sha256sum --strict -c SHA256SUMS
           files=(nero-* SHA256SUMS)
           if [[ $GITHUB_EVENT_NAME == push ]]; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "Nero $GITHUB_REF_NAME" --notes-file notes.md "${files[@]}"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "Nero ${GITHUB_REF_NAME#v}" --notes-file notes.md "${files[@]}"
             alias=stable
             title='Nero release build'
             flags=(--latest=false)
           else
             alias=nightly
-            title='Nero development (prerelease) build'
+            title='Nero nightly'
             flags=(--prerelease --latest=false)
           fi
           # Only replace the moving alias, and only after the canonical release succeeded.

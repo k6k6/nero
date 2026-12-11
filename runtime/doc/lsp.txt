@@ -853,7 +853,7 @@ LspRequest                                                        *LspRequest*
 
     It triggers when the initial request is sent ({type} == `pending`) and
     when the LSP server responds ({type} == `complete`). If a cancellation
-    is requested using `client.cancel_request(request_id)`, then this event
+    is requested using `client:cancel_request(request_id)`, then this event
     will trigger with {type} == `cancel`.
 
     The |event-data| (type: `vim.event.lsprequest.data`) has the client ID,

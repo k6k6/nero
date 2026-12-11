@@ -3869,32 +3869,34 @@ const fn make_cstr_buf_or<const N: usize>(opt: Option<&str>, fallback: &str) -> 
     make_cstr_buf(Some(s))
 }
 
+const fn flag_enabled(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0] != b'0'
+        && !matches!(s.as_bytes(), b"false" | b"FALSE" | b"off" | b"OFF")
+}
+
 const fn env_flag_enabled(opt: Option<&str>, default: bool) -> bool {
     match opt {
-        Some(s) => {
-            !s.is_empty()
-                && s.as_bytes()[0] != b'0'
-                && !matches!(s.as_bytes(), b"false" | b"FALSE" | b"off" | b"OFF")
-        }
+        Some(s) => flag_enabled(s),
         None => default,
     }
 }
 
-const fn parse_version_int(opt: Option<&str>, fallback: i32) -> i32 {
-    let Some(s) = opt else {
-        return fallback;
-    };
+/// Parses build-time version metadata; a malformed value fails compilation.
+const fn parse_version_int(s: &str) -> i32 {
     let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return fallback;
-    }
+    assert!(
+        !bytes.is_empty(),
+        "version metadata must be a decimal integer"
+    );
     let mut val: i32 = 0;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b < b'0' || b > b'9' {
-            return fallback;
-        }
+        assert!(
+            b.is_ascii_digit(),
+            "version metadata must be a decimal integer"
+        );
         val = val * 10 + (b - b'0') as i32;
         i += 1;
     }
@@ -3908,24 +3910,16 @@ static DEFAULT_VIM_DIR_BUF: [u8; 4096] = make_cstr_buf(option_env!("NVIM_DEFAULT
 static DEFAULT_VIMRUNTIME_DIR_BUF: [u8; 4096] =
     make_cstr_buf(option_env!("NVIM_DEFAULT_VIMRUNTIME_DIR"));
 static DEFAULT_LIB_DIR_BUF: [u8; 4096] = make_cstr_buf(option_env!("NVIM_DEFAULT_LIB_DIR"));
-static LONG_VERSION_BUF: [u8; 256] = make_cstr_buf_or(
-    option_env!("NVIM_VERSION_LONG"),
-    concat!(crate::branding::display_name!(), " v0.13.0-dev"),
-);
+static LONG_VERSION_BUF: [u8; 256] = make_cstr_buf(Some(env!("NVIM_VERSION_LONG")));
 static VERSION_BUILD_BUF: [u8; 256] = make_cstr_buf(option_env!("NVIM_VERSION_BUILD"));
 
-pub static NVIM_VERSION_MAJOR_CONST: i32 = parse_version_int(option_env!("NVIM_VERSION_MAJOR"), 0);
-pub static NVIM_VERSION_MINOR_CONST: i32 = parse_version_int(option_env!("NVIM_VERSION_MINOR"), 13);
-pub static NVIM_VERSION_PATCH_CONST: i32 = parse_version_int(option_env!("NVIM_VERSION_PATCH"), 0);
-pub const NVIM_VERSION_PRERELEASE_CONST: bool = match option_env!("NVIM_VERSION_PRERELEASE") {
-    Some(s) => !s.is_empty(),
-    None => true,
-};
-pub const NVIM_API_LEVEL_CONST: i32 = parse_version_int(option_env!("NVIM_API_LEVEL"), 15);
-pub const NVIM_API_LEVEL_COMPAT_CONST: i32 =
-    parse_version_int(option_env!("NVIM_API_LEVEL_COMPAT"), 0);
-pub const NVIM_API_PRERELEASE_CONST: bool =
-    env_flag_enabled(option_env!("NVIM_API_PRERELEASE"), true);
+pub static NVIM_VERSION_MAJOR_CONST: i32 = parse_version_int(env!("NVIM_VERSION_MAJOR"));
+pub static NVIM_VERSION_MINOR_CONST: i32 = parse_version_int(env!("NVIM_VERSION_MINOR"));
+pub static NVIM_VERSION_PATCH_CONST: i32 = parse_version_int(env!("NVIM_VERSION_PATCH"));
+pub const NVIM_VERSION_PRERELEASE_CONST: bool = !env!("NVIM_VERSION_PRERELEASE").is_empty();
+pub const NVIM_API_LEVEL_CONST: i32 = parse_version_int(env!("NVIM_API_LEVEL"));
+pub const NVIM_API_LEVEL_COMPAT_CONST: i32 = parse_version_int(env!("NVIM_API_LEVEL_COMPAT"));
+pub const NVIM_API_PRERELEASE_CONST: bool = flag_enabled(env!("NVIM_API_PRERELEASE"));
 
 #[inline]
 pub const fn version_buildtype() -> &'static CStr {
@@ -4464,9 +4458,21 @@ mod tests {
         assert!(!has_vim_patch(99999, 801));
         assert!(!has_vim_patch(1, 999));
         assert!(has_nvim_version(b"0.10.0"));
-        assert!(has_nvim_version(b"0.13.0"));
-        assert!(!has_nvim_version(b"0.14.0"));
-        assert!(!has_nvim_version(b"1.0.0"));
+        let (major, minor, patch) = (
+            NVIM_VERSION_MAJOR_CONST,
+            NVIM_VERSION_MINOR_CONST,
+            NVIM_VERSION_PATCH_CONST,
+        );
+        assert!(has_nvim_version(
+            format!("{major}.{minor}.{patch}").as_bytes()
+        ));
+        assert!(!has_nvim_version(
+            format!("{major}.{minor}.{}", patch + 1).as_bytes()
+        ));
+        assert!(!has_nvim_version(
+            format!("{major}.{}.0", minor + 1).as_bytes()
+        ));
+        assert!(!has_nvim_version(format!("{}.0.0", major + 1).as_bytes()));
         assert!(!has_nvim_version(b"invalid"));
     }
 }
