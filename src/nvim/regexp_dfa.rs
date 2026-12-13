@@ -221,8 +221,7 @@ struct DState {
 struct Dfa {
     /// The first state of the pattern.
     start: usize,
-    /// A character every match starts with, or NUL.
-    regstart: i32,
+    regstart: Option<RegStart>,
     /// Whether the NFA engine gives up on long matches: the automatic engine does.
     gives_up: bool,
     readers: Vec<Reader>,
@@ -494,8 +493,15 @@ impl Dfa {
             if s < ANCHORED {
                 // No threads: like the NFA engine, skip to a character the match can start
                 // with.
-                if self.regstart != NUL as i32 {
-                    let Some(off) = find_regstart(&text[p..], self.regstart, reg_ic) else {
+                if let Some(start) = self.regstart.and_then(|start| start.for_case(reg_ic)) {
+                    let next = start.find(&text[p..], reg_ic);
+                    if self.gives_up && matches!(start, RegStart::AsciiPair(_)) {
+                        steps += next.unwrap_or(len - p);
+                        if steps >= NFA_STEPS {
+                            return Err(Stop::Text);
+                        }
+                    }
+                    let Some(off) = next else {
                         break;
                     };
                     if off > 0 {

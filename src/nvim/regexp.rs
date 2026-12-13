@@ -576,13 +576,75 @@ impl Default for NfaState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RegStart {
+    Char(i32),
+    AsciiPair([u8; 2]),
+}
+
+impl RegStart {
+    fn union(self, other: Self) -> Option<Self> {
+        if self == other {
+            return Some(self);
+        }
+        match (self, other) {
+            (Self::Char(a), Self::Char(b))
+                if (1..=0x7f).contains(&a) && (1..=0x7f).contains(&b) =>
+            {
+                Some(Self::AsciiPair([a.min(b) as u8, a.max(b) as u8]))
+            }
+            (Self::AsciiPair(pair), Self::Char(c)) | (Self::Char(c), Self::AsciiPair(pair))
+                if pair.iter().any(|&b| i32::from(b) == c) =>
+            {
+                Some(Self::AsciiPair(pair))
+            }
+            _ => None,
+        }
+    }
+
+    fn for_case(self, reg_ic: bool) -> Option<Self> {
+        match self {
+            Self::AsciiPair(_) if reg_ic => None,
+            _ => Some(self),
+        }
+    }
+
+    fn find(self, mut text: &[u8], reg_ic: bool) -> Option<usize> {
+        match self {
+            Self::Char(c) => find_regstart(text, c, reg_ic),
+            Self::AsciiPair([a, b]) => {
+                let len = text.len();
+                loop {
+                    let at = crate::strings::find_pair_or_non_ascii(a, b, text)?;
+                    // Let the engine handle non-ASCII text, including malformed sequences.
+                    if !text[at].is_ascii() {
+                        return Some(len - text.len() + at);
+                    }
+                    let next = crate::mbyte::ceil_cluster_boundary(text, at);
+                    if next == at {
+                        return Some(len - text.len() + at);
+                    }
+                    text = &text[next..];
+                }
+            }
+        }
+    }
+
+    fn matches(self, c: i32, reg_ic: bool) -> bool {
+        match self {
+            Self::Char(start) => c == start || (reg_ic && utf_fold(c) == utf_fold(start)),
+            Self::AsciiPair(pair) => pair.iter().any(|&b| i32::from(b) == c),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct NfaRegprog {
     pub regflags: u32,
     pub re_engine: u32,
     pub start: Option<usize>,
     pub reganch: bool,
-    pub regstart: i32,
+    pub regstart: Option<RegStart>,
     pub match_text: Option<std::ffi::CString>,
     pub has_zend: bool,
     pub has_backref: bool,
@@ -4014,8 +4076,8 @@ fn dfa_regmatch(rmp: &mut Regmatch, line: &[u8], col: Colnr) -> Option<i32> {
         if nfa.reganch && col > 0 {
             return Some(0);
         }
-        if nfa.regstart != NUL as i32 {
-            match find_regstart(&line[col..], nfa.regstart, reg_ic) {
+        if let Some(start) = nfa.initial_start_hint(reg_ic) {
+            match start.find(&line[col..], reg_ic) {
                 Some(off) => col += off,
                 None => return Some(0),
             }
@@ -4121,6 +4183,7 @@ fn exec_regmmatch_multi(
             let prog = rmp.regprog.opt().unwrap();
             let eng = prog.0.engine.borrow();
             if let RegProgEngine::Nfa(nfa) = &*eng {
+                let reg_ic = nfa_reg_ic(nfa.regflags, rmp.rmm_ic);
                 if nfa.reganch && col > 0 {
                     Some(None)
                 } else if !prog.0.dfa.is_off()
@@ -4128,21 +4191,20 @@ fn exec_regmmatch_multi(
                         dfa_lines(prog, nfa, rmp, buf, lnum, col, tm, timed_out.as_deref_mut())
                 {
                     Some(found)
-                } else if nfa.regstart != NUL as i32 {
-                    let reg_ic = nfa_reg_ic(nfa.regflags, rmp.rmm_ic);
+                } else if let Some(start) = nfa.initial_start_hint(reg_ic) {
                     let reg_icombine = (nfa.regflags & RF_ICOMBINE) != 0;
                     let pre = crate::memline::with_ml_buf_line(buf, lnum, |line_bytes| {
                         let start_off = (col as usize).min(line_bytes.len());
-                        let off = find_regstart(&line_bytes[start_off..], nfa.regstart, reg_ic)?;
+                        let off = start.find(&line_bytes[start_off..], reg_ic)?;
                         let mut mcol = col + off as Colnr;
-                        if let Some(ref mt) = nfa.match_text
+                        if let (RegStart::Char(c), Some(mt)) = (start, nfa.match_text.as_ref())
                             && !mt.as_bytes().is_empty()
                             && !reg_icombine
                         {
                             let end_col = find_match_text_in_bytes(
                                 line_bytes,
                                 &mut mcol,
-                                nfa.regstart,
+                                c,
                                 mt.as_bytes(),
                                 reg_ic,
                             );
@@ -4230,8 +4292,8 @@ fn dfa_lines(
         return None;
     }
     let mut start = usize::try_from(col).ok().filter(|&c| c <= text.len())?;
-    if nfa.regstart != NUL as i32 {
-        match find_regstart(&text[start..], nfa.regstart, reg_ic) {
+    if let Some(hint) = nfa.initial_start_hint(reg_ic) {
+        match hint.find(&text[start..], reg_ic) {
             Some(off) => start += off,
             None => return Some(None),
         }
@@ -4515,6 +4577,94 @@ impl RegexpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nfa_start_hints_cover_every_required_alternative() {
+        let _editor = crate::main_init::test_editor();
+        for (pattern, expected) in [
+            (
+                br"\({\)\|\(}\)".as_slice(),
+                Some(RegStart::AsciiPair(*b"{}")),
+            ),
+            (br"abc\|bcd\|abe", Some(RegStart::AsciiPair(*b"ab"))),
+            (br"abc\|abd", Some(RegStart::Char(i32::from(b'a')))),
+            (br"\(a\)\|\(b\)\|\(c\)", None),
+            (br"\(a\)\|\(\)", None),
+            (br"a*", None),
+            (br"a\@=b", None),
+        ] {
+            let prog = nfa::nfa_regcomp(pattern, RE_MAGIC).unwrap();
+            assert_eq!(prog.regstart, expected, "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn nfa_start_hints_preserve_unfiltered_matches() {
+        let _editor = crate::main_init::test_editor();
+        let env = MatchEnv::new(curbuf().b_chartab.get());
+        for pattern in [
+            br"\({\)\|\(}\)".as_slice(),
+            br"\Z\({\)\|\(}\)",
+            br"\(ax\)\|\(a\)\|\(b\)",
+            br"\(k\)\|\(s\)",
+            br"\(\%d10\)\|\(}\)",
+            br"\<a\|\<b",
+        ] {
+            let prog = nfa::nfa_regcomp(pattern, RE_MAGIC).unwrap();
+            let mut unfiltered = prog.clone();
+            unfiltered.regstart = None;
+            for line in [
+                b"ordinary text {value}".as_slice(),
+                b"ordinary text without a pair",
+                b"a\xcc\x81{",
+                b"{\xcc\x81}",
+                b"a\xe2\x80\x8d{",
+                b"prefix \xc1\xbb",
+                b"prefix \xff}",
+                b"prefix \xe2\x84\xaa",
+                b"xxK",
+                b"xxabb",
+                b"xa -------- b",
+                b"---{",
+                b"\r\n}",
+            ] {
+                for reg_ic in [false, true] {
+                    for maxcol in [0, 3, 10] {
+                        assert_eq!(
+                            nfa::nfa_match_line_slice(&prog, line, 0, reg_ic, maxcol, &env)
+                                .unwrap(),
+                            nfa::nfa_match_line_slice(&unfiltered, line, 0, reg_ic, maxcol, &env)
+                                .unwrap(),
+                            "{pattern:?} {line:?} ignorecase={reg_ic} maxcol={maxcol}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nfa_start_hints_preserve_automatic_fallback() {
+        let _editor = crate::main_init::test_editor();
+        let env = MatchEnv::new(curbuf().b_chartab.get());
+        let mut prog = nfa::nfa_regcomp(br"\({\)\|\(}\)", RE_MAGIC).unwrap();
+        for engine in [AUTOMATIC_ENGINE, NFA_ENGINE] {
+            prog.re_engine = engine as u32;
+            let mut unfiltered = prog.clone();
+            unfiltered.regstart = None;
+            for count in [99995, 99998, 100005] {
+                for suffix in [b"".as_slice(), b"{", b"\xc1\xbb", b"{\xcc\x81}"] {
+                    let mut line = vec![b'-'; count];
+                    line.extend_from_slice(suffix);
+                    assert_eq!(
+                        nfa::nfa_match_line_slice(&prog, &line, 0, false, 0, &env),
+                        nfa::nfa_match_line_slice(&unfiltered, &line, 0, false, 0, &env),
+                        "engine={engine} count={count} suffix={suffix:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn regstart_preserves_flag_parity_far_from_ascii() {

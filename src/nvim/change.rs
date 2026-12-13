@@ -68,7 +68,7 @@ use std::ptr;
 use crate::arglist::ML_EMPTY;
 use crate::eval::typval::K_CALLBACK_NONE_CONST;
 use crate::ex_docmd::{CMOD_KEEPJUMPS, CMOD_LOCKMARKS};
-use crate::regexp::{GRAPHEME_STATE_INIT, MAXCOL};
+use crate::regexp::GRAPHEME_STATE_INIT;
 
 pub const OPENLINE_DELSPACES: i32 = 0x01;
 pub const OPENLINE_DO_COM: i32 = 0x02;
@@ -944,7 +944,7 @@ pub fn open_line(
     let mut retval = false;
     let mut extra_len: i32 = 0;
     let mut lead_len: i32;
-    let mut comment_start: i32 = 0;
+    let mut comment_start = None;
     let mut lead_flags: Option<crate::option_vars::RcCStr> = None;
     let mut leader_idx: usize = 0;
     let mut allocated_vec: Vec<u8> = Vec::new();
@@ -1162,15 +1162,15 @@ pub fn open_line(
             && (!has_format_option(K_FO_NO_OPEN_COMS) || (flags & OPENLINE_FORMAT) != 0)
         {
             comment_start = check_linecomment(saved_line_bytes);
-            if comment_start != MAXCOL {
+            if let Some(col) = comment_start {
                 lead_len = get_leader_len(
-                    &saved_line_bytes[(comment_start as usize).min(saved_line_bytes.len())..],
+                    &saved_line_bytes[(col as usize).min(saved_line_bytes.len())..],
                     Some(&mut lead_flags),
                     false,
                     true,
                 );
                 if lead_len != 0 {
-                    lead_len += comment_start;
+                    lead_len += col;
                     if let Some(ref mut p) = did_do_comment {
                         **p = true;
                     }
@@ -1338,9 +1338,11 @@ pub fn open_line(
             allocated_vec[..lead_len as usize]
                 .copy_from_slice(&saved_line_vec[..lead_len as usize]);
             allocated_vec[lead_len as usize] = 0;
-            for b in &mut allocated_vec[..comment_start as usize] {
-                if !ascii_iswhite(*b) {
-                    *b = b' ';
+            if let Some(col) = comment_start {
+                for b in &mut allocated_vec[..col as usize] {
+                    if !ascii_iswhite(*b) {
+                        *b = b' ';
+                    }
                 }
             }
             leader_idx = 0;

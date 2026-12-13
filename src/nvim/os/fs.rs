@@ -1040,22 +1040,22 @@ mod win_iconv {
 
         #[inline(always)]
         fn decode_char(&mut self, _: Option<char>, src: &[u8]) -> StepResult {
-            match std::str::from_utf8(&src[..src.len().min(4)]) {
+            if src[0].is_ascii() {
+                return StepResult::Char(char::from(src[0]), 1);
+            }
+            let width = match src[0] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return StepResult::Invalid,
+            };
+            match std::str::from_utf8(&src[..src.len().min(width)]) {
                 Ok(s) => {
                     let ch = s.chars().next().unwrap();
-                    StepResult::Char(ch, ch.len_utf8())
+                    StepResult::Char(ch, width)
                 }
-                Err(e) => {
-                    if e.valid_up_to() > 0 {
-                        let s = std::str::from_utf8(&src[..e.valid_up_to()]).unwrap_or("");
-                        let ch = s.chars().next().unwrap();
-                        StepResult::Char(ch, ch.len_utf8())
-                    } else if e.error_len().is_none() {
-                        StepResult::Incomplete
-                    } else {
-                        StepResult::Invalid
-                    }
-                }
+                Err(e) if e.error_len().is_none() => StepResult::Incomplete,
+                Err(_) => StepResult::Invalid,
             }
         }
     }
@@ -1801,6 +1801,57 @@ mod win_iconv {
             assert_eq!(unmapped, (usize::MAX, EILSEQ, 0));
             assert_eq!(invalid, (usize::MAX, EILSEQ, 0));
             assert_eq!(incomplete, (usize::MAX, EINVAL, 0));
+        }
+
+        #[test]
+        fn preserves_utf8_progress_after_an_ascii_prefix() {
+            let cd = open(c"CP1252", c"UTF-8");
+            assert_ne!(cd, -1);
+            let no_room = step(cd, b"A\xc3\xa9", 0);
+            let ascii = step(cd, b"A\xc3\xa9", 1);
+            let retry = step(cd, b"\xc3\xa9", 1);
+            let incomplete = step(cd, b"A\xe2\x82", 1);
+            let invalid = step(cd, b"A\xff", 1);
+            close(cd);
+            assert_eq!(no_room, (usize::MAX, E2BIG, 0, vec![]));
+            assert_eq!(ascii, (usize::MAX, E2BIG, 1, b"A".to_vec()));
+            assert_eq!(retry, (0, 0, 2, vec![0xe9]));
+            assert_eq!(incomplete, (usize::MAX, EINVAL, 1, b"A".to_vec()));
+            assert_eq!(invalid, (usize::MAX, EILSEQ, 1, b"A".to_vec()));
+        }
+
+        #[test]
+        fn validates_utf8_scalar_boundaries_and_incomplete_prefixes() {
+            let cd = open(c"UTF-32LE", c"UTF-8");
+            assert_ne!(cd, -1);
+            let valid = [
+                ("\u{e9}", [0xe9, 0, 0, 0]),
+                ("\u{20ac}", [0xac, 0x20, 0, 0]),
+                ("\u{1f642}", [0x42, 0xf6, 1, 0]),
+            ]
+            .map(|(text, expected)| {
+                let mut bytes = text.as_bytes().to_vec();
+                bytes.push(0xff);
+                (text.len(), expected, step(cd, &bytes, 4))
+            });
+            let errors = [
+                (&b"\xc2"[..], EINVAL),
+                (b"\xe0\xa0", EINVAL),
+                (b"\xf0\x90\x80", EINVAL),
+                (b"\xc0\xaf", EILSEQ),
+                (b"\xe0\x80", EILSEQ),
+                (b"\xed\xa0", EILSEQ),
+                (b"\xf4\x90", EILSEQ),
+                (b"\xf5", EILSEQ),
+            ]
+            .map(|(bytes, error)| (error, step(cd, bytes, 4)));
+            close(cd);
+            for (consumed, expected, result) in valid {
+                assert_eq!(result, (usize::MAX, EILSEQ, consumed, expected.to_vec()));
+            }
+            for (error, result) in errors {
+                assert_eq!(result, (usize::MAX, error, 0, vec![]));
+            }
         }
 
         #[test]

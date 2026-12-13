@@ -1262,7 +1262,7 @@ pub fn parse_bordertext(
             *width = mb_string2cells(text_cstr.as_bytes());
             chunks.clear();
             chunks.push(VirtTextChunk {
-                text: Some(crate::option_vars::RcCStr::from_cstring(text_cstr)),
+                text: Some(text_cstr.into()),
                 hl_id: -1,
             });
         }

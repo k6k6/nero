@@ -2,12 +2,10 @@
 #![forbid(unsafe_code)]
 
 use crate::api::extmark::{ns_in_win, virt_text_to_array};
-use crate::api::private::helpers::{
-    array_obj, boolean_obj, cstr_as_obj, integer_obj, put_c, string_obj,
-};
+use crate::api::private::helpers::{array_obj, boolean_obj, cstr_as_obj, integer_obj, string_obj};
 use crate::api::private::validate::Array;
 use crate::api::private::validate::NvimString;
-use crate::api::private::validate::{Dict, Object};
+use crate::api::private::validate::{DictBuilder, Object};
 use crate::api::ui::MAX_SCHAR_SIZE;
 use crate::buffer::{FileBuf, buf_meta_total};
 use crate::change::changed_lines_invalidate_buf;
@@ -22,7 +20,7 @@ use crate::grid::{
     schar_high,
 };
 use crate::highlight::{hl_add_url, hl_combine_attr};
-use crate::highlight_group::{syn_id2attr, syn_id2name};
+use crate::highlight_group::{syn_id2attr, syn_id2name_string};
 use crate::indent::tabstop_padding;
 use crate::marktree::{
     DECOR_HIGHLIGHT_INLINE_INIT, DecorHighlightInline, DecorInlineData, K_MTMETA_CONCEAL,
@@ -324,7 +322,7 @@ impl DecorInline {
 
 #[derive(Clone)]
 pub struct VirtTextChunk {
-    pub text: Option<crate::option_vars::RcCStr>,
+    pub text: Option<std::rc::Rc<CStr>>,
     pub hl_id: i32,
 }
 
@@ -1878,19 +1876,19 @@ pub fn decor_virt_lines(
     n_virt_lines
 }
 
-pub fn decor_to_dict_legacy(dict: &mut Dict, decor: DecorInline, hl_name: bool) {
+pub fn decor_to_dict_legacy(dict: &mut DictBuilder<'_>, decor: DecorInline, hl_name: bool) {
     let mut sh_hl = DECOR_SIGN_HIGHLIGHT_INIT;
     let mut sh_sign = DECOR_SIGN_HIGHLIGHT_INIT;
-    let mut virt_text: Option<DecorVirtText> = None;
-    let mut virt_lines: Option<DecorVirtText> = None;
+    let mut virt_text = None;
+    let mut virt_lines = None;
     let mut priority: i32 = -1;
 
     if decor.is_ext() {
-        for_each_virt_text(decor.data.ext().vt, |_, vt| {
+        for_each_virt_text(decor.data.ext().vt, |id, vt| {
             if (vt.flags & K_VTIS_LINES) != 0 {
-                virt_lines = Some(vt.clone());
+                virt_lines = Some(id);
             } else {
-                virt_text = Some(vt.clone());
+                virt_text = Some(id);
             }
         });
 
@@ -1913,121 +1911,118 @@ pub fn decor_to_dict_legacy(dict: &mut Dict, decor: DecorInline, hl_name: bool) 
     }
 
     if sh_hl.hl_id != 0 {
-        put_c(dict, c"hl_group", hl_group_name(sh_hl.hl_id, hl_name));
-        put_c(
-            dict,
-            c"hl_eol",
-            boolean_obj((sh_hl.flags & K_SHHL_EOL) != 0),
-        );
+        dict.push_static(c"hl_group", hl_group_name(sh_hl.hl_id, hl_name));
+        dict.push_static(c"hl_eol", boolean_obj((sh_hl.flags & K_SHHL_EOL) != 0));
         priority = i32::from(sh_hl.priority);
     }
 
     if (sh_hl.flags & K_SHCONCEAL_OFF) != 0 {
-        put_c(dict, c"conceal", boolean_obj(false));
+        dict.push_static(c"conceal", boolean_obj(false));
     } else if (sh_hl.flags & K_SHCONCEAL) != 0 {
         let mut buf = [0u8; MAX_SCHAR_SIZE];
         let len = schar_get_bytes(&mut buf, sh_hl.text[0]);
-        put_c(
-            dict,
-            c"conceal",
-            string_obj(NvimString::from_bytes(&buf[..len])),
-        );
+        dict.push_static(c"conceal", string_obj(NvimString::from_bytes(&buf[..len])));
     }
 
     if (sh_hl.flags & K_SHCONCEAL_LINES) != 0 {
-        put_c(dict, c"conceal_lines", cstr_as_obj(Some(c"")));
+        dict.push_static(c"conceal_lines", cstr_as_obj(Some(c"")));
     }
 
     if (sh_hl.flags & K_SHSPELL_ON) != 0 {
-        put_c(dict, c"spell", boolean_obj(true));
+        dict.push_static(c"spell", boolean_obj(true));
     } else if (sh_hl.flags & K_SHSPELL_OFF) != 0 {
-        put_c(dict, c"spell", boolean_obj(false));
+        dict.push_static(c"spell", boolean_obj(false));
     }
 
     if (sh_hl.flags & K_SHUIWATCHED) != 0 {
-        put_c(dict, c"ui_watched", boolean_obj(true));
+        dict.push_static(c"ui_watched", boolean_obj(true));
     }
 
     if let Some(ref url) = sh_hl.url {
-        put_c(dict, c"url", cstr_as_obj(Some(url.as_c_str())));
+        dict.push_static(c"url", cstr_as_obj(Some(url.as_c_str())));
     }
 
-    if let Some(virt_text) = virt_text {
-        if virt_text.hl_mode != 0 {
-            let mode_str = HL_MODE_STR[virt_text.hl_mode as usize];
-            put_c(dict, c"hl_mode", cstr_as_obj(Some(mode_str)));
-        }
+    if let Some(id) = virt_text {
+        let text_priority = VIRT_ITEMS.with(|cell| {
+            let items = cell.borrow();
+            let virt_text = &items[id.0 as usize];
+            if virt_text.hl_mode != 0 {
+                let mode_str = HL_MODE_STR[virt_text.hl_mode as usize];
+                dict.push_static(c"hl_mode", cstr_as_obj(Some(mode_str)));
+            }
 
-        let chunks = virt_text_to_array(virt_text.data.virt_text(), hl_name);
-        put_c(dict, c"virt_text", array_obj(chunks));
-        put_c(
-            dict,
-            c"virt_text_hide",
-            boolean_obj((virt_text.flags & K_VTHIDE) != 0),
-        );
-        put_c(
-            dict,
-            c"virt_text_repeat_linebreak",
-            boolean_obj((virt_text.flags & K_VTREPEAT_LINEBREAK) != 0),
-        );
-        if virt_text.pos == K_VPOS_WIN_COL {
-            put_c(
-                dict,
-                c"virt_text_win_col",
-                integer_obj(Integer::from(virt_text.col)),
+            let chunks = virt_text_to_array(virt_text.data.virt_text(), hl_name);
+            dict.push_static(c"virt_text", array_obj(chunks));
+            dict.push_static(
+                c"virt_text_hide",
+                boolean_obj((virt_text.flags & K_VTHIDE) != 0),
             );
-        }
-        let pos_str = VIRT_TEXT_POS_STR[virt_text.pos as usize];
-        put_c(dict, c"virt_text_pos", cstr_as_obj(Some(pos_str)));
-        priority = i32::from(virt_text.priority);
+            dict.push_static(
+                c"virt_text_repeat_linebreak",
+                boolean_obj((virt_text.flags & K_VTREPEAT_LINEBREAK) != 0),
+            );
+            if virt_text.pos == K_VPOS_WIN_COL {
+                dict.push_static(
+                    c"virt_text_win_col",
+                    integer_obj(Integer::from(virt_text.col)),
+                );
+            }
+            let pos_str = VIRT_TEXT_POS_STR[virt_text.pos as usize];
+            dict.push_static(c"virt_text_pos", cstr_as_obj(Some(pos_str)));
+            virt_text.priority
+        });
+        priority = i32::from(text_priority);
     }
 
-    if let Some(virt_lines) = virt_lines {
-        let vl_vec = virt_lines.data.virt_lines();
-        let mut all_chunks = Array::with_capacity(vl_vec.len());
-        let mut virt_lines_flags: i32 = 0;
-        let mut virt_lines_overflow: VirtLineOverflow = K_VLOVERFLOW_TRUNC;
-        for vl in vl_vec {
-            virt_lines_flags = vl.flags;
-            virt_lines_overflow = vl.overflow;
-            let chunks = virt_text_to_array(&vl.line, hl_name);
-            all_chunks.push(array_obj(chunks));
-        }
-        put_c(dict, c"virt_lines", array_obj(all_chunks));
-        put_c(
-            dict,
-            c"virt_lines_above",
-            boolean_obj((virt_lines.flags & K_VTLINES_ABOVE) != 0),
-        );
-        put_c(
-            dict,
-            c"virt_lines_leftcol",
-            boolean_obj((virt_lines_flags & K_VLLEFTCOL) != 0),
-        );
+    if let Some(id) = virt_lines {
+        let line_priority = VIRT_ITEMS.with(|cell| {
+            let items = cell.borrow();
+            let virt_lines = &items[id.0 as usize];
+            let vl_vec = virt_lines.data.virt_lines();
+            let mut virt_lines_flags: i32 = 0;
+            let mut virt_lines_overflow: VirtLineOverflow = K_VLOVERFLOW_TRUNC;
+            let all_chunks: Array = vl_vec
+                .iter()
+                .map(|vl| {
+                    virt_lines_flags = vl.flags;
+                    virt_lines_overflow = vl.overflow;
+                    array_obj(virt_text_to_array(&vl.line, hl_name))
+                })
+                .collect();
+            dict.push_static(c"virt_lines", array_obj(all_chunks));
+            dict.push_static(
+                c"virt_lines_above",
+                boolean_obj((virt_lines.flags & K_VTLINES_ABOVE) != 0),
+            );
+            dict.push_static(
+                c"virt_lines_leftcol",
+                boolean_obj((virt_lines_flags & K_VLLEFTCOL) != 0),
+            );
 
-        let overflow = match virt_lines_overflow {
-            K_VLOVERFLOW_SCROLL => c"scroll",
-            K_VLOVERFLOW_WRAP => c"wrap",
-            K_VLOVERFLOW_AUTO => c"auto",
-            _ => c"trunc",
-        };
-        put_c(dict, c"virt_lines_overflow", cstr_as_obj(Some(overflow)));
-        priority = i32::from(virt_lines.priority);
+            let overflow = match virt_lines_overflow {
+                K_VLOVERFLOW_SCROLL => c"scroll",
+                K_VLOVERFLOW_WRAP => c"wrap",
+                K_VLOVERFLOW_AUTO => c"auto",
+                _ => c"trunc",
+            };
+            dict.push_static(c"virt_lines_overflow", cstr_as_obj(Some(overflow)));
+            virt_lines.priority
+        });
+        priority = i32::from(line_priority);
     }
 
     if (sh_sign.flags & K_SHIS_SIGN) != 0 {
         if sh_sign.text[0] != 0 {
             let mut buf = [0u8; SIGN_WIDTH * MAX_SCHAR_SIZE];
             let len = describe_sign_text(&mut buf, &sh_sign.text);
-            put_c(
-                dict,
+            dict.push_static(
                 c"sign_text",
                 string_obj(NvimString::from_bytes(&buf[..len])),
             );
         }
 
         if let Some(ref sign_name) = sh_sign.sign_name {
-            put_c(dict, c"sign_name", cstr_as_obj(Some(sign_name.as_c_str())));
+            dict.push_static(c"sign_name", cstr_as_obj(Some(sign_name.as_c_str())));
         }
 
         let hls = [
@@ -2038,14 +2033,14 @@ pub fn decor_to_dict_legacy(dict: &mut Dict, decor: DecorInline, hl_name: bool) 
         ];
         for (name, val) in hls {
             if val != 0 {
-                put_c(dict, name, hl_group_name(val, hl_name));
+                dict.push_static(name, hl_group_name(val, hl_name));
             }
         }
         priority = i32::from(sh_sign.priority);
     }
 
     if priority != -1 {
-        put_c(dict, c"priority", integer_obj(Integer::from(priority)));
+        dict.push_static(c"priority", integer_obj(Integer::from(priority)));
     }
 }
 
@@ -2082,8 +2077,7 @@ pub fn decor_type_flags(decor: DecorInline) -> u16 {
 
 pub fn hl_group_name(hl_id: i32, hl_name: bool) -> Object {
     if hl_name {
-        let name = syn_id2name(hl_id);
-        crate::api::private::helpers::cstr_to_nonnull_obj(Some(&name))
+        string_obj(syn_id2name_string(hl_id).unwrap_or_else(NvimString::empty_cstr))
     } else {
         integer_obj(Integer::from(hl_id))
     }

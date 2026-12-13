@@ -105,6 +105,77 @@ pub(crate) struct MPConvStackVal {
     pub(crate) data: MPConvStackData,
 }
 
+// Shallow conversions need no heap metadata after constructing a large value.
+pub(crate) struct MPConvStack {
+    inline: [Option<MPConvStackVal>; 8],
+    inline_len: usize,
+    overflow: Vec<MPConvStackVal>,
+}
+
+impl MPConvStack {
+    pub(crate) fn new() -> Self {
+        Self {
+            inline: [const { None }; 8],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+
+    pub(crate) fn push(&mut self, value: MPConvStackVal) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = Some(value);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(value);
+        }
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<MPConvStackVal> {
+        if let Some(value) = self.overflow.pop() {
+            return Some(value);
+        }
+        self.inline_len = self.inline_len.checked_sub(1)?;
+        self.inline[self.inline_len].take()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &MPConvStackVal> {
+        self.inline[..self.inline_len]
+            .iter()
+            .map(|value| value.as_ref().unwrap())
+            .chain(&self.overflow)
+    }
+}
+
+impl std::ops::Index<usize> for MPConvStack {
+    type Output = MPConvStackVal;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        if index < self.inline_len {
+            self.inline[index].as_ref().unwrap()
+        } else {
+            &self.overflow[index - self.inline_len]
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for MPConvStack {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        if index < self.inline_len {
+            self.inline[index].as_mut().unwrap()
+        } else {
+            &mut self.overflow[index - self.inline_len]
+        }
+    }
+}
+
 /// Msgpack callback for writing to `readfile()`-style list (`encode_list_write`).
 pub fn encode_list_write(list: Option<&TvList>, buf: &[u8]) {
     if buf.is_empty() {
@@ -295,7 +366,7 @@ pub fn encode_check_json_key(tv: &TypVal) -> bool {
     true
 }
 
-fn conv_error(msg: &CStr, mpstack: &[MPConvStackVal], objname: &CStr) -> bool {
+fn conv_error(msg: &CStr, mpstack: &MPConvStack, objname: &CStr) -> bool {
     let mut msg_ga: Vec<u8> = Vec::with_capacity(80);
 
     for (i, v) in mpstack.iter().enumerate() {
@@ -777,7 +848,7 @@ impl EncodeBackend<'_> {
         &mut self,
         fun: Option<&[u8]>,
         prefix: &[u8],
-        mpstack: &[MPConvStackVal],
+        mpstack: &MPConvStack,
         objname: &CStr,
     ) -> bool {
         match self {
@@ -928,7 +999,7 @@ impl EncodeBackend<'_> {
         &mut self,
         container: MPContainerRef,
         val_copy_id: &mut i64,
-        mpstack: &[MPConvStackVal],
+        mpstack: &MPConvStack,
         copy_id: i64,
         objname: &CStr,
     ) -> Option<bool> {
@@ -1007,7 +1078,7 @@ impl EncodeBackend<'_> {
 
 fn convert_one_value(
     backend: &mut EncodeBackend,
-    mpstack: &mut Vec<MPConvStackVal>,
+    mpstack: &mut MPConvStack,
     tv_ref: &mut TypVal,
     copy_id: i64,
     objname: &CStr,
@@ -1340,7 +1411,7 @@ fn encode_vim_with_backend(
     objname: &CStr,
 ) -> bool {
     let copy_id = get_copy_id_for(top_tv);
-    let mut mpstack: Vec<MPConvStackVal> = Vec::with_capacity(8);
+    let mut mpstack = MPConvStack::new();
 
     if !convert_one_value(backend, &mut mpstack, top_tv, copy_id, objname) {
         return false;
@@ -1630,6 +1701,41 @@ pub fn encode_tv2json(tv: &mut TypVal, mut len: Option<&mut usize>) -> std::ffi:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_stack_stays_inline_then_preserves_overflow_order() {
+        let frame = |saved_copy_id| MPConvStackVal {
+            saved_copy_id,
+            data: MPConvStackData::List {
+                list: crate::eval::typval::ListId::NULL,
+                li: crate::eval::typval::ListitemId::NULL,
+            },
+        };
+        let allocations = crate::alloc_count::allocations();
+        let mut stack = MPConvStack::new();
+        for copy_id in 0..8 {
+            stack.push(frame(copy_id));
+        }
+        assert_eq!(crate::alloc_count::allocations(), allocations);
+        for copy_id in 8..40 {
+            stack.push(frame(copy_id));
+        }
+        assert!(stack.iter().map(|frame| frame.saved_copy_id).eq(0..40));
+        stack[7].saved_copy_id = 107;
+        stack[8].saved_copy_id = 108;
+        for copy_id in (0..40).rev() {
+            let expected = if (7..=8).contains(&copy_id) {
+                copy_id + 100
+            } else {
+                copy_id
+            };
+            assert_eq!(stack.pop().unwrap().saved_copy_id, expected);
+        }
+        assert!(stack.is_empty());
+        assert!(stack.pop().is_none());
+        stack.push(frame(42));
+        assert_eq!(stack[0].saved_copy_id, 42);
+    }
 
     #[test]
     fn read_from_list_substitutes_nl_with_nul_and_joins_with_nl() {

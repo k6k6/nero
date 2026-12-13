@@ -39,6 +39,7 @@ pub struct ProcState {
     pub pid: Cell<i32>,
     pub status: Cell<i32>,
     pub refcount: Cell<i32>,
+    waiters: Cell<i32>,
     pub exit_signal: Cell<u8>,
     pub stopped_time: Cell<u64>,
     pub cwd: CloneCell<Option<CString>>,
@@ -89,6 +90,7 @@ impl Proc {
             pid: Cell::new(0),
             status: Cell::new(0),
             refcount: Cell::new(0),
+            waiters: Cell::new(0),
             exit_signal: Cell::new(0),
             stopped_time: Cell::new(0),
             cwd: CloneCell::new(None),
@@ -130,6 +132,13 @@ impl Proc {
 
     pub fn is_spawned(&self) -> bool {
         self.spawned.get()
+    }
+
+    pub(super) fn has_native_references(&self) -> bool {
+        let refs = self.refcount.get();
+        let waiters = self.waiters.get();
+        debug_assert!(refs >= waiters);
+        refs > waiters
     }
 
     pub(super) fn owner(&self) -> Rc<ProcState> {
@@ -279,7 +288,7 @@ pub fn proc_teardown(loop_: &Loop) {
         }
     }
     loop_process_events_until(loop_, loop_.events.get().opt(), -1, || {
-        !loop_.has_children() && multiqueue_empty(loop_.events.get())
+        !loop_.has_unclosed_children() && multiqueue_empty(loop_.events.get())
     });
     pty_proc_teardown(loop_);
 }
@@ -298,6 +307,8 @@ pub fn proc_wait(proc_: &Proc, ms: i32, events: Option<MultiQueue>) -> i32 {
     }
     let events = events.unwrap_or(proc_.events.get());
     proc_.refcount.set(proc_.refcount.get() + 1);
+    // Reentrant shutdown cannot wait for this suspended frame to release its reference.
+    let waiter = ScopedCellDeltaGuard::new(&proc_.waiters, 1);
     loop_process_events_until(main_loop(), events.opt(), i64::from(ms), || {
         input_state().got_int.get() || proc_.refcount.get() == 1
     });
@@ -312,6 +323,7 @@ pub fn proc_wait(proc_: &Proc, ms: i32, events: Option<MultiQueue>) -> i32 {
             proc_.status.set(-2);
         }
     }
+    drop(waiter);
     if proc_.refcount.get() == 1 {
         proc_decref(proc_);
         if let Some(events) = proc_.events.get().opt() {

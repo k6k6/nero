@@ -259,10 +259,10 @@ fn nfa_get_reganch(states: &[NfaState], start: Option<usize>, depth: i32) -> boo
     false
 }
 
-fn nfa_get_regstart(states: &[NfaState], start: Option<usize>, depth: i32) -> i32 {
+fn nfa_get_regstart(states: &[NfaState], start: Option<usize>, depth: i32) -> Option<RegStart> {
     let mut p = start;
     if depth > 4 {
-        return 0;
+        return None;
     }
     while let Some(idx) = p {
         let st = states[idx];
@@ -277,22 +277,19 @@ fn nfa_get_regstart(states: &[NfaState], start: Option<usize>, depth: i32) -> i3
                 p = st.out;
             }
             NFA_SPLIT => {
-                let c1 = nfa_get_regstart(states, st.out, depth + 1);
-                let c2 = nfa_get_regstart(states, st.out1, depth + 1);
-                if c1 == c2 {
-                    return c1;
-                }
-                return 0;
+                let first = nfa_get_regstart(states, st.out, depth + 1)?;
+                let second = nfa_get_regstart(states, st.out1, depth + 1)?;
+                return first.union(second);
             }
             c => {
                 if c > 0 {
-                    return c;
+                    return Some(RegStart::Char(c));
                 }
-                return 0;
+                return None;
             }
         }
     }
-    0
+    None
 }
 
 fn nfa_get_match_text(states: &[NfaState], start: Option<usize>) -> Option<std::ffi::CString> {
@@ -3552,12 +3549,10 @@ fn failure_chance(states: &[NfaState], state: Option<usize>, depth: i32) -> i32 
     }
 }
 
-fn skip_to_start(rex: &Regexec<'_>, c: i32, colp: &mut Colnr) -> bool {
-    let Some(off) = find_regstart(rex.line_from(*colp as usize), c, rex.reg_ic) else {
-        return false;
-    };
-    *colp += off as Colnr;
-    true
+fn skip_to_start(rex: &Regexec<'_>, start: RegStart, col: Colnr) -> Option<Colnr> {
+    start
+        .find(rex.line_from(col as usize), rex.reg_ic)
+        .map(|off| col + off as Colnr)
 }
 
 pub(crate) fn find_match_text_in_bytes(
@@ -3805,6 +3800,9 @@ fn nfa_regmatch_ctx(
     let mut loop_count: u32 = 0;
     let mut listids: Vec<i32> = Vec::new();
     let toplevel = (&prog.state)[start_idx].c == NFA_MOPEN;
+    let mut start_hint = prog
+        .start_hint(rex.reg_ic)
+        .filter(|hint| rex.reg_maxcol == 0 || matches!(hint, RegStart::Char(_)));
 
     if toplevel {
         rex.breakcheck();
@@ -3899,6 +3897,9 @@ fn nfa_regmatch_ctx(
         if curc == NUL as i32 {
             clen = 0;
             go_to_nextline = false;
+        }
+        if matches!(start_hint, Some(RegStart::AsciiPair(_))) && (curc >= 0x80 || clen > 1) {
+            start_hint = None;
         }
 
         let this_idx = flag;
@@ -4550,22 +4551,44 @@ fn nfa_regmatch_ctx(
         {
             if toplevel {
                 let mut add = true;
-                if prog.regstart != NUL as i32 && clen != 0 {
+                if let Some(start) = start_hint
+                    && clen != 0
+                {
                     if nextlist.n == 0 {
-                        let mut col = rex.input_col() + clen;
-                        // The next list is empty: skip ahead to the character that must
-                        // appear at the start.
-                        if !skip_to_start(rex, prog.regstart, &mut col) {
-                            break;
+                        if matches!(start, RegStart::AsciiPair(_)) {
+                            let text = rex.line_from(rex.input + clen as usize);
+                            let next = start.find(text, rex.reg_ic);
+                            if next.is_some_and(|at| !text[at].is_ascii()) {
+                                start_hint = None;
+                            } else {
+                                let skipped = next.unwrap_or(text.len());
+                                // Skipping ASCII positions must not postpone automatic
+                                // fallback: the two engines can produce different matches.
+                                if prog.re_engine == AUTOMATIC_ENGINE as u32 {
+                                    if skipped >= (NFA_MAX_STATES - rex.nfa_listid - 1) as usize {
+                                        rex.nfa_give_up(TooExpensive::TooManyStates);
+                                        return finish_nfa_regmatch(rex, nfa_s, &mut list);
+                                    }
+                                    rex.nfa_listid += skipped as i32;
+                                    nextlist.id = rex.nfa_listid + 1;
+                                }
+                                let Some(off) = next else {
+                                    break;
+                                };
+                                rex.set_input(rex.input + off);
+                            }
+                        } else {
+                            let Some(col) = skip_to_start(rex, start, rex.input_col() + clen)
+                            else {
+                                break;
+                            };
+                            rex.set_input((col - clen) as usize);
                         }
-                        rex.set_input((col - clen) as usize);
                     } else {
                         // Checking if the required start character matches is cheaper than
                         // adding a state that won't match.
                         let c = utf_ptr2char(rex.line_from(rex.input + clen as usize));
-                        if c != prog.regstart
-                            && (!rex.reg_ic || utf_fold(c) != utf_fold(prog.regstart))
-                        {
+                        if !start.matches(c, rex.reg_ic) {
                             add = false;
                         }
                     }
@@ -4848,17 +4871,17 @@ pub(super) fn nfa_regexec_both(
         rex.line = line;
     }
 
-    // If the match must start with a known character, skip to it.
-    if prog.regstart != NUL as i32 {
-        if !skip_to_start(rex, prog.regstart, &mut col) {
+    if let Some(start) = prog.initial_start_hint(rex.reg_ic) {
+        let Some(start_col) = skip_to_start(rex, start, col) else {
             return Ok(0);
-        }
+        };
+        col = start_col;
         // With match_text the pattern is just that text: look for it, no need to run the NFA.
-        if let Some(ref mt) = prog.match_text
+        if let (RegStart::Char(c), Some(mt)) = (start, prog.match_text.as_ref())
             && !mt.as_bytes().is_empty()
             && !rex.reg_icombine
         {
-            retval = find_match_text(rex, &mut col, prog.regstart, mt.as_bytes());
+            retval = find_match_text(rex, &mut col, c, mt.as_bytes());
             if rex.reg_multi() {
                 rex.rmm_matchcol = col;
             } else {
@@ -4930,7 +4953,7 @@ pub(super) fn nfa_regcomp(expr: &[u8], re_flags: i32) -> Option<NfaRegprog> {
             re_engine: 0,
             start: None,
             reganch: false,
-            regstart: 0,
+            regstart: None,
             match_text: None,
             has_zend: false,
             has_backref: false,
@@ -4966,6 +4989,18 @@ pub(super) fn nfa_regcomp(expr: &[u8], re_flags: i32) -> Option<NfaRegprog> {
 
 impl NfaRegprog {
     #[inline]
+    pub(super) fn start_hint(&self, reg_ic: bool) -> Option<RegStart> {
+        self.regstart.and_then(|start| start.for_case(reg_ic))
+    }
+
+    #[inline]
+    pub(super) fn initial_start_hint(&self, reg_ic: bool) -> Option<RegStart> {
+        // Pair skipping belongs inside execution, where its fallback budget is known.
+        self.start_hint(reg_ic)
+            .filter(|start| matches!(start, RegStart::Char(_)))
+    }
+
+    #[inline]
     pub(crate) fn is_pure_single_line(&self) -> bool {
         (self.regflags & RF_HASNL) == 0
             && self.reghasz != REX_SET
@@ -4980,9 +5015,12 @@ impl NfaRegprog {
 
     #[inline]
     pub(crate) fn fast_literal_params(&self, default_ic: bool) -> Option<(i32, &[u8], bool)> {
-        if self.reganch || self.regstart == NUL as i32 || (self.regflags & RF_ICOMBINE) != 0 {
+        if self.reganch || (self.regflags & RF_ICOMBINE) != 0 {
             return None;
         }
+        let RegStart::Char(c) = self.regstart? else {
+            return None;
+        };
         let mt = self.match_text.as_ref()?.as_bytes();
         if mt.is_empty() {
             return None;
@@ -4994,7 +5032,7 @@ impl NfaRegprog {
         } else {
             default_ic
         };
-        Some((self.regstart, mt, reg_ic))
+        Some((c, mt, reg_ic))
     }
 }
 
@@ -5022,24 +5060,20 @@ pub(crate) fn nfa_match_line_slice(
     };
     let reg_icombine = (prog.regflags & RF_ICOMBINE) != 0;
 
-    if prog.regstart != NUL as i32 {
+    if let Some(start) = prog.initial_start_hint(reg_ic) {
         let start_off = (col as usize).min(line.len());
-        let Some(off) = find_regstart(&line[start_off..], prog.regstart, reg_ic) else {
+        let Some(off) = start.find(&line[start_off..], reg_ic) else {
             return Ok(None);
         };
         col += off as Colnr;
-        if let Some(ref mt) = prog.match_text
+        if let (RegStart::Char(c), Some(mt)) = (start, prog.match_text.as_ref())
             && !mt.as_bytes().is_empty()
             && !reg_icombine
         {
-            return Ok(find_match_text_in_bytes(
-                line,
-                &mut col,
-                prog.regstart,
-                mt.as_bytes(),
-                reg_ic,
-            )
-            .map(|end_col| (col, end_col)));
+            return Ok(
+                find_match_text_in_bytes(line, &mut col, c, mt.as_bytes(), reg_ic)
+                    .map(|end_col| (col, end_col)),
+            );
         }
     }
 

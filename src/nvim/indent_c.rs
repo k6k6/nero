@@ -48,9 +48,8 @@ struct CppBaseclassCache {
     lpos: Lpos,
 }
 use crate::keycodes::ctrl_chr;
-/// Check if line[] contains a "//" comment, ignoring matches inside strings.
-/// Return MAXCOL if not, otherwise return the column.
-pub fn check_linecomment(bytes: &[u8]) -> i32 {
+/// The column of a line comment, ignoring matches inside strings.
+pub fn check_linecomment(bytes: &[u8]) -> Option<Colnr> {
     if curbuf().b_p_lisp.get() {
         if bytes.contains(&b';') {
             let mut in_str = false;
@@ -71,16 +70,23 @@ pub fn check_linecomment(bytes: &[u8]) -> i32 {
                     && (idx < 2 || (bytes[idx - 1] != b'\\' && bytes[idx - 2] != b'#'))
                     && !is_pos_in_string_slice(bytes, idx as Colnr)
                 {
-                    return idx as i32;
+                    return Some(idx as Colnr);
                 }
                 idx += 1;
             }
         }
-        return MAXCOL;
+        return None;
     }
 
+    if !bytes.contains(&b'/') {
+        return None;
+    }
     let mut idx = 0usize;
-    while idx < bytes.len() {
+    while let Some(rel) = bytes[idx..]
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'\'' | b'"' | b'R'))
+    {
+        idx += rel;
         idx = skip_string_idx(bytes, idx);
         if idx >= bytes.len() {
             break;
@@ -89,11 +95,11 @@ pub fn check_linecomment(bytes: &[u8]) -> i32 {
             && bytes.get(idx + 1) == Some(&b'/')
             && (idx == 0 || bytes[idx - 1] != b'*' || bytes.get(idx + 2) != Some(&b'*'))
         {
-            return idx as i32;
+            return Some(idx as Colnr);
         }
         idx += 1;
     }
-    MAXCOL
+    None
 }
 fn ind_find_start_comment() -> Option<CursorPos> {
     find_start_comment(curbuf().b_ind_maxcomment.get())
@@ -1506,17 +1512,17 @@ pub fn get_c_indent() -> i32 {
             }
             if cin_islinecomment_slice(theline_slice) {
                 trypos = find_line_comment();
-                if trypos.is_none() && curwin().w_cursor.get().lnum > 1 {
-                    let lc_col = check_linecomment(&crate::memline::ml_get_slice(
+                if trypos.is_none()
+                    && curwin().w_cursor.get().lnum > 1
+                    && let Some(col) = check_linecomment(&crate::memline::ml_get_slice(
                         curwin().w_cursor.get().lnum - 1,
-                    ));
-                    if lc_col != MAXCOL {
-                        trypos = Some(CursorPos {
-                            lnum: curwin().w_cursor.get().lnum - 1,
-                            col: lc_col,
-                            coladd: 0,
-                        });
-                    }
+                    ))
+                {
+                    trypos = Some(CursorPos {
+                        lnum: curwin().w_cursor.get().lnum - 1,
+                        col,
+                        coladd: 0,
+                    });
                 }
                 if let Some(mut tp) = trypos {
                     getvcol(&curwin(), &mut tp, Some(&mut col), None, None, 0);
@@ -2990,6 +2996,55 @@ pub fn f_cindent(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_comments_skip_literals_and_adjacent_comment_boundaries() {
+        let _editor = crate::main_init::test_editor();
+        curbuf().b_p_lisp.set(false);
+        for (line, expected) in [
+            (b"return value + 42".as_slice(), None),
+            (b"left / right", None),
+            (b"*//*", None),
+            (b"*// trailing", Some(b"// trailing".as_slice())),
+            (
+                br#"const url = "https://host"; // comment"#,
+                Some(b"// comment"),
+            ),
+            (br#"'/' '/' "quoted // text" // tail"#, Some(b"// tail")),
+            (br#""escaped \" // text" // tail"#, Some(b"// tail")),
+            (br#"R"tag(// "quoted")tag" // tail"#, Some(b"// tail")),
+            (br#"R"(//)"R"tag(//)tag" // tail"#, Some(b"// tail")),
+            (br#""unterminated // text"#, None),
+        ] {
+            assert_eq!(
+                check_linecomment(line).map(|col| &line[col as usize..]),
+                expected,
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lisp_comments_skip_strings_and_character_literals() {
+        let _editor = crate::main_init::test_editor();
+        curbuf().b_p_lisp.set(true);
+        for (line, expected) in [
+            (b"(print 42)".as_slice(), None),
+            (
+                br#"(print "semi;colon") ; comment"#,
+                Some(b"; comment".as_slice()),
+            ),
+            (br#"#\; ; comment"#, Some(b"; comment")),
+            (br#""escaped \"; text" ; comment"#, Some(b"; comment")),
+        ] {
+            assert_eq!(
+                check_linecomment(line).map(|col| &line[col as usize..]),
+                expected,
+                "{line:?}"
+            );
+        }
+    }
+
     #[test]
     fn ctrl_chr_and_pos_ordering_work() {
         assert_eq!(ctrl_chr(i32::from(b'?')), 0x7f);

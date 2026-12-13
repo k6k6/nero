@@ -615,6 +615,45 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn stage_lua_dll(src_bin: &Path, dst_bin: &Path) -> io::Result<()> {
+    let src = src_bin.join("lua51.dll");
+    let dst = dst_bin.join("lua51.dll");
+    match fs::metadata(&src) {
+        Ok(_) => fs::copy(src, dst).map(|_| ()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => remove_file_if_exists(&dst),
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(dead_code, reason = "used by build.rs, not the xtask binary")]
+pub fn stage_cargo_lua_dll(src_bin: &Path, out_dir: &Path) -> io::Result<()> {
+    let profile_dir = out_dir
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unrecognized Cargo output directory",
+            )
+        })?;
+    for dir in [out_dir, profile_dir] {
+        stage_lua_dll(src_bin, dir)?;
+    }
+    let deps_dir = profile_dir.join("deps");
+    if deps_dir.is_dir() {
+        stage_lua_dll(src_bin, &deps_dir)?;
+    }
+    Ok(())
+}
+
 fn compile_c_static_lib(
     c_env: &CompilerEnv,
     sources: &[PathBuf],
@@ -1131,6 +1170,11 @@ fn build_lua(
             fs::copy(&p, inc_dir.join(h)).unwrap();
         }
     }
+    if cfg!(target_os = "windows") {
+        // PUC Lua is static; do not retain a cached LuaJIT DLL beside it.
+        remove_file_if_exists(&deps_prefix.join("bin").join("lua51.dll"))
+            .expect("failed to remove the obsolete LuaJIT runtime");
+    }
 }
 
 fn build_luv(
@@ -1139,6 +1183,7 @@ fn build_luv(
     downloads_dir: &Path,
     build_src_dir: &Path,
     deps_prefix: &Path,
+    prefer_lua: bool,
 ) {
     let compat_dir = build_src_dir.join("lua_compat53");
     let luv_dir = build_src_dir.join("luv");
@@ -1152,9 +1197,14 @@ fn build_luv(
         deps_prefix.join("lib").join("libluv.a")
     };
     let sources = [luv_dir.join("src").join("luv.c")];
+    let lua_include = if prefer_lua {
+        deps_prefix.join("include")
+    } else {
+        deps_prefix.join("include").join("luajit-2.1")
+    };
     let includes = [
+        lua_include,
         deps_prefix.join("include"),
-        deps_prefix.join("include").join("luajit-2.1"),
         compat_dir.join("c-api"),
         luv_dir.join("src"),
     ];
@@ -1318,7 +1368,9 @@ pub fn deps_are_present(deps_prefix: &Path, prefer_lua: bool) -> bool {
     }
     if cfg!(target_os = "windows") {
         let bin_dir = deps_prefix.join("bin");
-        if !bin_dir.join("lua51.dll").exists() || !bin_dir.join("win32yank.exe").exists() {
+        if (!prefer_lua && !bin_dir.join("lua51.dll").exists())
+            || !bin_dir.join("win32yank.exe").exists()
+        {
             return false;
         }
     }
@@ -1445,6 +1497,7 @@ pub fn ensure_deps(manifest_dir: &Path, deps_prefix: &Path, prefer_lua: bool, fo
         &downloads_dir,
         &build_src_dir,
         deps_prefix,
+        prefer_lua,
     );
     build_treesitter(
         &c_env.with_flags(flags.for_group("TREESITTER")),
@@ -1670,5 +1723,125 @@ mod native_flags_tests {
             deps_stamp("deps", "build", false, &first, &[]),
             deps_stamp("deps", "build", false, &second, &[])
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = env::temp_dir().join(format!("nero-lua-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_tracks_luajit_puc_luajit_transitions() {
+        let temp = TempDir::new();
+        let src = temp.0.join("source");
+        let dst = temp.0.join("staged");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let source_dll = src.join("lua51.dll");
+        let staged_dll = dst.join("lua51.dll");
+        fs::write(&source_dll, b"LuaJIT").unwrap();
+        stage_lua_dll(&src, &dst).unwrap();
+        assert_eq!(fs::read(&staged_dll).unwrap(), b"LuaJIT");
+
+        fs::remove_file(&source_dll).unwrap();
+        stage_lua_dll(&src, &dst).unwrap();
+        assert!(!staged_dll.exists());
+        stage_lua_dll(&src, &dst).unwrap();
+
+        fs::write(&source_dll, b"new LuaJIT").unwrap();
+        stage_lua_dll(&src, &dst).unwrap();
+        assert_eq!(fs::read(&staged_dll).unwrap(), b"new LuaJIT");
+
+        fs::remove_file(&source_dll).unwrap();
+        fs::create_dir(&source_dll).unwrap();
+        assert!(stage_lua_dll(&src, &dst).is_err());
+        assert_eq!(fs::read(&staged_dll).unwrap(), b"new LuaJIT");
+    }
+
+    #[test]
+    fn staging_supports_both_cargo_output_layouts() {
+        for modern in [false, true] {
+            let temp = TempDir::new();
+            let src = temp.0.join("source");
+            let profile = temp.0.join("debug");
+            let build = profile.join("build");
+            let out = if modern {
+                build.join("nero").join("hash").join("out")
+            } else {
+                build.join("nero-hash").join("out")
+            };
+            let deps = profile.join("deps");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            if !modern {
+                fs::create_dir(&deps).unwrap();
+            }
+            let dll = src.join("lua51.dll");
+            fs::write(&dll, b"LuaJIT").unwrap();
+            stage_cargo_lua_dll(&src, &out).unwrap();
+            for dir in [&profile, &out] {
+                assert_eq!(fs::read(dir.join("lua51.dll")).unwrap(), b"LuaJIT");
+            }
+            assert_eq!(deps.join("lua51.dll").exists(), !modern);
+            assert_eq!(deps.exists(), !modern);
+
+            fs::remove_file(dll).unwrap();
+            stage_cargo_lua_dll(&src, &out).unwrap();
+            for dir in [&profile, &out, &deps] {
+                assert!(!dir.join("lua51.dll").exists());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn static_puc_dependencies_do_not_require_a_luajit_dll() {
+        let temp = TempDir::new();
+        let lib = temp.0.join("lib");
+        let parsers = lib.join("nvim").join("parser");
+        let bin = temp.0.join("bin");
+        fs::create_dir_all(&parsers).unwrap();
+        fs::create_dir(&bin).unwrap();
+        for name in ["libuv.lib", "lua51.lib", "luv.lib", "tree-sitter.lib"] {
+            fs::write(lib.join(name), b"").unwrap();
+        }
+        for name in [
+            "c",
+            "diff",
+            "lua",
+            "vim",
+            "vimdoc",
+            "query",
+            "markdown",
+            "markdown_inline",
+        ] {
+            fs::write(parsers.join(format!("{name}.dll")), b"").unwrap();
+        }
+        fs::write(bin.join("win32yank.exe"), b"").unwrap();
+        assert!(deps_are_present(&temp.0, true));
+        assert!(!deps_are_present(&temp.0, false));
+        fs::write(bin.join("lua51.dll"), b"").unwrap();
+        assert!(deps_are_present(&temp.0, false));
     }
 }

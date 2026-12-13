@@ -593,9 +593,14 @@ fn main() {
     let deps_prefix = env::var("DEPS_PREFIX")
         .map(PathBuf::from)
         .unwrap_or_else(|_| manifest_dir.join(".deps").join("usr"));
-    let prefer_lua = env::var("CARGO_FEATURE_VENDOR_BIT").is_ok()
-        && !deps_build::deps_are_present(&deps_prefix, false);
+    let prefer_lua = env::var("CARGO_FEATURE_PUC_LUA").is_ok()
+        || (env::var("CARGO_FEATURE_VENDOR_BIT").is_ok()
+            && !deps_build::deps_are_present(&deps_prefix, false));
     deps_build::ensure_deps(&manifest_dir, &deps_prefix, prefer_lua, false);
+    let deps_stamp = deps_prefix.join(".deps-stamp");
+    if deps_stamp.is_file() {
+        println!("cargo:rerun-if-changed={}", deps_stamp.display());
+    }
     let deps_lib = deps_prefix.join("lib");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -661,14 +666,10 @@ fn main() {
             "cargo:rustc-link-arg-bin={EXECUTABLE_NAME}=/MANIFESTINPUT:{}",
             manifest_path.display()
         );
-        let lua_dll = deps_prefix.join("bin").join("lua51.dll");
-        if lua_dll.exists()
-            && let Ok(out_dir) = env::var("OUT_DIR")
-            && let Some(profile_dir) = PathBuf::from(out_dir).ancestors().nth(3).map(PathBuf::from)
-        {
-            let _ = std::fs::copy(&lua_dll, profile_dir.join("lua51.dll"));
-            let _ = std::fs::copy(&lua_dll, profile_dir.join("deps").join("lua51.dll"));
-        }
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+        deps_build::stage_cargo_lua_dll(&deps_prefix.join("bin"), &out_dir)
+            .expect("failed to stage the selected Lua runtime");
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
     } else if target_os != "windows" {
         println!("cargo:rustc-link-arg-bin={EXECUTABLE_NAME}=-rdynamic");
         println!("cargo:rustc-link-search=native={}", deps_lib.display());

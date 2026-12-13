@@ -583,8 +583,9 @@ thread_local! {
     static COMPL_MATCH_ARRAY: std::cell::RefCell<std::rc::Rc<[Pumitem]>> = {
         std::cell::RefCell::new(std::rc::Rc::from([]))
     };
-    static COMPL_STRINGS_HT: std::cell::RefCell<crate::memory::FxHashMap<Vec<u8>, i32>> = const {
-        std::cell::RefCell::new(crate::memory::fx_hashmap())
+    // Generated identifiers such as comparable_00000 collide in FxHash's low bits.
+    static COMPL_STRINGS_HT: std::cell::RefCell<std::collections::HashMap<Vec<u8>, i32>> = {
+        std::cell::RefCell::new(std::collections::HashMap::new())
     };
 }
 
@@ -2525,7 +2526,11 @@ fn ins_compl_free() {
     ins_compl_del_pum();
     pum_clear();
 
-    COMPL_STRINGS_HT.with(|cell| cell.borrow_mut().clear());
+    COMPL_STRINGS_HT.with(|cell| {
+        let mut strings = cell.borrow_mut();
+        strings.clear();
+        strings.shrink_to_fit();
+    });
 
     let old_list = COMPL_LIST.with(|c| std::mem::take(&mut *c.borrow_mut()));
     drop(old_list);
@@ -7293,6 +7298,38 @@ pub fn f_preinserted(_argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_teardown_releases_duplicate_index() {
+        let _editor = crate::main_init::test_editor();
+        for count in [48000, 512] {
+            for index in 0..count {
+                let word = format!("component_{index:05}");
+                assert_eq!(
+                    ins_compl_add_infercase(
+                        word.as_bytes(),
+                        word.len() as i32,
+                        false,
+                        None,
+                        FORWARD,
+                        false,
+                        0,
+                    ),
+                    Some(true)
+                );
+            }
+            COMPL_STRINGS_HT.with(|cell| assert_eq!(cell.borrow().len(), count));
+            ins_compl_free();
+            assert!(compl_list_is_empty());
+            COMPL_STRINGS_HT.with(|cell| {
+                assert_eq!(
+                    cell.borrow().capacity(),
+                    0,
+                    "completion teardown retained the duplicate index"
+                );
+            });
+        }
+    }
 
     #[test]
     fn strip_caret_numbers_in_place_strips_max_matches_suffixes() {

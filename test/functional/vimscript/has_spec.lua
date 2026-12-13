@@ -65,6 +65,15 @@ describe('has()', function()
     end
   end)
 
+  it('matches the requested Lua runtime', function()
+    local expected = os.getenv('NVIM_TEST_EXPECT_PUC_LUA')
+    if not expected then
+      pending('no expected Lua runtime supplied for this binary')
+      return
+    end
+    eq(expected == '1', n.exec_lua('return jit == nil'))
+  end)
+
   it('"terminfo"', function()
     local expected = os.getenv('NVIM_TEST_EXPECT_TERMINFO')
     if expected then

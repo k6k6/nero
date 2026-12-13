@@ -12,8 +12,8 @@ use crate::eval::decode::{
     K_MP_EXT, K_MP_INTEGER, K_MP_MAP, decode_create_map_special_dict, decode_string,
 };
 use crate::eval::encode::{
-    K_MP_ARRAY, K_MP_BOOLEAN, K_MP_FLOAT, K_MP_NIL, K_MP_STRING, MPContainerRef, MPConvStackData,
-    MPConvStackVal, encode_vim_list_to_buf,
+    K_MP_ARRAY, K_MP_BOOLEAN, K_MP_FLOAT, K_MP_NIL, K_MP_STRING, MPContainerRef, MPConvStack,
+    MPConvStackData, MPConvStackVal, encode_vim_list_to_buf,
 };
 use crate::eval::typval::{
     TvValue, TypVal, VAR_UNLOCKED, VarType, tv_blob_len, tv_clear, tv_copy, tv_dict_add,
@@ -518,7 +518,7 @@ fn lua_check_self_reference(
     lstate: *mut lua_State,
     container: MPContainerRef,
     val_copy_id: &mut i64,
-    mpstack: &[MPConvStackVal],
+    mpstack: &MPConvStack,
     copy_id: i64,
 ) -> bool {
     if *val_copy_id != copy_id {
@@ -546,7 +546,7 @@ fn lua_check_self_reference(
 
 fn lua_convert_one_value(
     lstate: *mut lua_State,
-    mpstack: &mut Vec<MPConvStackVal>,
+    mpstack: &mut MPConvStack,
     tv: &mut TypVal,
     copy_id: i64,
 ) -> bool {
@@ -862,7 +862,7 @@ fn lua_convert_one_value(
 
 fn encode_vim_to_lua(lstate: *mut lua_State, top_tv: &mut TypVal) -> bool {
     let copy_id = get_copy_id_for(top_tv);
-    let mut mpstack: Vec<MPConvStackVal> = Vec::new();
+    let mut mpstack = MPConvStack::new();
 
     if !lua_convert_one_value(lstate, &mut mpstack, top_tv, copy_id) {
         return false;
@@ -996,6 +996,28 @@ pub fn nlua_push_boolean(lstate: *mut lua_State, b: Boolean, _flags: i32) {
 
 /// Convert given `Dict` to Lua table (`nlua_push_Dict`).
 pub fn nlua_push_dict(lstate: *mut lua_State, mut dict: Dict, flags: i32) {
+    if let Some(items) = dict
+        .items
+        .as_mut()
+        .and_then(std::rc::Rc::get_mut)
+        .filter(|items| items.len() >= dict.size)
+    {
+        lua_createtable_safe(lstate, 0, dict.size as i32);
+        if dict.size == 0 {
+            nlua_pushref(lstate, crate::globals::nlua_global_refs().empty_dict_ref);
+            let _ = lua_setmetatable_safe(lstate, -2);
+        }
+        for item in &mut items[..dict.size] {
+            lua_push_bytes(lstate, item.key.as_bytes());
+            nlua_push_owned_object(lstate, &mut item.value, flags);
+            lua_rawset_safe(lstate, -3);
+        }
+    } else {
+        nlua_push_dict_value(lstate, &mut dict, flags);
+    }
+}
+
+fn nlua_push_dict_value(lstate: *mut lua_State, dict: &mut Dict, flags: i32) {
     lua_createtable_safe(lstate, 0, dict.size as i32);
     if dict.size == 0 {
         nlua_pushref(lstate, crate::globals::nlua_global_refs().empty_dict_ref);
@@ -1018,6 +1040,52 @@ pub fn nlua_push_dict(lstate: *mut lua_State, mut dict: Dict, flags: i32) {
 
 /// Convert given `Array` to Lua table (`nlua_push_Array`).
 pub fn nlua_push_array(lstate: *mut lua_State, mut array: Array, flags: i32) {
+    if let Some(items) = array
+        .items
+        .as_mut()
+        .and_then(std::rc::Rc::get_mut)
+        .filter(|items| items.len() >= array.size)
+    {
+        lua_createtable_safe(lstate, array.size as i32, 0);
+        for (i, item) in items[..array.size].iter_mut().enumerate() {
+            nlua_push_owned_object(lstate, item, flags);
+            lua_rawseti_safe(lstate, -2, (i as i32) + 1);
+        }
+    } else {
+        nlua_push_array_value(lstate, &mut array, flags);
+    }
+}
+
+#[inline(always)]
+fn nlua_push_owned_object(lstate: *mut lua_State, obj: &mut Object, flags: i32) {
+    match obj {
+        Object::Unset | Object::Nil => {
+            if (flags & K_NLUA_PUSH_SPECIAL) != 0 {
+                lua_pushnil_safe(lstate);
+            } else {
+                nlua_pushref(lstate, crate::globals::nlua_global_refs().nil_ref);
+            }
+        }
+        Object::LuaRef(value) => {
+            nlua_pushref(lstate, *value);
+            if (flags & K_NLUA_PUSH_FREE_REFS) != 0 {
+                api_free_luaref(*value);
+                *value = LUA_NOREF;
+            }
+        }
+        Object::Boolean(value) => nlua_push_boolean(lstate, *value, flags),
+        Object::Integer(value) => nlua_push_integer(lstate, *value, flags),
+        Object::Float(value) => nlua_push_float(lstate, *value, flags),
+        Object::String(value) => lua_push_bytes(lstate, value.as_bytes()),
+        Object::Array(array) => nlua_push_array(lstate, std::mem::take(array), flags),
+        Object::Dict(dict) => nlua_push_dict(lstate, std::mem::take(dict), flags),
+        Object::Buffer(value) | Object::Window(value) | Object::Tabpage(value) => {
+            nlua_push_handle(lstate, *value as ObjHandle, flags);
+        }
+    }
+}
+
+fn nlua_push_array_value(lstate: *mut lua_State, array: &mut Array, flags: i32) {
     lua_createtable_safe(lstate, array.size as i32, 0);
     if (flags & K_NLUA_PUSH_FREE_REFS) != 0 {
         for (i, item) in array.as_mut_slice().iter_mut().enumerate() {
@@ -1081,6 +1149,7 @@ fn nlua_push_object_ref(lstate: *mut lua_State, obj: &Object, flags: i32) {
 }
 
 /// Convert given `Object` to Lua value (`nlua_push_Object`).
+#[inline(always)]
 pub fn nlua_push_object(lstate: *mut lua_State, obj: &mut Object, flags: i32) {
     if (flags & K_NLUA_PUSH_FREE_REFS) == 0 {
         nlua_push_object_ref(lstate, obj, flags);
@@ -1103,25 +1172,8 @@ pub fn nlua_push_object(lstate: *mut lua_State, obj: &mut Object, flags: i32) {
         Object::Integer(value) => nlua_push_integer(lstate, *value, flags),
         Object::Float(value) => nlua_push_float(lstate, *value, flags),
         Object::String(value) => lua_push_bytes(lstate, value.as_bytes()),
-        Object::Array(arr) => {
-            lua_createtable_safe(lstate, arr.size as i32, 0);
-            for (i, item) in arr.as_mut_slice().iter_mut().enumerate() {
-                nlua_push_object(lstate, item, flags);
-                lua_rawseti_safe(lstate, -2, (i as i32) + 1);
-            }
-        }
-        Object::Dict(dict) => {
-            lua_createtable_safe(lstate, 0, dict.size as i32);
-            if dict.size == 0 {
-                nlua_pushref(lstate, crate::globals::nlua_global_refs().empty_dict_ref);
-                let _ = lua_setmetatable_safe(lstate, -2);
-            }
-            for item in dict.as_mut_slice() {
-                lua_push_bytes(lstate, item.key.as_bytes());
-                nlua_push_object(lstate, &mut item.value, flags);
-                lua_rawset_safe(lstate, -3);
-            }
-        }
+        Object::Array(arr) => nlua_push_array_value(lstate, arr, flags),
+        Object::Dict(dict) => nlua_push_dict_value(lstate, dict, flags),
         Object::Buffer(value) | Object::Window(value) | Object::Tabpage(value) => {
             nlua_push_handle(lstate, *value as ObjHandle, flags);
         }
@@ -1753,6 +1805,76 @@ impl TVPopStackItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_container_push_preserves_shared_values_and_logical_lengths() {
+        struct State(std::ptr::NonNull<lua_State>);
+        impl Drop for State {
+            fn drop(&mut self) {
+                lua_close_safe(self.0.as_ptr());
+            }
+        }
+        let state = State(std::ptr::NonNull::new(luaL_newstate_safe()).unwrap());
+        let lstate = state.0.as_ptr();
+
+        fn check_result(lstate: *mut lua_State, array: bool) {
+            assert_eq!(nlua_gettop(lstate), 1);
+            if array {
+                assert_eq!(lua_objlen_safe(lstate, -1), 1);
+                lua_rawgeti_safe(lstate, -1, 1);
+            }
+            lua_getfield(lstate, -1, c"not-exported");
+            assert!(lua_isnil(lstate, -1));
+            lua_pop(lstate, 1);
+            lua_getfield(lstate, -1, c"values");
+            assert_eq!(lua_objlen_safe(lstate, -1), 2);
+            lua_rawgeti_safe(lstate, -1, 1);
+            assert_eq!(lua_tolstring_bytes(lstate, -1), b"before\0after");
+            lua_pop(lstate, 1);
+            lua_rawgeti_safe(lstate, -1, 2);
+            assert_eq!(lua_tointeger_safe(lstate, -1), 17);
+            lua_settop_safe(lstate, 0);
+        }
+
+        for flags in [0, K_NLUA_PUSH_FREE_REFS] {
+            let mut child = Array::with_capacity(4);
+            child[0] = Object::String(NvimString::from_bytes(b"before\0after"));
+            child[1] = Object::Integer(17);
+            child[3] = Object::Integer(99);
+            child.size = 2;
+            let mut dict = Dict::with_capacity(3);
+            dict[0] = KeyValuePair {
+                key: NvimString::from_static_cstr(c"values"),
+                value: Object::Array(child.clone()),
+            };
+            dict[2] = KeyValuePair {
+                key: NvimString::from_static_cstr(c"not-exported"),
+                value: Object::Integer(99),
+            };
+            dict.size = 1;
+            let mut array = Array::with_capacity(3);
+            array[0] = Object::Dict(dict.clone());
+            array[2] = Object::Integer(99);
+            array.size = 1;
+
+            nlua_push_array(lstate, array.clone(), flags);
+            check_result(lstate, true);
+            nlua_push_array(lstate, array, flags);
+            check_result(lstate, true);
+            nlua_push_dict(lstate, dict.clone(), flags);
+            check_result(lstate, false);
+            nlua_push_dict(lstate, dict, flags);
+            check_result(lstate, false);
+            assert_eq!(child.as_slice().len(), 2);
+            assert_eq!(child[0].as_string().unwrap().as_bytes(), b"before\0after");
+            assert_eq!(child[1].as_integer(), Some(17));
+            nlua_push_array(lstate, child, flags);
+            assert_eq!(lua_objlen_safe(lstate, -1), 2);
+            lua_rawgeti_safe(lstate, -1, 1);
+            assert_eq!(lua_tolstring_bytes(lstate, -1), b"before\0after");
+            lua_settop_safe(lstate, 0);
+        }
+    }
 
     #[test]
     fn keyset_link_and_nil_obj_defaults() {

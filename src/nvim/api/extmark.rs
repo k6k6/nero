@@ -2,9 +2,8 @@
 #![forbid(unsafe_code)]
 
 use crate::api::private::helpers::{
-    MAXLNUM, add_c, api_error, api_typename, array_obj, boolean_obj, cstr_as_string, dict_obj,
-    find_window_by_handle, has_key, integer_obj, object_to_hl_id, put_c, string_obj,
-    string_to_cstr,
+    MAXLNUM, api_error, api_typename, array_obj, boolean_obj, cstr_as_string, dict_obj,
+    find_window_by_handle, has_key, integer_obj, object_to_hl_id, string_obj, string_to_cstr,
 };
 use crate::api::private::validate::{
     Array, Dict, Error, ErrorType, KeyValuePair, NvimString, Object, ObjectType, api_err_exp,
@@ -54,8 +53,6 @@ use crate::sign::init_sign_text;
 use crate::window::WinInfoInfo;
 
 use crate::cursor::{Colnr, CursorPos, Linenr};
-
-const SET_EXTMARK_TABLE_SIZE: usize = 37;
 
 const KEYSET_OPTIDX_GET_EXTMARK_HL_NAME: u64 = 2;
 const KEYSET_OPTIDX_GET_EXTMARKS_TYPE: u64 = 1;
@@ -298,94 +295,72 @@ pub fn ns_initialized(ns: u32) -> bool {
 
 // DLLEXPORT Array virt_text_to_array(VirtText vt, bool hl_name, Arena *arena);
 pub fn virt_text_to_array(vt: &[VirtTextChunk], hl_name: bool) -> Array {
-    let mut chunks = Array::with_capacity(vt.len());
-    let mut i = 0usize;
-    while i < vt.len() {
-        let mut j = i;
-        while j < vt.len() {
-            if vt[j].text.is_some() {
-                break;
-            }
-            j += 1;
-        }
-
-        let mut hl_array = Array::with_capacity(if i < j { j - i + 1 } else { 0 });
-        while i < j {
-            let hl_id = vt[i].hl_id;
-            if hl_id >= 0 {
-                add_c(&mut hl_array, hl_group_name(hl_id, hl_name));
-            }
-            i += 1;
-        }
-
-        let hl_id = vt[i].hl_id;
-        let mut chunk = Array::with_capacity(2);
-        add_c(
-            &mut chunk,
-            string_obj(cstr_as_string(vt[i].text.as_deref())),
-        );
-        if hl_array.size > 0 {
-            if hl_id >= 0 {
-                add_c(&mut hl_array, hl_group_name(hl_id, hl_name));
-            }
-            add_c(&mut chunk, array_obj(hl_array));
-        } else if hl_id >= 0 {
-            add_c(&mut chunk, hl_group_name(hl_id, hl_name));
-        }
-        add_c(&mut chunks, array_obj(chunk));
-        i += 1;
+    if vt.is_empty() {
+        return Array::new();
     }
-    chunks
+    let groups = vt.iter().filter(|chunk| chunk.text.is_some()).count();
+    Array::build(groups, |items| {
+        for group in vt.split_inclusive(|chunk| chunk.text.is_some()) {
+            let (chunk, preceding) = group.split_last().unwrap();
+            let text = chunk
+                .text
+                .as_ref()
+                .expect("virtual text highlight stack must end with text");
+            let stacked = preceding.iter().filter(|chunk| chunk.hl_id >= 0).count();
+            let highlight_count = stacked + usize::from(chunk.hl_id >= 0);
+            items.push(array_obj(Array::build(
+                1 + usize::from(highlight_count > 0),
+                |chunk_items| {
+                    chunk_items.push(string_obj(NvimString::from(text.clone())));
+                    if stacked > 0 {
+                        chunk_items.push(array_obj(Array::build(highlight_count, |highlights| {
+                            highlights.extend(
+                                group
+                                    .iter()
+                                    .filter(|chunk| chunk.hl_id >= 0)
+                                    .map(|chunk| hl_group_name(chunk.hl_id, hl_name)),
+                            );
+                        })));
+                    } else if chunk.hl_id >= 0 {
+                        chunk_items.push(hl_group_name(chunk.hl_id, hl_name));
+                    }
+                },
+            )));
+        }
+    })
 }
 
 fn extmark_to_array(extmark: MTPair, id: bool, add_dict: bool, hl_name: bool) -> Array {
     let start = extmark.start;
-    let mut rv = Array::with_capacity(4);
-    if id {
-        add_c(&mut rv, integer_obj(i64::from(start.id)));
-    }
-    add_c(&mut rv, integer_obj(i64::from(start.pos.row)));
-    add_c(&mut rv, integer_obj(i64::from(start.pos.col)));
-
-    if add_dict {
-        let mut dict = Dict::with_capacity(SET_EXTMARK_TABLE_SIZE);
-        put_c(&mut dict, c"ns_id", integer_obj(i64::from(start.ns)));
-        put_c(&mut dict, c"right_gravity", boolean_obj(mt_right(start)));
-
-        if mt_paired(start) {
-            put_c(
-                &mut dict,
-                c"end_row",
-                integer_obj(i64::from(extmark.end_pos.row)),
-            );
-            put_c(
-                &mut dict,
-                c"end_col",
-                integer_obj(i64::from(extmark.end_pos.col)),
-            );
-            put_c(
-                &mut dict,
-                c"end_right_gravity",
-                boolean_obj(extmark.end_right_gravity),
-            );
+    Array::build(2 + usize::from(id) + usize::from(add_dict), |items| {
+        if id {
+            items.push(integer_obj(i64::from(start.id)));
         }
+        items.push(integer_obj(i64::from(start.pos.row)));
+        items.push(integer_obj(i64::from(start.pos.col)));
+        if add_dict {
+            items.push(dict_obj(Dict::build(8, |dict| {
+                dict.push_static(c"ns_id", integer_obj(i64::from(start.ns)));
+                dict.push_static(c"right_gravity", boolean_obj(mt_right(start)));
 
-        if mt_no_undo(start) {
-            put_c(&mut dict, c"undo_restore", boolean_obj(false));
+                if mt_paired(start) {
+                    dict.push_static(c"end_row", integer_obj(i64::from(extmark.end_pos.row)));
+                    dict.push_static(c"end_col", integer_obj(i64::from(extmark.end_pos.col)));
+                    dict.push_static(c"end_right_gravity", boolean_obj(extmark.end_right_gravity));
+                }
+                if mt_no_undo(start) {
+                    dict.push_static(c"undo_restore", boolean_obj(false));
+                }
+                if mt_invalidate(start) {
+                    dict.push_static(c"invalidate", boolean_obj(true));
+                }
+                if mt_invalid(start) {
+                    dict.push_static(c"invalid", boolean_obj(true));
+                }
+                decor_to_dict_legacy(dict, mt_decor(start), hl_name);
+            })));
         }
-
-        if mt_invalidate(start) {
-            put_c(&mut dict, c"invalidate", boolean_obj(true));
-        }
-        if mt_invalid(start) {
-            put_c(&mut dict, c"invalid", boolean_obj(true));
-        }
-
-        decor_to_dict_legacy(&mut dict, mt_decor(start), hl_name);
-        add_c(&mut rv, dict_obj(dict));
-    }
-
-    rv
+    })
 }
 
 /// Gets the position (0-indexed) of an |extmark|.
@@ -574,27 +549,19 @@ pub fn nvim_buf_get_extmarks(
         opts.overlap,
     );
 
-    let mut rv = Array::with_capacity(marks.len().min(rv_limit));
     if reverse {
-        for &mark in marks.iter().rev() {
-            if rv.size >= rv_limit {
-                break;
-            }
-            add_c(
-                &mut rv,
-                array_obj(extmark_to_array(mark, true, details, hl_name)),
-            );
-        }
+        Ok(marks
+            .iter()
+            .rev()
+            .take(rv_limit)
+            .map(|&mark| array_obj(extmark_to_array(mark, true, details, hl_name)))
+            .collect())
     } else {
-        for &mark in &marks {
-            add_c(
-                &mut rv,
-                array_obj(extmark_to_array(mark, true, details, hl_name)),
-            );
-        }
+        Ok(marks
+            .iter()
+            .map(|&mark| array_obj(extmark_to_array(mark, true, details, hl_name)))
+            .collect())
     }
-
-    Ok(rv)
 }
 
 /// Creates or updates an |extmark|.
@@ -1585,7 +1552,7 @@ pub fn parse_virt_text(
         w += mb_string2cells(text_cstr.as_bytes());
 
         virt_text.push(VirtTextChunk {
-            text: Some(crate::option_vars::RcCStr::from_cstring(text_cstr)),
+            text: Some(text_cstr.into()),
             hl_id,
         });
     }
@@ -1730,6 +1697,35 @@ mod tests {
     use crate::marktree::{
         MT_FLAG_INVALIDATE, MT_FLAG_PAIRED, MT_FLAG_RIGHT_GRAVITY, MTKey, MTPos,
     };
+
+    #[test]
+    fn virtual_text_snapshots_share_storage_through_replacement() {
+        let text: std::rc::Rc<std::ffi::CStr> =
+            std::rc::Rc::from(c"Unused declaration: check the result and its callers");
+        let owner = std::rc::Rc::downgrade(&text);
+        let bytes = text.as_ptr().cast::<u8>();
+        let mut chunks = [VirtTextChunk {
+            text: Some(text),
+            hl_id: -1,
+        }];
+        let snapshot = virt_text_to_array(&chunks, false);
+        chunks[0].text = Some(std::rc::Rc::from(c"replacement"));
+        drop(chunks);
+
+        let Object::Array(chunk) = &snapshot[0] else {
+            panic!("expected a virtual-text chunk");
+        };
+        let Object::String(text) = &chunk[0] else {
+            panic!("expected virtual text");
+        };
+        assert_eq!(
+            text.as_bytes(),
+            b"Unused declaration: check the result and its callers"
+        );
+        assert_eq!(text.as_bytes().as_ptr(), bytes);
+        drop(snapshot);
+        assert!(owner.upgrade().is_none());
+    }
 
     #[test]
     fn mt_key_flag_predicates() {

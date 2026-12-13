@@ -255,18 +255,18 @@ pub fn internal_format(
         if do_comments {
             let line = crate::cursor::get_cursor_line_slice();
             leader_len = get_leader_len(&line, None, false, true);
-            if leader_len == 0 && curbuf().b_p_cin.get() {
-                let comment_start = check_linecomment(&line);
-                if comment_start != MAXCOL {
-                    leader_len = get_leader_len(
-                        &line[(comment_start as usize).min(line.len())..],
-                        None,
-                        false,
-                        true,
-                    );
-                    if leader_len != 0 {
-                        leader_len += comment_start;
-                    }
+            if leader_len == 0
+                && curbuf().b_p_cin.get()
+                && let Some(comment_start) = check_linecomment(&line)
+            {
+                leader_len = get_leader_len(
+                    &line[(comment_start as usize).min(line.len())..],
+                    None,
+                    false,
+                    true,
+                );
+                if leader_len != 0 {
+                    leader_len += comment_start;
                 }
             }
         } else {
@@ -1061,7 +1061,7 @@ pub fn format_lines(line_count: Linenr, avoid_fex: bool) {
                 && (!next_leader_flags
                     .as_ref()
                     .is_some_and(|f| f.to_bytes().starts_with(b"://"))
-                    || check_linecomment(&crate::cursor::get_cursor_line_slice()) == MAXCOL)
+                    || check_linecomment(&crate::cursor::get_cursor_line_slice()).is_none())
             {
                 is_end_par = true;
             }

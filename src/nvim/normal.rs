@@ -5736,7 +5736,7 @@ fn nv_percent(cap: &mut Cmdarg) {
             && buf_has_cstyle_comments()
         {
             let comment_col = check_linecomment(&crate::cursor::get_cursor_line_slice());
-            if comment_col == MAXCOL || curwin().w_cursor.get().col < comment_col {
+            if comment_col.is_none_or(|col| curwin().w_cursor.get().col < col) {
                 flags = FM_SKIPCOMM;
             }
         }

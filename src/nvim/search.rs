@@ -2089,7 +2089,7 @@ pub fn findmatchlimit(
     let mut traveled: i64 = 0;
     let mut ignore_cend = false;
     let mut match_escaped: i32 = 0;
-    let mut comment_col: i32 = MAXCOL;
+    let mut comment_col = None;
     let mut lispcomm = false;
     let lisp = curbuf().b_p_lisp.get();
     let skip_comments = (flags & FM_SKIPCOMM) != 0;
@@ -2277,21 +2277,20 @@ pub fn findmatchlimit(
         line = crate::memline::ml_get_slice(pos.lnum);
         comment_col = check_linecomment(&line);
     }
-    if lisp && comment_col != MAXCOL && pos.col > comment_col {
+    if lisp && comment_col.is_some_and(|col| pos.col > col) {
         lispcomm = true;
     }
     if skip_comments
         && !in_block_comment
-        && comment_col != MAXCOL
         && backwards
-        && pos.col > comment_col
+        && let Some(col) = comment_col.filter(|&col| pos.col > col)
     {
-        pos.col = comment_col;
+        pos.col = col;
     }
 
     while !input_state().got_int.get() {
         if backwards {
-            if lispcomm && pos.col < comment_col {
+            if lispcomm && comment_col.is_none_or(|col| pos.col < col) {
                 break;
             }
             if pos.col == 0 {
@@ -2313,18 +2312,16 @@ pub fn findmatchlimit(
                 if comment_dir != 0 || lisp || skip_comments {
                     comment_col = check_linecomment(&line);
                 }
-                if (lisp || (skip_comments && !in_block_comment && pos.col > comment_col))
-                    && comment_col != MAXCOL
+                if let Some(col) = comment_col
+                    && (lisp || (skip_comments && !in_block_comment && pos.col > col))
                 {
-                    pos.col = comment_col;
+                    pos.col = col;
                 }
             } else {
                 pos.col -= 1;
                 pos.col -= crate::mbyte::utf_head_off_slice(&line, pos.col as usize);
             }
-        } else if (pos.col as usize) >= line.len()
-            || (lisp && comment_col != MAXCOL && pos.col == comment_col)
-        {
+        } else if (pos.col as usize) >= line.len() || (lisp && comment_col == Some(pos.col)) {
             if pos.lnum == curbuf().b_ml.ml_line_count.get() || lispcomm {
                 break;
             }
@@ -2355,7 +2352,7 @@ pub fn findmatchlimit(
                     && col_u > 0
                     && line.get(col_u - 1) == Some(&b'*')
                     && line.get(col_u) == Some(&b'/')
-                    && (comment_col == MAXCOL || pos.col < comment_col)
+                    && comment_col.is_none_or(|col| pos.col < col)
                 {
                     in_block_comment = true;
                 } else if in_block_comment
@@ -2368,7 +2365,7 @@ pub fn findmatchlimit(
             } else if !in_block_comment
                 && line.get(col_u) == Some(&b'/')
                 && line.get(col_u + 1) == Some(&b'*')
-                && (comment_col == MAXCOL || pos.col < comment_col)
+                && comment_col.is_none_or(|col| pos.col < col)
             {
                 in_block_comment = true;
             } else if in_block_comment
@@ -2418,7 +2415,7 @@ pub fn findmatchlimit(
             } else if line.get(col_u - 1) == Some(&b'/')
                 && line.get(col_u) == Some(&b'*')
                 && (col_u == 1 || line.get(col_u - 2) != Some(&b'*'))
-                && pos.col < comment_col
+                && comment_col.is_none_or(|col| pos.col < col)
             {
                 count += 1;
                 match_pos = pos;
@@ -2426,7 +2423,9 @@ pub fn findmatchlimit(
             } else if line.get(col_u - 1) == Some(&b'*') && line.get(col_u) == Some(&b'/') {
                 if count > 0 {
                     pos = match_pos;
-                } else if col_u > 1 && line.get(col_u - 2) == Some(&b'/') && pos.col <= comment_col
+                } else if col_u > 1
+                    && line.get(col_u - 2) == Some(&b'/')
+                    && comment_col.is_none_or(|col| pos.col <= col)
                 {
                     pos.col -= 2;
                 } else if ignore_cend {
@@ -2557,7 +2556,7 @@ pub fn findmatchlimit(
                 }
 
                 if skip_comments
-                    && (in_block_comment || (comment_col != MAXCOL && pos.col >= comment_col))
+                    && (in_block_comment || comment_col.is_some_and(|col| pos.col >= col))
                 {
                     continue;
                 }

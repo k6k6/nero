@@ -2332,6 +2332,22 @@ mod tests {
     use super::*;
     use crate::api::command::is_user_cmdidx;
 
+    #[cfg(feature = "puc-lua")]
+    #[test]
+    fn explicit_puc_runtime_has_no_jit() {
+        struct State(std::ptr::NonNull<lua_State>);
+        impl Drop for State {
+            fn drop(&mut self) {
+                lua_close_safe(self.0.as_ptr());
+            }
+        }
+        let state = State(std::ptr::NonNull::new(luaL_newstate_safe()).unwrap());
+        let lstate = state.0.as_ptr();
+        luaL_openlibs_safe(lstate);
+        lua_getglobal(lstate, c"jit");
+        assert!(lua_isnil(lstate, -1));
+    }
+
     #[test]
     fn mode_ret_and_user_cmdidx_helpers_work() {
         assert_eq!(mode_ret(K_RET_OBJECT), 1);

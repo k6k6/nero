@@ -12,8 +12,8 @@ use crate::errors::*;
 
 use crate::buffer::{DO_NOT_FREE_CNT, FileBuf, VAR_FIXED};
 use crate::eval::encode::{
-    ENCODE_BOOL_VAR_NAMES, ENCODE_SPECIAL_VAR_NAMES, MPConvPartialStage, MPConvStackData,
-    MPConvStackVal, encode_tv2echo, encode_tv2string,
+    ENCODE_BOOL_VAR_NAMES, ENCODE_SPECIAL_VAR_NAMES, MPConvPartialStage, MPConvStack,
+    MPConvStackData, MPConvStackVal, encode_tv2echo, encode_tv2string,
 };
 use crate::eval::executor::eexe_mod_op;
 use crate::eval::gc::{gc_register_dict, gc_register_list, gc_unregister_dict, gc_unregister_list};
@@ -1793,23 +1793,24 @@ pub const fn tv_initial_value() -> TypVal {
     }
 }
 
-const LISTITEM_POOL_CAP: usize = 65536;
+// Cached nodes can pin surrounding allocations from a discarded large value.
+const LISTITEM_POOL_CAP: usize = 128;
 const TVLIST_POOL_CAP: usize = 16384;
 const TVDICT_POOL_CAP: usize = 4096;
-const DICTITEM_POOL_CAP: usize = 16384;
+const DICTITEM_POOL_CAP: usize = 1024;
 
 thread_local! {
-    static LISTITEM_POOL: std::cell::RefCell<Vec<std::rc::Rc<Listitem>>> = const {
-        std::cell::RefCell::new(Vec::new())
+    static LISTITEM_POOL: std::cell::RefCell<Vec<std::rc::Rc<Listitem>>> = {
+        std::cell::RefCell::new(Vec::with_capacity(LISTITEM_POOL_CAP))
     };
-    static TVLIST_POOL: std::cell::RefCell<Vec<std::rc::Rc<TvList>>> = const {
-        std::cell::RefCell::new(Vec::new())
+    static TVLIST_POOL: std::cell::RefCell<Vec<std::rc::Rc<TvList>>> = {
+        std::cell::RefCell::new(Vec::with_capacity(TVLIST_POOL_CAP))
     };
-    static TVDICT_POOL: std::cell::RefCell<Vec<std::rc::Rc<TvDict>>> = const {
-        std::cell::RefCell::new(Vec::new())
+    static TVDICT_POOL: std::cell::RefCell<Vec<std::rc::Rc<TvDict>>> = {
+        std::cell::RefCell::new(Vec::with_capacity(TVDICT_POOL_CAP))
     };
-    static DICTITEM_POOL: std::cell::RefCell<Vec<std::rc::Rc<Dictitem>>> = const {
-        std::cell::RefCell::new(Vec::new())
+    static DICTITEM_POOL: std::cell::RefCell<Vec<std::rc::Rc<Dictitem>>> = {
+        std::cell::RefCell::new(Vec::with_capacity(DICTITEM_POOL_CAP))
     };
 }
 
@@ -4846,11 +4847,7 @@ fn nothing_conv_func_end(pt: PartialId, copy_id: i64) {
     partial_unref(Some(pt));
 }
 
-fn nothing_convert_one_value(
-    mpstack: &mut Vec<MPConvStackVal>,
-    tv: &mut TypVal,
-    copy_id: i64,
-) -> bool {
+fn nothing_convert_one_value(mpstack: &mut MPConvStack, tv: &mut TypVal, copy_id: i64) -> bool {
     tv.v_lock = VAR_UNLOCKED;
     match tv.var_type() {
         VarType::VarString => {
@@ -4958,7 +4955,7 @@ fn nothing_convert_one_value(
 fn encode_vim_to_nothing(top_tv: &mut TypVal) -> bool {
     let copy_id = get_copy_id_for(top_tv);
 
-    let mut mpstack: Vec<MPConvStackVal> = Vec::new();
+    let mut mpstack = MPConvStack::new();
     if !nothing_convert_one_value(&mut mpstack, top_tv, copy_id) {
         return false;
     }
@@ -5911,6 +5908,38 @@ pub fn check_repeat_count(slen: Varnumber, n: Varnumber) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_value_teardown_bounds_retained_allocations() {
+        let _editor = crate::main_init::test_editor();
+        LISTITEM_POOL.with(|pool| pool.borrow_mut().clear());
+        DICTITEM_POOL.with(|pool| pool.borrow_mut().clear());
+        let before = crate::alloc_count::allocation_balance();
+        let list = tv_list_alloc(8192);
+        for _ in 0..8192 {
+            let dict = tv_dict_alloc();
+            for key in [
+                c"word",
+                c"abbr",
+                c"menu",
+                c"kind",
+                c"info",
+                c"abbr_hlgroup",
+                c"kind_hlgroup",
+                c"user_data",
+            ] {
+                assert!(tv_dict_add_nr(&dict, key, 42));
+            }
+            tv_list_append_dict(&list, Some(&dict));
+        }
+        tv_list_free(Some(&list));
+        drop(list);
+        let retained = crate::alloc_count::allocation_balance() - before;
+        assert!(
+            retained < 4096,
+            "{retained} allocations remain after teardown"
+        );
+    }
 
     #[test]
     fn test_tv_list_operations() {

@@ -58,6 +58,7 @@ use crate::ui::{
 };
 use std::ffi::CStr;
 use std::io::Write;
+use std::rc::Rc;
 
 const MAX_HL_ID: i32 = 20000;
 const MAX_SYN_NAME: usize = 200;
@@ -104,7 +105,7 @@ pub struct ColorNameTable {
 
 #[derive(Clone, PartialEq, Eq)]
 struct HlGroup {
-    sg_name: std::ffi::CString,
+    sg_name: Rc<CStr>,
     sg_cleared: bool,
     sg_attr: i32,
     sg_link: i32,
@@ -131,7 +132,7 @@ struct HlGroup {
 impl HlGroup {
     fn new() -> Self {
         Self {
-            sg_name: std::ffi::CString::default(),
+            sg_name: Rc::from(c""),
             sg_cleared: false,
             sg_attr: 0,
             sg_link: 0,
@@ -839,7 +840,7 @@ pub fn highlight_num_groups() -> i32 {
 }
 
 pub fn highlight_group_name(id: i32) -> std::ffi::CString {
-    with_hl_group(id as usize, |g| g.sg_name.clone())
+    with_hl_group(id as usize, |g| g.sg_name.as_ref().to_owned())
 }
 
 pub fn highlight_link_id(id: i32) -> i32 {
@@ -1837,7 +1838,7 @@ pub fn ns_get_hl_defs(ns_id: NS, opts: &mut KeyDictGetHighlight) -> Result<Dict,
         }
         let target_id = if link { i } else { syn_get_final_id(i) };
         let target_name = with_hl_group((target_id - 1) as usize, |g| {
-            NvimString::from_bytes(g.sg_name.as_bytes())
+            NvimString::from(g.sg_name.clone())
         });
         put_c(&mut rv, target_name, dict_obj(attrs));
     }
@@ -2148,7 +2149,16 @@ pub fn syn_id2name(id: i32) -> std::ffi::CString {
     if id <= 0 || id > hl_len() {
         return std::ffi::CString::default();
     }
-    with_hl_group((id - 1) as usize, |g| g.sg_name.clone())
+    with_hl_group((id - 1) as usize, |g| g.sg_name.as_ref().to_owned())
+}
+
+pub fn syn_id2name_string(id: i32) -> Option<NvimString> {
+    if id <= 0 || id > hl_len() {
+        return None;
+    }
+    Some(with_hl_group((id - 1) as usize, |g| {
+        NvimString::from(g.sg_name.clone())
+    }))
 }
 
 pub fn syn_check_group(name: &[u8]) -> i32 {
@@ -2198,7 +2208,7 @@ fn syn_add_group(name_slice: &[u8]) -> i32 {
 
     let name_u_bytes: Vec<u8> = name_slice.iter().map(u8::to_ascii_uppercase).collect();
     let mut hlg = HlGroup::new();
-    hlg.sg_name = std::ffi::CString::new(name_slice).unwrap();
+    hlg.sg_name = std::ffi::CString::new(name_slice).unwrap().into();
     hlg.sg_rgb_bg = -1;
     hlg.sg_rgb_fg = -1;
     hlg.sg_rgb_sp = -1;
@@ -2545,7 +2555,9 @@ pub fn get_highlight_name_ext(idx: i32, skip_cleared: bool) -> Option<std::ffi::
     } else if idx >= len {
         return None;
     }
-    Some(with_hl_group(idx as usize, |g| g.sg_name.clone()))
+    Some(with_hl_group(idx as usize, |g| {
+        g.sg_name.as_ref().to_owned()
+    }))
 }
 
 pub fn name_to_color(name: &CStr, idx: &mut i32) -> RgbValue {
@@ -3342,6 +3354,36 @@ pub static COLOR_NAME_TABLE: [ColorNameTable; 707] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::private::validate::NvimStringData;
+
+    #[test]
+    fn api_highlight_names_share_storage_and_outlive_groups() {
+        let _editor = crate::main_init::test_editor();
+        let name = b"DiagnosticSnapshotNameLongerThanInline";
+        let (first, second) = {
+            let id = syn_check_group(name);
+            let first = syn_id2name_string(id).unwrap();
+            let second = syn_id2name_string(id).unwrap();
+            match (&first.data, &second.data) {
+                (NvimStringData::LocalCStr(a), NvimStringData::LocalCStr(b)) => {
+                    assert!(Rc::ptr_eq(a, b));
+                }
+                _ => panic!("highlight name snapshots must share their allocation"),
+            }
+            (first, second)
+        };
+        free_highlight();
+        assert_eq!(first.as_bytes(), name);
+        assert_eq!(second.as_bytes(), name);
+        assert_eq!(first.as_cstr().to_bytes(), name);
+        assert!(first.is_nul_terminated());
+
+        let mut changed = first.clone();
+        changed.as_bytes_with_nul_mut()[0] = b'd';
+        assert_eq!(changed.as_bytes()[0], b'd');
+        assert_eq!(first.as_bytes(), name);
+        assert_eq!(second.as_bytes(), name);
+    }
 
     #[test]
     fn color_name_table_is_sorted_and_terminated() {

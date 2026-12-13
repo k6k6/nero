@@ -73,6 +73,7 @@ pub enum NvimStringData {
     Static(&'static [u8]),
     Inline([u8; NVIM_STRING_INLINE_CAP + 1]),
     SharedCStr(std::sync::Arc<std::ffi::CStr>),
+    LocalCStr(Rc<std::ffi::CStr>),
     Packed(crate::option_vars::PackedText),
     Owned(Rc<Vec<u8>>),
 }
@@ -88,6 +89,16 @@ impl NvimStringData {
 pub struct NvimString {
     pub data: NvimStringData,
     pub size: usize,
+}
+
+impl From<Rc<std::ffi::CStr>> for NvimString {
+    #[inline]
+    fn from(s: Rc<std::ffi::CStr>) -> Self {
+        Self {
+            size: s.to_bytes().len(),
+            data: NvimStringData::LocalCStr(s),
+        }
+    }
 }
 
 impl From<crate::option_vars::RcCStr> for NvimString {
@@ -271,6 +282,7 @@ impl NvimString {
             NvimStringData::Static(s) => s.get(self.size) == Some(&0),
             NvimStringData::Inline(b) => b.get(self.size) == Some(&0),
             NvimStringData::SharedCStr(c) => c.to_bytes().len() == self.size,
+            NvimStringData::LocalCStr(c) => c.to_bytes().len() == self.size,
             NvimStringData::Owned(v) => v.get(self.size) == Some(&0),
         }
     }
@@ -291,6 +303,10 @@ impl NvimString {
             NvimStringData::Static(s) => &s[..self.size.min(s.len())],
             NvimStringData::Inline(b) => &b[..self.size.min(b.len())],
             NvimStringData::SharedCStr(c) => {
+                let b = c.to_bytes();
+                &b[..self.size.min(b.len())]
+            }
+            NvimStringData::LocalCStr(c) => {
                 let b = c.to_bytes();
                 &b[..self.size.min(b.len())]
             }
@@ -338,6 +354,7 @@ impl NvimString {
         }
         let shared = match &self.data {
             NvimStringData::SharedCStr(c) => Some(c.to_bytes_with_nul()),
+            NvimStringData::LocalCStr(c) => Some(c.to_bytes_with_nul()),
             NvimStringData::Packed(line) => Some(line.bytes_with_nul()),
             _ => None,
         };
@@ -407,6 +424,13 @@ impl NvimString {
             NvimStringData::Static(s) => s,
             NvimStringData::Inline(b) => &b[..(self.size + 1).min(b.len())],
             NvimStringData::SharedCStr(c) => {
+                if c.to_bytes().len() == self.size {
+                    return Some(c);
+                }
+                let s = c.to_bytes_with_nul();
+                &s[..(self.size + 1).min(s.len())]
+            }
+            NvimStringData::LocalCStr(c) => {
                 if c.to_bytes().len() == self.size {
                     return Some(c);
                 }
@@ -513,16 +537,63 @@ impl ObjectType {
     }
 }
 
-const ARRAY_VEC_POOL_CAP: usize = 1024;
-const DICT_VEC_POOL_CAP: usize = 1024;
+const API_VEC_POOL_CAP: usize = 16384;
+const API_VEC_POOL_BYTES: usize = 2 * 1024 * 1024;
+
+struct ApiVecPool<T> {
+    items: Vec<Rc<Vec<T>>>,
+    element_bytes: usize,
+}
+
+impl<T> ApiVecPool<T> {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            element_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Rc<Vec<T>>> {
+        let item = self.items.pop()?;
+        self.element_bytes -= item.capacity() * std::mem::size_of::<T>();
+        Some(item)
+    }
+
+    #[inline]
+    fn push(&mut self, item: Rc<Vec<T>>) {
+        debug_assert!(item.is_empty());
+        let bytes = item.capacity() * std::mem::size_of::<T>();
+        if self.items.len() < API_VEC_POOL_CAP && self.element_bytes + bytes <= API_VEC_POOL_BYTES {
+            self.element_bytes += bytes;
+            self.items.push(item);
+        }
+    }
+}
 
 thread_local! {
-    static ARRAY_VEC_POOL: std::cell::RefCell<Vec<Rc<Vec<Object>>>> = const {
-        std::cell::RefCell::new(Vec::new())
+    static ARRAY_VEC_POOL: std::cell::RefCell<ApiVecPool<Object>> = const {
+        std::cell::RefCell::new(ApiVecPool::new())
     };
-    static DICT_VEC_POOL: std::cell::RefCell<Vec<Rc<Vec<KeyValuePair>>>> = const {
-        std::cell::RefCell::new(Vec::new())
+    static DICT_VEC_POOL: std::cell::RefCell<ApiVecPool<KeyValuePair>> = const {
+        std::cell::RefCell::new(ApiVecPool::new())
     };
+}
+
+#[inline]
+fn take_api_vec<T>(
+    pool: &'static std::thread::LocalKey<std::cell::RefCell<ApiVecPool<T>>>,
+    capacity: usize,
+    pool_limit: usize,
+) -> Rc<Vec<T>> {
+    if capacity > 0
+        && capacity <= pool_limit
+        && let Some(items) = pool.try_with(|pool| pool.borrow_mut().pop()).ok().flatten()
+    {
+        items
+    } else {
+        Rc::new(Vec::with_capacity(capacity))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -541,9 +612,7 @@ impl Drop for Array {
         {
             v.clear();
             let _ = ARRAY_VEC_POOL.try_with(|pool| {
-                if let Ok(mut p) = pool.try_borrow_mut()
-                    && p.len() < ARRAY_VEC_POOL_CAP
-                {
+                if let Ok(mut p) = pool.try_borrow_mut() {
                     p.push(rc);
                 }
             });
@@ -598,16 +667,34 @@ impl Array {
         }
     }
 
-    /// Reserve storage for append-only construction without filling a large
-    /// result with placeholder objects. Small arrays still use the pool.
+    /// Reserve storage for append-only construction without placeholder objects.
+    #[inline]
     pub fn with_push_capacity(capacity: usize) -> Self {
-        if capacity <= 256 {
-            return Self::with_capacity(capacity);
-        }
+        let items = if capacity == 0 {
+            None
+        } else {
+            let mut items = take_api_vec(&ARRAY_VEC_POOL, capacity, 256);
+            Rc::get_mut(&mut items).unwrap().reserve(capacity);
+            Some(items)
+        };
         Self {
             size: 0,
             capacity,
-            items: Some(Rc::new(Vec::with_capacity(capacity))),
+            items,
+        }
+    }
+
+    /// Build nested values after reserving the parent's unique storage.
+    #[inline]
+    pub fn build(capacity: usize, append: impl FnOnce(&mut Vec<Object>)) -> Self {
+        let mut storage = take_api_vec(&ARRAY_VEC_POOL, capacity, 256);
+        let items = Rc::get_mut(&mut storage).unwrap();
+        items.reserve(capacity);
+        append(items);
+        Self {
+            size: items.len(),
+            capacity: items.capacity(),
+            items: Some(storage),
         }
     }
 
@@ -691,11 +778,39 @@ impl std::ops::IndexMut<usize> for Array {
     }
 }
 
+impl FromIterator<Object> for Array {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = Object>>(iter: T) -> Self {
+        let mut iter = iter.into_iter();
+        let Some(first) = iter.next() else {
+            return Self::new();
+        };
+        Self::build(iter.size_hint().0.saturating_add(1), |items| {
+            items.push(first);
+            items.extend(iter);
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Dict {
     pub size: usize,
     pub capacity: usize,
     pub items: Option<Rc<Vec<KeyValuePair>>>,
+}
+
+pub struct DictBuilder<'a> {
+    items: &'a mut Vec<KeyValuePair>,
+}
+
+impl DictBuilder<'_> {
+    #[inline]
+    pub fn push_static(&mut self, key: &'static std::ffi::CStr, value: Object) {
+        self.items.push(KeyValuePair {
+            key: NvimString::from_static_cstr(key),
+            value,
+        });
+    }
 }
 
 impl Drop for Dict {
@@ -706,10 +821,12 @@ impl Drop for Dict {
             && v.capacity() <= 64
         {
             v.clear();
+            let reservation = self.capacity.max(self.size);
+            if reservation < v.capacity() {
+                v.shrink_to(reservation.next_power_of_two());
+            }
             let _ = DICT_VEC_POOL.try_with(|pool| {
-                if let Ok(mut p) = pool.try_borrow_mut()
-                    && p.len() < DICT_VEC_POOL_CAP
-                {
+                if let Ok(mut p) = pool.try_borrow_mut() {
                     p.push(rc);
                 }
             });
@@ -738,6 +855,7 @@ impl Dict {
                 .flatten()
             && let Some(v) = Rc::get_mut(&mut rc)
         {
+            v.reserve_exact(max_size);
             v.resize(max_size, KeyValuePair::new());
             Some(rc)
         } else {
@@ -747,6 +865,20 @@ impl Dict {
             size: 0,
             capacity: max_size,
             items,
+        }
+    }
+
+    /// Build entries with unique storage before publishing the shared dictionary.
+    #[inline]
+    pub fn build(capacity: usize, append: impl FnOnce(&mut DictBuilder<'_>)) -> Self {
+        let mut storage = take_api_vec(&DICT_VEC_POOL, capacity, 64);
+        let items = Rc::get_mut(&mut storage).unwrap();
+        items.reserve_exact(capacity);
+        append(&mut DictBuilder { items });
+        Self {
+            size: items.len(),
+            capacity: capacity.max(items.len()),
+            items: Some(storage),
         }
     }
 
@@ -1213,6 +1345,210 @@ pub fn api_err_range(name: &std::ffi::CStr) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_arrays_reuse_storage_and_preserve_copy_on_write() {
+        ARRAY_VEC_POOL.with(|pool| *pool.borrow_mut() = ApiVecPool::new());
+        let mut seed = Array::with_capacity(8);
+        seed.push(Object::String(NvimString::from_static_cstr(c"old")));
+        let allocation = Rc::as_ptr(seed.items.as_ref().unwrap());
+        drop(seed);
+
+        let mut array = Array::build(37, |items| {
+            assert!(items.is_empty());
+            assert!(items.capacity() >= 37);
+            items.push(Object::Integer(1));
+        });
+        let storage = array.items.as_ref().unwrap();
+        assert_eq!(Rc::as_ptr(storage), allocation);
+        let snapshot = array.clone();
+        array[0] = Object::Integer(2);
+        array.push(Object::Boolean(true));
+        assert_eq!(snapshot.size, 1);
+        assert_eq!(snapshot[0].as_integer(), Some(1));
+        assert_eq!(array[0].as_integer(), Some(2));
+        assert_eq!(array[1].as_boolean(), Some(true));
+        assert_eq!(array.items.as_ref().unwrap().len(), 2);
+        drop(snapshot);
+        drop(array);
+
+        let mut indexed = Array::with_capacity(4);
+        assert!(matches!(indexed[0], Object::Nil));
+        assert!(matches!(indexed[3], Object::Nil));
+        indexed[3] = Object::Integer(4);
+        indexed.size = 4;
+        assert_eq!(indexed.as_slice()[3].as_integer(), Some(4));
+    }
+
+    #[test]
+    fn append_dicts_reuse_storage_and_preserve_copy_on_write() {
+        DICT_VEC_POOL.with(|pool| *pool.borrow_mut() = ApiVecPool::new());
+        let mut seed = Dict::with_capacity(8);
+        seed.push(KeyValuePair {
+            key: NvimString::from_static_cstr(c"old"),
+            value: Object::Boolean(true),
+        });
+        let allocation = Rc::as_ptr(seed.items.as_ref().unwrap());
+        drop(seed);
+
+        let mut dict = Dict::build(37, |_| {});
+        let storage = dict.items.as_ref().unwrap();
+        assert_eq!(Rc::as_ptr(storage), allocation);
+        assert!(storage.is_empty());
+        assert!(storage.capacity() >= 37);
+        dict.push(KeyValuePair {
+            key: NvimString::from_static_cstr(c"first"),
+            value: Object::Integer(1),
+        });
+        let snapshot = dict.clone();
+        dict[0].value = Object::Integer(2);
+        dict.push(KeyValuePair {
+            key: NvimString::from_static_cstr(c"second"),
+            value: Object::Boolean(true),
+        });
+        assert_eq!(snapshot.size, 1);
+        assert_eq!(snapshot[0].value.as_integer(), Some(1));
+        assert_eq!(dict[0].value.as_integer(), Some(2));
+        assert_eq!(dict[1].key.as_bytes(), b"second");
+        assert_eq!(dict[1].value.as_boolean(), Some(true));
+        assert_eq!(dict.items.as_ref().unwrap().len(), 2);
+        drop(snapshot);
+        drop(dict);
+
+        let mut indexed = Dict::with_capacity(4);
+        assert!(indexed[0].key.as_bytes().is_empty());
+        assert!(matches!(indexed[3].value, Object::Nil));
+        indexed[3].value = Object::Integer(4);
+        indexed.size = 4;
+        assert_eq!(indexed.as_slice()[3].value.as_integer(), Some(4));
+    }
+
+    #[test]
+    fn growing_dicts_share_static_keys_without_changing_snapshots() {
+        let mut dict = Dict::build(1, |entries| {
+            entries.push_static(c"virt_text_repeat_linebreak", Object::Boolean(true));
+            entries.push_static(c"right_gravity", Object::Boolean(false));
+        });
+        let snapshot = dict.clone();
+        dict[0].value = Object::Boolean(false);
+        dict.push(KeyValuePair {
+            key: NvimString::from_static_cstr(c"priority"),
+            value: Object::Integer(10),
+        });
+        assert_eq!(dict.size, 3);
+        assert_eq!(snapshot.size, 2);
+        assert_eq!(snapshot[0].value.as_boolean(), Some(true));
+        assert_eq!(dict[0].key.as_bytes(), b"virt_text_repeat_linebreak");
+        assert!(matches!(dict[0].key.data, NvimStringData::Static(_)));
+        assert_eq!(dict[1].value.as_boolean(), Some(false));
+        assert_eq!(dict[2].value.as_integer(), Some(10));
+
+        let empty = Dict::build(0, |_| {});
+        assert!(empty.as_slice().is_empty());
+        let grown = Dict::build(0, |entries| {
+            entries.push_static(c"priority", Object::Integer(20));
+        });
+        assert_eq!(grown.as_slice()[0].value.as_integer(), Some(20));
+    }
+
+    #[test]
+    fn collected_arrays_reuse_storage_with_unknown_iterator_length() {
+        ARRAY_VEC_POOL.with(|pool| *pool.borrow_mut() = ApiVecPool::new());
+        let seed = Array::with_capacity(8);
+        let allocation = Rc::as_ptr(seed.items.as_ref().unwrap());
+        drop(seed);
+
+        let mut values = (1..=3).map(Object::Integer);
+        let mut array: Array = std::iter::from_fn(|| values.next()).collect();
+        assert_eq!(Rc::as_ptr(array.items.as_ref().unwrap()), allocation);
+        assert_eq!(array.as_slice().len(), 3);
+        let snapshot = array.clone();
+        array[1] = Object::Integer(20);
+        array.push(Object::Integer(4));
+        assert_eq!(snapshot.as_slice().len(), 3);
+        assert_eq!(snapshot[1].as_integer(), Some(2));
+        assert_eq!(array[1].as_integer(), Some(20));
+        assert_eq!(array[3].as_integer(), Some(4));
+        let empty: Array = std::iter::empty().collect();
+        assert!(empty.items.is_none());
+    }
+
+    #[test]
+    fn dictionary_pool_reuses_smaller_results_after_wide_results() {
+        DICT_VEC_POOL.with(|pool| *pool.borrow_mut() = ApiVecPool::new());
+        let wide: Vec<_> = (0..2000).map(|_| Dict::build(16, |_| {})).collect();
+        drop(wide);
+        let warmup: Vec<_> = (0..2000).map(|_| Dict::build(8, |_| {})).collect();
+        drop(warmup);
+
+        let before = DICT_VEC_POOL.with(|pool| pool.borrow().element_bytes);
+        let results: Vec<_> = (0..2000).map(|_| Dict::build(8, |_| {})).collect();
+        let after = DICT_VEC_POOL.with(|pool| pool.borrow().element_bytes);
+        let result_bytes: usize = results
+            .iter()
+            .map(|dict| {
+                dict.items.as_ref().unwrap().capacity() * std::mem::size_of::<KeyValuePair>()
+            })
+            .sum();
+        assert_eq!(
+            before - after,
+            result_bytes,
+            "all result storage must be reused"
+        );
+    }
+
+    #[test]
+    fn dictionary_pool_preserves_grown_reservations() {
+        DICT_VEC_POOL.with(|pool| *pool.borrow_mut() = ApiVecPool::new());
+        let wide = Dict::build(8, |entries| {
+            for value in 0..24 {
+                entries.push_static(c"entry", Object::Integer(value));
+            }
+        });
+        let allocation = Rc::as_ptr(wide.items.as_ref().unwrap());
+        let capacity = wide.items.as_ref().unwrap().capacity();
+        drop(wide);
+
+        let reused = Dict::build(8, |entries| {
+            assert_eq!(entries.items.capacity(), capacity);
+            for value in 0..24 {
+                entries.push_static(c"entry", Object::Integer(value));
+            }
+        });
+        assert_eq!(Rc::as_ptr(reused.items.as_ref().unwrap()), allocation);
+        assert_eq!(reused.as_slice()[23].value.as_integer(), Some(23));
+    }
+
+    #[test]
+    fn container_pools_bound_storage_and_release_payloads() {
+        let mut pool = ApiVecPool::<Object>::new();
+        let count = API_VEC_POOL_BYTES / (256 * std::mem::size_of::<Object>()) + 2;
+        for _ in 0..count {
+            pool.push(Rc::new(Vec::with_capacity(256)));
+        }
+        assert!(!pool.items.is_empty());
+        assert!(pool.items.len() < count);
+        assert!(pool.element_bytes <= API_VEC_POOL_BYTES);
+        let before = pool.element_bytes;
+        let item = pool.pop().unwrap();
+        assert!(item.is_empty());
+        assert_eq!(
+            pool.element_bytes,
+            before - item.capacity() * std::mem::size_of::<Object>()
+        );
+        pool.push(item);
+        assert_eq!(pool.element_bytes, before);
+
+        let payload = Rc::new(b"text\0".to_vec());
+        let mut array = Array::with_push_capacity(4);
+        array.push(Object::String(NvimString {
+            data: NvimStringData::Owned(payload.clone()),
+            size: 4,
+        }));
+        assert_eq!(Rc::strong_count(&payload), 2);
+        drop(array);
+        assert_eq!(Rc::strong_count(&payload), 1);
+    }
 
     #[test]
     fn formats_validation_error_messages() {

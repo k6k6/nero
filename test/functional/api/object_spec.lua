@@ -20,16 +20,27 @@ describe('API Object conversion', function()
     eq(true, vim.islist(result.list))
     eq(false, vim.islist(result.dict))
     eq(
-      { true, false, true, true, 'a\0b' },
+      {
+        { true, false, true, true, 'a\0b' },
+        { true, false, true, true, 'a\0b' },
+        { true, false, true, true, 'a\0b' },
+      },
       n.exec_lua(function(input)
-        local copied = vim.api.nvim__id(input)
-        return {
-          vim.islist(copied.list),
-          vim.islist(copied.dict),
-          input.scalar[6] == vim.NIL,
-          copied.scalar[6] == nil,
-          copied.text,
-        }
+        local results = {}
+        for _, copied in ipairs({
+          vim.api.nvim__id(input),
+          vim.api.nvim__id_array({ input })[1],
+          vim.api.nvim__id_dict(input),
+        }) do
+          results[#results + 1] = {
+            vim.islist(copied.list),
+            vim.islist(copied.dict),
+            input.scalar[6] == vim.NIL,
+            copied.scalar[6] == nil,
+            copied.text,
+          }
+        end
+        return results
       end, value)
     )
   end)
@@ -82,6 +93,36 @@ describe('API Object conversion', function()
         vim.api.nvim_del_var('ObjectCallback')
         collectgarbage('collect')
         return { first, copied.callback(7), copied.callback(9) }
+      end)
+    )
+  end)
+
+  it('releases temporary references in Array-typed results without losing callbacks', function()
+    eq(
+      { true, 6, 9, true },
+      n.exec_lua(function()
+        local refs = vim.api.nvim__stats().lua_refcount
+        local calls = 0
+        local callback = function(amount)
+          calls = calls + amount
+          return calls
+        end
+        local id = vim.api.nvim_create_autocmd('User', {
+          pattern = 'ObjectCallback',
+          callback = callback,
+        })
+        local first = vim.api.nvim_get_autocmds({ event = 'User', pattern = 'ObjectCallback' })
+        local second = vim.api.nvim_get_autocmds({ event = 'User', pattern = 'ObjectCallback' })
+        local same = first[1].callback == callback and second[1].callback == callback
+        vim.api.nvim_del_autocmd(id)
+        callback = nil
+        collectgarbage('collect')
+        return {
+          same,
+          first[1].callback(6),
+          second[1].callback(3),
+          vim.api.nvim__stats().lua_refcount == refs,
+        }
       end)
     )
   end)

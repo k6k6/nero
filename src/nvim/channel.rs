@@ -16,7 +16,10 @@ use crate::eval::typval::{
 };
 use crate::eval::{K_LIST_LEN_MAY_KNOW_CONST, callback_call, get_v_event, restore_v_event};
 use crate::event::r#loop::{loop_queues, uv_strerror};
-use crate::event::multiqueue::{Event, multiqueue_new_child, multiqueue_put_event};
+use crate::event::multiqueue::{
+    Event, multiqueue_move_events, multiqueue_new_child, multiqueue_put_event,
+    multiqueue_replace_parent,
+};
 use crate::event::proc::{exit_on_closed_chan, proc_spawn, proc_stop};
 use crate::event::rstream::{
     rstream_init, rstream_init_fd, rstream_may_close, rstream_start, rstream_start_inner,
@@ -179,13 +182,12 @@ use crate::api::private::helpers::add_c;
 
 /// Teardown the module.
 pub fn channel_teardown() {
-    let all_chans: Vec<u64> = crate::event::r#loop::main_loop()
-        .channels()
-        .iter()
-        .map(|channel| channel.id)
-        .collect();
-    for id in all_chans {
-        channel_close(id, K_CHANNEL_PART_ALL, None);
+    let loop_ = crate::event::r#loop::main_loop();
+    for chan in loop_.channels() {
+        // jobwait() can leave these events under its suspended frame's private queue.
+        multiqueue_move_events(loop_.events.get(), chan.events);
+        multiqueue_replace_parent(chan.events, loop_.events.get());
+        channel_close(chan.id, K_CHANNEL_PART_ALL, None);
     }
 }
 

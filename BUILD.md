@@ -148,6 +148,13 @@ The directory workload performs 2,000 `readdir()` calls on the source directory 
   ```bash
   cargo xtask build --prefer-lua
   ```
+  `PREFER_LUA=1` selects the same runtime for `cargo xtask` commands.
+  For direct Cargo builds or tests, use `--features puc-lua`. This
+  feature includes `vendor-bit` and selects PUC independently of cached
+  LuaJIT libraries; `vendor-bit` alone retains its existing behavior.
+  Switching runtimes rebuilds the native dependencies. Bundled caches
+  are reused only when their dependency, builder, platform and runtime
+  stamp matches.
 - **System libraries instead of bundled `.deps`**:
   ```bash
   USE_BUNDLED=0 cargo build

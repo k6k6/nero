@@ -54,6 +54,15 @@ pub struct StrCharInfo<'a> {
 
 impl<'a> StrCharInfo<'a> {
     #[inline]
+    pub fn from_cstr(text: &'a CStr) -> Self {
+        let ptr = text.to_bytes();
+        Self {
+            ptr,
+            chr: utf_ptr2_char_info(ptr),
+        }
+    }
+
+    #[inline]
     pub const fn cstr(&self) -> &'a [u8] {
         self.ptr
     }

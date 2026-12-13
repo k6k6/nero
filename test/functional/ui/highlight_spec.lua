@@ -24,6 +24,59 @@ describe('colorscheme compatibility', function()
   end)
 end)
 
+describe('long-line drawing', function()
+  local path
+
+  before_each(function()
+    clear()
+    path = t.tmpname() .. '.txt'
+  end)
+
+  after_each(function()
+    os.remove(path)
+  end)
+
+  it('draws graphemes and tabs before a long file-backed tail', function()
+    local screen = Screen.new(20, 5)
+    t.write_file(path, 'á中\tedge' .. string.rep('x', 16000) .. '\n')
+    command('silent edit ' .. fn.fnameescape(path))
+    screen:expect([[
+      ^á中     edgexxxxxxxx|
+      xxxxxxxxxxxxxxxxxxxx|*3
+                          |
+    ]])
+    api.nvim_buf_set_lines(0, 0, -1, true, { 'á中\tend' })
+    screen:expect([[
+      ^á中     end         |
+      {1:~                   }|*3
+                          |
+    ]])
+  end)
+
+  it('draws and removes long inline virtual text', function()
+    local screen = Screen.new(20, 5)
+    screen:add_extra_attr_ids({ [100] = { foreground = Screen.colors.Red } })
+    command('highlight LongInline guifg=Red')
+    api.nvim_buf_set_lines(0, 0, -1, true, { '0123456789tail' })
+    local ns = api.nvim_create_namespace('long-inline')
+    api.nvim_buf_set_extmark(0, ns, 0, 10, {
+      virt_text = { { 'á中 ' .. string.rep('v', 16000), 'LongInline' } },
+      virt_text_pos = 'inline',
+    })
+    screen:expect([[
+      ^0123456789{100:á中 vvvvvv}|
+      {100:vvvvvvvvvvvvvvvvvvvv}|*3
+                          |
+    ]])
+    api.nvim_buf_clear_namespace(0, ns, 0, -1)
+    screen:expect([[
+      ^0123456789tail      |
+      {1:~                   }|*3
+                          |
+    ]])
+  end)
+end)
+
 describe('highlight: `:syntax manual`', function()
   -- When using manual syntax highlighting, it should be preserved even when
   -- switching buffers... bug did only occur without :set hidden

@@ -148,8 +148,11 @@ impl Loop {
         drop(removed);
     }
 
-    pub fn has_children(&self) -> bool {
-        !self.children.borrow().is_empty()
+    pub(super) fn has_unclosed_children(&self) -> bool {
+        self.children
+            .borrow()
+            .iter()
+            .any(Proc::has_native_references)
     }
 
     pub fn is_polling(&self) -> bool {

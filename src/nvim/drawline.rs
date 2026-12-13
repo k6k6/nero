@@ -1951,25 +1951,19 @@ pub fn win_line(
     } else {
         crate::option_vars::RcCStr::EMPTY
     };
-    let mut line = line_cstr.as_ptr().cast_mut();
-    let mut ptr = line.cast_const();
+    let mut line_text = line_cstr.as_cstr();
+    let mut line = line_text.as_ptr();
+    let mut ptr = line;
     macro_rules! ptr_cstr {
         ($p:expr) => {{
-            let off = (($p as usize).saturating_sub(line as usize)).min(line_cstr.to_bytes().len());
-            &line_cstr[off..]
-        }};
-    }
-    macro_rules! ptr_slice {
-        ($p:expr) => {{
-            let bytes = line_cstr.to_bytes();
-            let off = (($p as usize).saturating_sub(line as usize)).min(bytes.len());
-            &bytes[off..]
+            let off = (($p as usize).saturating_sub(line as usize)).min(line_text.to_bytes().len());
+            &line_text[off..]
         }};
     }
     macro_rules! ptr_byte {
         ($p:expr) => {{
-            let off = (($p as usize).saturating_sub(line as usize)).min(line_cstr.to_bytes().len());
-            line_cstr.to_bytes_with_nul()[off]
+            let off = (($p as usize).saturating_sub(line as usize)).min(line_text.to_bytes().len());
+            line_text.to_bytes_with_nul()[off]
         }};
     }
 
@@ -2068,7 +2062,8 @@ pub fn win_line(
         decor_provider_end_col =
             decor_providers_setup(endrow - startrow, start_vcol == 0, lnum, col, wp);
         line_cstr = ml_get_buf(&wp.buf(), lnum);
-        line = line_cstr.as_ptr().cast_mut();
+        line_text = line_cstr.as_cstr();
+        line = line_text.as_ptr();
         ptr = line.wrapping_add(col as usize);
     }
 
@@ -2153,7 +2148,8 @@ pub fn win_line(
             let col = ((ptr as isize) - (line as isize)) as i32;
             decor_provider_end_col = invoke_range_next(wp, lnum, col, 100);
             line_cstr = ml_get_buf(&wp.buf(), lnum);
-            line = line_cstr.as_ptr().cast_mut();
+            line_text = line_cstr.as_cstr();
+            line = line_text.as_ptr();
             ptr = line.wrapping_add(col as usize);
             if !has_decor
                 && screen_state()
@@ -2211,7 +2207,8 @@ pub fn win_line(
                 }
                 if draw_text {
                     line_cstr = ml_get_buf(&wp.buf(), lnum);
-                    line = line_cstr.as_ptr().cast_mut();
+                    line_text = line_cstr.as_cstr();
+                    line = line_text.as_ptr();
                     ptr = line.wrapping_add(v as usize);
                 }
             } else {
@@ -2489,7 +2486,8 @@ pub fn win_line(
                 wlv.sc_final = 0;
 
                 line_cstr = ml_get_buf(&wp.buf(), lnum);
-                line = line_cstr.as_ptr().cast_mut();
+                line_text = line_cstr.as_cstr();
+                line = line_text.as_ptr();
                 ptr = line.wrapping_add(v as usize);
             }
 
@@ -2521,9 +2519,7 @@ pub fn win_line(
                     wlv.n_extra -= 1;
                 } else {
                     debug_assert!(wlv.p_extra().is_some());
-                    let ci = crate::mbyte::utf_slice2_str_char_info_no_nul(
-                        wlv.p_extra().unwrap_or(c"").to_bytes(),
-                    );
+                    let ci = crate::mbyte::StrCharInfo::from_cstr(wlv.p_extra().unwrap_or(c""));
                     let cli = utf_cluster_info(ci);
                     let mut mb_l = (ci.ptr.len() - cli.next.ptr.len()) as i32;
                     mb_schar = schar_from_cluster(ci, cli);
@@ -2607,9 +2603,7 @@ pub fn win_line(
                     wlv.skip_cells = 0;
                 }
 
-                // ptr_slice! is a suffix of RcCStr::to_bytes(): its end is
-                // already known, so do not scan the remaining line per cell.
-                let ci = crate::mbyte::utf_slice2_str_char_info_no_nul(ptr_slice!(ptr));
+                let ci = crate::mbyte::StrCharInfo::from_cstr(ptr_cstr!(ptr));
                 let cli = utf_cluster_info(ci);
                 let mut mb_l = (ci.ptr.len() - cli.next.ptr.len()) as i32;
                 let mb_c = ci.chr.value;
@@ -2868,7 +2862,7 @@ pub fn win_line(
                                 csarg.extconceal_off = wlv.extconceal_off;
                                 cstype = false;
                             }
-                            let lbr_ci = crate::mbyte::utf_slice2_str_char_info(ptr_slice!(p));
+                            let lbr_ci = crate::mbyte::StrCharInfo::from_cstr(ptr_cstr!(p));
                             let lbr_cli = utf_cluster_info(lbr_ci);
                             let lbr_size = win_charsize(
                                 cstype,
@@ -2935,7 +2929,7 @@ pub fn win_line(
                     if wp.w_onebuf_opt.wo_list.get() {
                         in_multispace = mb_c == b' ' as i32
                             && (ptr_byte!(ptr) == b' '
-                                || (prev_ptr > line.cast_const()
+                                || (prev_ptr > line
                                     && ptr_byte!(prev_ptr.wrapping_sub(1)) == b' '));
                         if !in_multispace {
                             multispace_pos = 0;
@@ -2973,14 +2967,12 @@ pub fn win_line(
 
                     if mb_c == b' ' as i32
                         && mb_l == 1
-                        && ((trailcol != MAXCOL
-                            && ptr > line.cast_const().wrapping_add(trailcol as usize))
-                            || (leadcol != 0
-                                && ptr < line.cast_const().wrapping_add(leadcol as usize)))
+                        && ((trailcol != MAXCOL && ptr > line.wrapping_add(trailcol as usize))
+                            || (leadcol != 0 && ptr < line.wrapping_add(leadcol as usize)))
                     {
                         if leadcol != 0
                             && in_multispace
-                            && ptr < line.cast_const().wrapping_add(leadcol as usize)
+                            && ptr < line.wrapping_add(leadcol as usize)
                             && wp.w_p_lcs_chars.has_leadmultispace()
                         {
                             mb_schar = wp.w_p_lcs_chars.leadmultispace_at(multispace_pos);
@@ -2988,11 +2980,11 @@ pub fn win_line(
                             if multispace_pos >= wp.w_p_lcs_chars.leadmultispace_len() {
                                 multispace_pos = 0;
                             }
-                        } else if ptr > line.cast_const().wrapping_add(trailcol as usize)
+                        } else if ptr > line.wrapping_add(trailcol as usize)
                             && wp.w_p_lcs_chars.trail.get() != 0
                         {
                             mb_schar = wp.w_p_lcs_chars.trail.get();
-                        } else if ptr < line.cast_const().wrapping_add(leadcol as usize)
+                        } else if ptr < line.wrapping_add(leadcol as usize)
                             && wp.w_p_lcs_chars.lead.get() != 0
                         {
                             mb_schar = wp.w_p_lcs_chars.lead.get();
@@ -3018,7 +3010,7 @@ pub fn win_line(
                         let mut lcs_tab3 = wp.w_p_lcs_chars.tab3.get();
                         if wp.w_onebuf_opt.wo_list.get()
                             && wp.w_p_lcs_chars.leadtab1.get() != 0
-                            && ptr < line.cast_const().wrapping_add(leadcol as usize)
+                            && ptr < line.wrapping_add(leadcol as usize)
                         {
                             lcs_tab1 = wp.w_p_lcs_chars.leadtab1.get();
                             lcs_tab2 = wp.w_p_lcs_chars.leadtab2.get();

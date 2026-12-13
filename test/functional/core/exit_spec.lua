@@ -98,6 +98,83 @@ describe('exit:', function()
   end)
 end)
 
+describe('exit while waiting for a child:', function()
+  local exit_methods = { 'closed channel' }
+  if not t.is_os('win') then
+    exit_methods[#exit_methods + 1] = 'SIGTERM'
+  end
+
+  for _, wait in ipairs({ 'system', 'jobwait', 'jobwait with multiple children' }) do
+    for _, exit_method in ipairs(exit_methods) do
+      it(('exits on %s during %s()'):format(exit_method, wait), function()
+        local script = t.tmpname(false) .. '.lua'
+        local ready = t.tmpname(false)
+        local second_ready = ready .. '.second'
+        local job
+        t.finally(function()
+          if job and vim.fn.jobwait({ job }, 0)[1] == -1 then
+            vim.fn.jobstop(job)
+            t.neq(-1, vim.fn.jobwait({ job }, 5000)[1])
+          end
+          os.remove(script)
+          os.remove(ready)
+          os.remove(second_ready)
+        end)
+        t.write_file(
+          script,
+          [[
+          local keepalive = assert(vim.uv.new_async(function() end))
+          if vim.fn.has('win32') == 0 then
+            local stop = assert(vim.uv.new_signal())
+            stop:start('sigterm', function()
+              keepalive:close()
+              stop:close()
+            end)
+          end
+          vim.fn.writefile({ 'ready' }, arg[1])
+          vim.uv.run()
+          ]]
+        )
+        local child = ('{%q, "-l", %q, %q}'):format(n.nvim_prog, script, ready)
+        local wait_cmd = wait == 'system' and ('vim.fn.system(%s)'):format(child)
+          or ('vim.fn.jobwait({vim.fn.jobstart(%s)})'):format(child)
+        if wait == 'jobwait with multiple children' then
+          local second_child = ('{%q, "-l", %q, %q}'):format(n.nvim_prog, script, second_ready)
+          wait_cmd = ('vim.fn.jobwait({vim.fn.jobstart(%s), vim.fn.jobstart(%s)})'):format(
+            child,
+            second_child
+          )
+        end
+        job = vim.fn.jobstart({
+          n.nvim_prog,
+          '--embed',
+          '--headless',
+          '-u',
+          'NONE',
+          '-i',
+          'NONE',
+          '-n',
+          '-c',
+          'lua ' .. wait_cmd,
+        })
+        t.ok(job > 0)
+        t.retry(nil, 5000, function()
+          eq(true, vim.uv.fs_stat(ready) ~= nil)
+          if wait == 'jobwait with multiple children' then
+            eq(true, vim.uv.fs_stat(second_ready) ~= nil)
+          end
+        end)
+        if exit_method == 'closed channel' then
+          vim.fn.chanclose(job, 'stdin')
+        else
+          assert(vim.uv.kill(vim.fn.jobpid(job), 'sigterm'))
+        end
+        eq({ 1 }, vim.fn.jobwait({ job }, 5000))
+      end)
+    end
+  end
+end)
+
 describe(':cquit', function()
   local function test_cq(cmdline, exit_code, redir_msg)
     if redir_msg then

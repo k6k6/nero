@@ -3991,12 +3991,7 @@ fn stored_line(buf: &FileBuf, lnum: Linenr) -> Option<HeldLine<'_>> {
 /// The text of line `lnum` in `buf`. Unlike `ml_get_buf()`, it does not
 /// change the line loaded for editing.
 pub fn ml_get_buf_held(buf: &FileBuf, lnum: Linenr) -> HeldLine<'_> {
-    stored_line(buf, lnum).unwrap_or_else(|| {
-        HeldLine::other(
-            &buf.b_ml,
-            with_ml_buf_bytes_with_nul(buf, lnum, RcCStr::from_bytes),
-        )
-    })
+    stored_line(buf, lnum).unwrap_or_else(|| HeldLine::other(&buf.b_ml, ml_get_buf_impl(buf, lnum)))
 }
 
 /// The text of line `lnum` in `buf`, shared with the buffer when possible.
@@ -6079,6 +6074,45 @@ mod tests {
         assert_eq!(ml_get_buf_shared(&buf, 2).to_bytes(), b"line 398");
         assert_eq!(ml_get_buf(&buf, 3).to_bytes(), b"line 399");
         assert_eq!(ml_get_buf(&buf, 4).to_bytes(), b"line 400");
+    }
+
+    #[test]
+    fn held_dirty_lines_share_snapshots_without_loading_other_lines() {
+        let _editor = crate::main_init::test_editor();
+        let buf = curbuf();
+        assert!(ml_replace_buf(&buf, 1, b"initial line", true, false));
+        assert!(ml_append_buf(&buf, 1, b"other line", 0, false));
+        assert!(ml_replace_buf(&buf, 1, b"edited line", true, false));
+
+        let first = ml_get_buf_held(&buf, 1);
+        let second = ml_get_buf_held(&buf, 1);
+        assert_eq!(first.to_bytes().as_ptr(), second.to_bytes().as_ptr());
+        assert_eq!(
+            first.to_bytes().as_ptr(),
+            ml_get_buf(&buf, 1).to_bytes().as_ptr()
+        );
+        let flush_count = buf.flush_count.get();
+        assert_eq!(ml_get_buf_held(&buf, 2).to_bytes(), b"other line");
+        assert_eq!(buf.b_ml.ml_line_lnum.get(), 1);
+        assert_ne!(buf.b_ml.ml_flags.get() & ML_LINE_DIRTY, 0);
+        assert_eq!(buf.flush_count.get(), flush_count);
+
+        with_ml_get_buf_mut_slice(&buf, 1, |line| line[0] = b'E');
+        let third = ml_get_buf_held(&buf, 1);
+        assert_eq!(third.to_bytes(), b"Edited line");
+        assert_eq!(
+            third.to_bytes().as_ptr(),
+            ml_get_buf_held(&buf, 1).to_bytes().as_ptr()
+        );
+        assert_eq!(first.to_bytes(), b"edited line");
+        assert_eq!(second.to_bytes(), b"edited line");
+
+        assert!(ml_replace_buf(&buf, 1, b"replacement", true, false));
+        assert_eq!(ml_get_buf_held(&buf, 1).to_bytes(), b"replacement");
+        assert_eq!(third.to_bytes(), b"Edited line");
+        ml_flush_line(&buf, false);
+        assert_eq!(ml_get_buf_held(&buf, 1).to_bytes(), b"replacement");
+        assert_eq!(first.to_bytes(), b"edited line");
     }
 
     #[test]

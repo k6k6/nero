@@ -661,7 +661,9 @@ pub fn extmark_get(
                 if !marktree_itr_step_overlap(mt, &mut itr, &mut pair) {
                     break;
                 }
-                push_mark(&mut array, ns_id, type_filter, pair);
+                if mark_matches(pair.start, ns_id, type_filter) {
+                    array.push(pair);
+                }
             }
         } else {
             marktree_itr_get_ext(
@@ -686,9 +688,9 @@ pub fn extmark_get(
             {
                 break;
             }
-            if !mt_end(mark) {
+            if !mt_end(mark) && mark_matches(mark, ns_id, type_filter) {
                 let end = marktree_get_alt(mt, mark, None);
-                push_mark(&mut array, ns_id, type_filter, mtpair_from(mark, end));
+                array.push(mtpair_from(mark, end));
             }
             marktree_itr_next(mt, &mut itr);
         }
@@ -696,21 +698,20 @@ pub fn extmark_get(
     array
 }
 
-fn push_mark(array: &mut ExtmarkInfoArray, ns_id: u32, type_filter: ExtmarkType, mark: MTPair) {
-    if !(ns_id == u32::MAX || mark.start.ns == ns_id) {
-        return;
+fn mark_matches(mark: MTKey, ns_id: u32, type_filter: ExtmarkType) -> bool {
+    if !(ns_id == u32::MAX || mark.ns == ns_id) {
+        return false;
     }
     if type_filter != K_EXTMARK_NONE {
-        if !mt_decor_any(mark.start) {
-            return;
+        if !mt_decor_any(mark) {
+            return false;
         }
-        let type_flags = decor_type_flags(mt_decor(mark.start));
+        let type_flags = decor_type_flags(mt_decor(mark));
         if (type_flags & type_filter) == 0 {
-            return;
+            return false;
         }
     }
-
-    array.push(mark);
+    true
 }
 
 /// Lookup an extmark by id (`extmark_from_id`).

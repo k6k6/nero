@@ -8,6 +8,91 @@ local eq = t.eq
 describe('regexp engine', function()
   before_each(n.clear)
 
+  it('keeps capture priority and empty branches when filtering alternative starts', function()
+    for _, engine in ipairs({ 0, 1, 2 }) do
+      eq(
+        {
+          { { '}', 5, 6 }, { '}', '', '}' } },
+          { { 'a', 5, 6 }, { 'a', '', 'a', '' } },
+          { { '', 0, 0 }, { '', '', '' } },
+          { { 'A', 2, 3 }, { 'A', 'A', '' } },
+          { { 'b', 4, 5 }, { 'b', '', 'b' } },
+        },
+        n.exec_lua(function(re)
+          vim.o.ignorecase = true
+          local cases = {
+            { 'skip } tail', [[\C\({\)\|\(}\)]], 3 },
+            { 'skip ab tail', [[\C\(ax\)\|\(a\)\|\(b\)]], 4 },
+            { 'skip b tail', [[\C\(a*\)\|\(b\)]], 3 },
+            { 'xxAb', [[\c\(a\)\|\(b\)]], 3 },
+            { 'xxABb', [[\C\(a\)\|\(b\)]], 3 },
+          }
+          local out = {}
+          for _, case in ipairs(cases) do
+            local pattern = [[\%#=]] .. re .. case[2]
+            out[#out + 1] = {
+              vim.fn.matchstrpos(case[1], pattern),
+              vim.list_slice(vim.fn.matchlist(case[1], pattern), 1, case[3]),
+            }
+          end
+          return out
+        end, engine)
+      )
+    end
+  end)
+
+  it('preserves NFA matching at non-ASCII text before alternative starts', function()
+    eq(
+      { { 3, 4 }, { 3, 4 }, { 4, 5 }, { 7, 9 }, { 7, 8 }, { 7, 10 } },
+      n.exec_lua(function()
+        local out = {}
+        for _, case in ipairs({
+          { 'a\204\129{', [[\C\({\)\|\(}\)]] },
+          { '{\204\129}', [[\C\({\)\|\(}\)]] },
+          { 'a\226\128\141{', [[\C\({\)\|\(}\)]] },
+          -- Preserve the existing NFA policy for malformed text (issue #341).
+          { 'prefix \193\187', [[\C\({\)\|\(}\)]] },
+          { 'prefix K', [[\c\(k\)\|\(s\)]] },
+          { 'prefix \226\132\170', [[\c\(k\)\|\(s\)]] },
+        }) do
+          local pattern = [[\%#=2]] .. case[2]
+          out[#out + 1] = {
+            vim.fn.match(case[1], pattern),
+            vim.fn.matchend(case[1], pattern),
+          }
+        end
+        return out
+      end)
+    )
+  end)
+
+  it('filters alternative starts in parallel buffer searches without losing matches', function()
+    eq(
+      { 6000, 6000, 6000 },
+      n.exec_lua(function()
+        local lines = {}
+        for i = 1, 9000 do
+          lines[i] = 'ordinary prefix ' .. ({ '{', '}', 'neither' })[(i - 1) % 3 + 1]
+        end
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+        vim.api.nvim_buf_set_name(0, 'start-hints')
+        vim.g.found = 0
+        vim.cmd([[g/\C\({\)\|\(}\)/let g:found += 1]])
+        local found = vim.g.found
+        vim.cmd([[silent vimgrep /\C\({\)\|\(}\)/j %]])
+        local matches = #vim.fn.getqflist()
+        vim.cmd([[silent %s/\C\({\)\|\(}\)/\=submatch(1) == '{' ? 'open' : 'close'/]])
+        local changed = 0
+        for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          if line == 'ordinary prefix open' or line == 'ordinary prefix close' then
+            changed = changed + 1
+          end
+        end
+        return { found, matches, changed }
+      end)
+    )
+  end)
+
   it('matches unset groups, multi-line backreferences and multibyte repeats', function()
     for _, engine in ipairs({ 1, 2 }) do
       eq(
@@ -1295,15 +1380,48 @@ describe('regexp engine', function()
   end)
 
   it('leaves a match the automatic engine gives up on to the NFA engine', function()
-    -- After 100000 positions the NFA engine gives up and the backtracking engine takes over.
-    eq(
-      [[Switching to backtracking RE engine for pattern: \<x\|y\>]],
-      n.exec_lua(function()
-        vim.g.text = ('ab'):rep(50001)
-        vim.o.verbose = 1
-        return vim.trim(vim.fn.execute([[echo matchstr(g:text, '\<x\|y\>')]]))
-      end)
-    )
+    for _, text in ipairs({ ('ab'):rep(50001), ('axay'):rep(50001) .. 'a' }) do
+      eq(
+        [[Switching to backtracking RE engine for pattern: \<x\|y\>]],
+        n.exec_lua(function(input)
+          vim.g.text = input
+          vim.o.verbose = 1
+          return vim.trim(vim.fn.execute([[echo matchstr(g:text, '\<x\|y\>')]]))
+        end, text)
+      )
+    end
+  end)
+
+  it('preserves automatic fallback and compiled-program reuse with alternative starters', function()
+    for _, pattern in ipairs({ [[\({\)\|\(}\)]], [[{\|}]] }) do
+      eq(
+        {
+          short = { 10, 12 },
+          long = {},
+          forced = { 100005, 100007 },
+          before_fallback = { 10, 12 },
+          fallback = { 100005, 100006 },
+          after_fallback = {},
+        },
+        n.exec_lua(function(pat)
+          local short = ('-'):rep(10) .. '\193\187'
+          local long = ('-'):rep(100005)
+          local reused = vim.regex([[\%#=0]] .. pat)
+          for _ = 1, 128 do
+            reused:match_str(('-'):rep(40) .. '{}')
+          end
+          local result = {
+            short = { vim.regex([[\%#=0]] .. pat):match_str(short) },
+            long = { vim.regex([[\%#=0]] .. pat):match_str(long .. '\193\187') },
+            forced = { vim.regex([[\%#=2]] .. pat):match_str(long .. '\193\187') },
+            before_fallback = { reused:match_str(short) },
+          }
+          result.fallback = { reused:match_str(long .. '{') }
+          result.after_fallback = { reused:match_str(short) }
+          return result
+        end, pattern)
+      )
+    end
   end)
 
   it('reads a "-" after a class in a collection in both engines', function()
