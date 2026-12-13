@@ -565,10 +565,11 @@ pub fn sort_strings(files: &mut [std::ffi::CString]) {
 pub fn concat_str(b1: &[u8], b2: &[u8]) -> std::ffi::CString {
     let b1 = crate::memory::bytes_until_nul(b1);
     let b2 = crate::memory::bytes_until_nul(b2);
-    let mut dest = Vec::with_capacity(b1.len() + b2.len());
+    let mut dest = Vec::with_capacity(b1.len() + b2.len() + 1);
     dest.extend_from_slice(b1);
     dest.extend_from_slice(b2);
-    crate::memory::bytes_to_cstring(&dest)
+    // Both parts end before their first NUL, so "dest" has none.
+    std::ffi::CString::new(dest).unwrap_or_default()
 }
 
 pub fn tv_nr(tvs: &[TypVal], idxp: &mut i32) -> Varnumber {

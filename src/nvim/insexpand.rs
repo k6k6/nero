@@ -54,7 +54,7 @@ use crate::fuzzy::{
     FUZZY_SCORE_NONE, fuzzy_match_str, fuzzy_match_str_in_line, search_for_fuzzy_match,
 };
 use crate::globals::*;
-use crate::highlight_group::{syn_check_group, syn_id2attr, syn_id2name, syn_name2attr};
+use crate::highlight_group::{syn_check_group, syn_id2attr, syn_id2name_shared, syn_name2attr};
 use crate::indent::{get_indent, inindent};
 use crate::indent_c::{KEY_COMPLETE, do_c_expr_indent, in_cinkeys};
 use crate::input::{
@@ -3894,10 +3894,10 @@ fn fill_complete_info_dict(di: &TvDict, match_: &Compl, add_match: bool) {
     );
     tv_dict_add_str(di, c"kind", match_.cp_text[CPT_KIND].as_deref());
     tv_dict_add_str(di, c"info", match_.cp_text[CPT_INFO].as_deref());
-    let abbr_hl = syn_id2name(match_.cp_user_abbr_hl_id);
-    tv_dict_add_str(di, c"abbr_hlgroup", Some(&abbr_hl));
-    let kind_hl = syn_id2name(match_.cp_user_kind_hl_id);
-    tv_dict_add_str(di, c"kind_hlgroup", Some(&kind_hl));
+    let abbr_hl = syn_id2name_shared(match_.cp_user_abbr_hl_id);
+    tv_dict_add_str(di, c"abbr_hlgroup", Some(abbr_hl.as_deref().unwrap_or(c"")));
+    let kind_hl = syn_id2name_shared(match_.cp_user_kind_hl_id);
+    tv_dict_add_str(di, c"kind_hlgroup", Some(kind_hl.as_deref().unwrap_or(c"")));
     if add_match {
         tv_dict_add_bool(di, c"match", if match_.cp_in_match_array { 1 } else { 0 });
     }

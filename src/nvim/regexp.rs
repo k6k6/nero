@@ -1931,8 +1931,31 @@ pub(crate) fn clear_re_extmatch_out() {
     RE_STATE.with(|s| s.re_extmatch_out.set(None));
 }
 
+/// A pattern and the settings its compiled program depends on.
+struct RegprogKey<'a> {
+    expr: &'a [u8],
+    re_flags: i32,
+    engine: i32,
+    cpo_lit: bool,
+    chartab: [u64; 4],
+}
+
+impl<'a> RegprogKey<'a> {
+    /// The key for compiling `expr` with `re_flags` and `engine` now.
+    fn current(expr: &'a [u8], re_flags: i32, engine: i32) -> Self {
+        Self {
+            expr,
+            re_flags,
+            engine,
+            cpo_lit: crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_LITERAL),
+            chartab: curbuf_chartab(),
+        }
+    }
+}
+
+/// A compiled program kept for when its pattern is compiled again.
 struct CachedRegprog {
-    expr: Vec<u8>,
+    expr: Box<[u8]>,
     re_flags: i32,
     engine: i32,
     cpo_lit: bool,
@@ -1941,10 +1964,64 @@ struct CachedRegprog {
     prog: Regprog,
 }
 
+impl CachedRegprog {
+    fn is_for(&self, key: &RegprogKey<'_>) -> bool {
+        self.re_flags == key.re_flags
+            && self.engine == key.engine
+            && self.cpo_lit == key.cpo_lit
+            && self.chartab == key.chartab
+            && *self.expr == *key.expr
+    }
+}
+
+/// How many compiled programs are kept. A function such as an 'indentexpr'
+/// can compile several patterns in turn each time it is called.
+const RECENT_REGPROGS_LEN: usize = 16;
+
+/// The program kept for `key` and whether it had an end of line, when no match
+/// is using it. It becomes the most recently used.
+fn cached_regprog(key: &RegprogKey<'_>) -> Option<(Regprog, bool)> {
+    RECENT_REGPROGS.with(|cell| {
+        let mut recent = cell.borrow_mut();
+        let idx = recent
+            .iter()
+            .position(|c| c.is_for(key) && std::rc::Rc::strong_count(&c.prog.0) == 1)?;
+        let entry = recent.remove(idx)?;
+        let hit = (entry.prog.clone(), entry.had_eol);
+        recent.push_front(entry);
+        Some(hit)
+    })
+}
+
+/// Keeps `prog`, compiled for `key`, in place of a program kept for the same
+/// key or else, when full, of the least recently used one.
+fn cache_regprog(key: &RegprogKey<'_>, had_eol: bool, prog: &Regprog) {
+    let replaced = RECENT_REGPROGS.with(|cell| {
+        let mut recent = cell.borrow_mut();
+        let replaced = match recent.iter().position(|c| c.is_for(key)) {
+            Some(idx) => recent.remove(idx),
+            None if recent.len() == RECENT_REGPROGS_LEN => recent.pop_back(),
+            None => None,
+        };
+        recent.push_front(CachedRegprog {
+            expr: key.expr.into(),
+            re_flags: key.re_flags,
+            engine: key.engine,
+            cpo_lit: key.cpo_lit,
+            chartab: key.chartab,
+            had_eol,
+            prog: prog.clone(),
+        });
+        replaced
+    });
+    drop(replaced);
+}
+
 thread_local! {
     pub(super) static RE_STATE: RegexpState = const { RegexpState::new() };
-    static LAST_REGPROG: std::cell::RefCell<Option<CachedRegprog>> = const {
-        std::cell::RefCell::new(None)
+    /// Recently compiled programs, the most recently used first.
+    static RECENT_REGPROGS: std::cell::RefCell<std::collections::VecDeque<CachedRegprog>> = const {
+        std::cell::RefCell::new(std::collections::VecDeque::new())
     };
     pub(super) static REGPARSE_BASE: std::cell::RefCell<Vec<u8>> = const {
         std::cell::RefCell::new(Vec::new())
@@ -2327,10 +2404,7 @@ pub fn skip_regexp_err(start: &[u8], delim: i32, magic: i32) -> Option<&[u8]> {
     let bytes = crate::memory::bytes_until_nul(start);
     let p = skip_regexp_slice(bytes, delim, magic);
     if p.first().copied().unwrap_or(0) as i32 != delim {
-        semsg!(
-            tr(E_MISSING_DELIMITER_AFTER_SEARCH_PATTERN_STR),
-            crate::memory::bytes_to_cstring(bytes).as_c_str(),
-        );
+        semsg!(tr(E_MISSING_DELIMITER_AFTER_SEARCH_PATTERN_STR), bytes);
         return None;
     }
     Some(p)
@@ -3882,24 +3956,7 @@ pub fn vim_regcomp_cached(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>
     if expr_bytes.contains(&b'~') || expr_bytes.windows(2).any(|w| w == b"[:") {
         return None;
     }
-    let cpo_lit = crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_LITERAL);
-    let chartab = curbuf_chartab();
-    let cached = LAST_REGPROG.with(|cell| {
-        let borrow = cell.borrow();
-        if let Some(ref c) = *borrow
-            && std::rc::Rc::strong_count(&c.prog.0) == 1
-            && c.re_flags == re_flags
-            && c.engine == engine
-            && c.cpo_lit == cpo_lit
-            && c.chartab == chartab
-            && c.expr.as_slice() == expr_bytes
-        {
-            Some((c.prog.clone(), c.had_eol))
-        } else {
-            None
-        }
-    });
-    let (prog, had_eol) = cached?;
+    let (prog, had_eol) = cached_regprog(&RegprogKey::current(expr_bytes, re_flags, engine))?;
     RE_STATE.with(|re_s| {
         re_s.regexp_engine.set(engine);
         re_s.had_eol.set(had_eol);
@@ -3931,32 +3988,14 @@ pub fn vim_regcomp(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>> {
     }
 
     let engine = re_s.regexp_engine.get();
-    let cpo_lit = crate::strings::vim_haschr(&opt_vars().p_cpo.as_cstr(), K_CPO_LITERAL);
-    let chartab = curbuf_chartab();
     let can_cache = re_s.reg_do_extmatch.get() == 0
         && opt_vars().p_verbose.get() == 0
         && !expr_bytes.contains(&b'~')
         && !expr_bytes.windows(2).any(|w| w == b"[:");
-    if can_cache {
-        let cached = LAST_REGPROG.with(|cell| {
-            let borrow = cell.borrow();
-            if let Some(ref c) = *borrow
-                && std::rc::Rc::strong_count(&c.prog.0) == 1
-                && c.re_flags == re_flags
-                && c.engine == engine
-                && c.cpo_lit == cpo_lit
-                && c.chartab == chartab
-                && c.expr.as_slice() == expr_bytes
-            {
-                Some((c.prog.clone(), c.had_eol))
-            } else {
-                None
-            }
-        });
-        if let Some((prog, had_eol)) = cached {
-            re_s.had_eol.set(had_eol);
-            return Some(Box::new(prog));
-        }
+    let key = can_cache.then(|| RegprogKey::current(expr_bytes, re_flags, engine));
+    if let Some((prog, had_eol)) = key.as_ref().and_then(cached_regprog) {
+        re_s.had_eol.set(had_eol);
+        return Some(Box::new(prog));
     }
 
     let called_emsg_before = msg_state().called_emsg.get();
@@ -4007,20 +4046,10 @@ pub fn vim_regcomp(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>> {
     }
 
     if let Some(ref prog) = prog_opt
-        && can_cache
+        && let Some(ref key) = key
         && msg_state().called_emsg.get() == called_emsg_before
     {
-        LAST_REGPROG.with(|cell| {
-            *cell.borrow_mut() = Some(CachedRegprog {
-                expr: expr_bytes.to_vec(),
-                re_flags,
-                engine,
-                cpo_lit,
-                chartab,
-                had_eol: re_s.had_eol.get(),
-                prog: prog.clone(),
-            });
-        });
+        cache_regprog(key, re_s.had_eol.get(), prog);
     }
 
     prog_opt.map(Box::new)
@@ -4034,7 +4063,8 @@ pub fn vim_regcomp_box(expr_arg: &[u8], re_flags: i32) -> Option<Box<Regprog>> {
 
 pub fn free_regexp_stuff() {
     free_bt_regstack();
-    LAST_REGPROG.with(|c| *c.borrow_mut() = None);
+    let recent = RECENT_REGPROGS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    drop(recent);
     REG_PREV_SUB.with(|c| *c.borrow_mut() = None);
     POST_VEC.with(|c| *c.borrow_mut() = Vec::new());
 }
@@ -4577,6 +4607,42 @@ impl RegexpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_patterns_are_reused_when_compiled_in_turn() {
+        let _editor = crate::main_init::test_editor();
+        let compile = |pattern: &[u8]| *vim_regcomp(pattern, RE_MAGIC).unwrap();
+        let patterns: Vec<Vec<u8>> = (0..RECENT_REGPROGS_LEN)
+            .map(|i| format!(r"^\s*p{i}\>").into_bytes())
+            .collect();
+        let kept: Vec<_> = patterns
+            .iter()
+            .map(|p| std::rc::Rc::downgrade(&compile(p).0))
+            .collect();
+        for (pattern, kept) in patterns.iter().zip(&kept) {
+            let again = compile(pattern);
+            let kept = kept.upgrade().expect("program was dropped");
+            assert!(std::rc::Rc::ptr_eq(&again.0, &kept), "{pattern:?}");
+        }
+
+        // A program in use is not shared; the new one replaces it.
+        let in_use = compile(&patterns[1]);
+        let new = compile(&patterns[1]);
+        assert!(!std::rc::Rc::ptr_eq(&in_use.0, &new.0));
+        let replacement = std::rc::Rc::downgrade(&new.0);
+        drop((in_use, new));
+        let again = compile(&patterns[1]);
+        assert!(std::rc::Rc::ptr_eq(
+            &again.0,
+            &replacement.upgrade().unwrap()
+        ));
+        drop(again);
+
+        // One more pattern drops the least recently used program.
+        drop(compile(br"^\s*other\>"));
+        assert!(kept[0].upgrade().is_none());
+        assert!(kept[2].upgrade().is_some());
+    }
 
     #[test]
     fn nfa_start_hints_cover_every_required_alternative() {

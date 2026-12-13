@@ -100,10 +100,7 @@ impl Expr {
             && msg_state().did_emsg.get() == did_emsg_before
             && msg_state().called_emsg.get() == called_emsg_before
         {
-            semsg!(
-                gettext(E_INVEXPR2),
-                bytes_to_cstring(crate::memory::bytes_until_nul(text)).as_c_str()
-            );
+            semsg!(gettext(E_INVEXPR2), text);
         }
         Err(Failed)
     }

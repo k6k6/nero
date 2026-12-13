@@ -765,8 +765,7 @@ pub fn msg_multiline(
         }
         if b == b'\n' || i32::from(b) == TAB || b == b'\r' || b == BELL as u8 {
             // Print all chars before the delimiter
-            let chunk_len = idx - chunk_start;
-            msg_outtrans_len(&bytes[chunk_start..], chunk_len as i32, hl_id, hist);
+            msg_outtrans_part(&bytes[chunk_start..idx], true, hl_id, hist);
 
             if i32::from(b) != TAB && *need_clear {
                 msg_clr_eos();
@@ -782,9 +781,8 @@ pub fn msg_multiline(
     }
 
     // Print the remainder or emit empty event if entire message is empty.
-    let rem = bytes.len() - chunk_start;
-    if rem > 0 || chunk_start == 0 {
-        msg_outtrans_len(&bytes[chunk_start..], rem as i32, hl_id, hist);
+    if chunk_start < bytes.len() || chunk_start == 0 {
+        msg_outtrans_len(&bytes[chunk_start..], hl_id, hist);
     }
 }
 
@@ -986,7 +984,7 @@ pub fn msg_keep(s_in: &std::ffi::CStr, hl_id: i32, keep: bool, multiline: bool) 
                         })
                     })))
         {
-            msg_hist_add(s.to_bytes(), -1, hl_id);
+            msg_hist_add(s.to_bytes(), hl_id);
         }
 
         if MSG_STATE.with(|s| s.is_multihl.get()) == 0 {
@@ -1369,16 +1367,14 @@ pub fn emsg_multiline(
                 if !msg_state().emsg_noredir.get() {
                     msg_start();
                     if let Some(p) = get_emsg_source() {
-                        let p_bytes = p.as_bytes();
-                        redir_write(p_bytes, p_bytes.len() as isize);
-                        redir_write(b"\n", 1);
+                        redir_write(p.as_bytes());
+                        redir_write(b"\n");
                     }
                     if let Some(p) = get_emsg_lnum() {
-                        let p_bytes = p.as_bytes();
-                        redir_write(p_bytes, p_bytes.len() as isize);
-                        redir_write(b"\n", 1);
+                        redir_write(p.as_bytes());
+                        redir_write(b"\n");
                     }
-                    redir_write(s.to_bytes(), s.to_bytes().len() as isize);
+                    redir_write(s.to_bytes());
                 }
 
                 // Log (silent) errors as debug messages.
@@ -1535,7 +1531,7 @@ pub fn msg_schedule_semsg_multiline_cstr(s: &std::ffi::CStr) {
 /// @return  a pointer to the printed message, if wait_return() not called.
 pub fn msg_trunc(s: &mut [u8], force: bool, hl_id: i32) -> Option<&std::ffi::CStr> {
     // Add message to history before truncating.
-    msg_hist_add(crate::memory::bytes_until_nul(s), -1, hl_id);
+    msg_hist_add(crate::memory::bytes_until_nul(s), hl_id);
 
     let ts = msg_may_trunc(force, s);
 
@@ -1619,7 +1615,7 @@ pub fn msg_with_id<'a>(
     let mut out_cstr: Option<&'a std::ffi::CStr> = None;
     if let Some(s_buf) = s {
         if hist && (!trunc || ui_has(K_UIMESSAGES)) {
-            msg_hist_add(crate::memory::bytes_until_nul(s_buf), -1, 0);
+            msg_hist_add(crate::memory::bytes_until_nul(s_buf), 0);
         }
         let s_cstr = if trunc {
             msg_may_trunc(false, s_buf)
@@ -1649,14 +1645,8 @@ pub fn msg_with_id<'a>(
 }
 
 /// Add the message at the end of the history
-///
-/// @param[in]  len  Length of s or -1.
-fn msg_hist_add(s: &[u8], len: i32, hl_id: i32) {
-    let mut slice = if len < 0 {
-        crate::memory::bytes_until_nul(s)
-    } else {
-        &s[..(len as usize).min(s.len())]
-    };
+fn msg_hist_add(text: &[u8], hl_id: i32) {
+    let mut slice = text;
     while let Some((&b'\n', rest)) = slice.split_first() {
         slice = rest;
     }
@@ -2354,7 +2344,7 @@ pub fn msg_start() {
             || MSG_STATE.with(|s| s.msg_special_case_for_lua_print.get()))
             && msg_use_printf()
         {
-            msg_puts_display(b"\n", 1, 0, 0);
+            msg_puts_display(b"\n", 0, 0);
         } else {
             msg_putchar(NL);
         }
@@ -2374,7 +2364,7 @@ pub fn msg_start() {
     }
 
     if !did_return {
-        redir_write(b"\n", 1);
+        redir_write(b"\n");
     }
 }
 
@@ -2420,18 +2410,23 @@ fn msg_home_replace_hl(fname: Option<&std::ffi::CStr>, hl_id: i32) {
     msg_outtrans(name.as_c_str(), hl_id, false);
 }
 
-/// Output "len" characters in "str" (including NULs) with translation
-/// if "len" is -1, output up to a NUL character. Use highlight "hl_id".
+/// Output "str" with translation. Use highlight "hl_id".
 ///
 /// @return  the number of characters it takes on the screen.
 pub fn msg_outtrans(str_: &std::ffi::CStr, hl_id: i32, hist: bool) -> i32 {
-    let bytes = str_.to_bytes();
-    msg_outtrans_len(bytes, bytes.len() as i32, hl_id, hist)
+    msg_outtrans_len(str_.to_bytes(), hl_id, hist)
 }
 
-pub fn msg_outtrans_len(msgstr: &[u8], mut len: i32, hl_id: i32, hist: bool) -> i32 {
-    let slice = &msgstr[..(len.max(0) as usize).min(msgstr.len())];
-    len = slice.len() as i32;
+/// Output "text" (including NULs) with translation. Use highlight "hl_id".
+///
+/// @return  the number of characters it takes on the screen.
+pub fn msg_outtrans_len(text: &[u8], hl_id: i32, hist: bool) -> i32 {
+    msg_outtrans_part(text, false, hl_id, hist)
+}
+
+/// Like msg_outtrans_len(). When "piece" is true, "text" is part of a longer
+/// message: an empty piece is output, not an empty message.
+fn msg_outtrans_part(text: &[u8], piece: bool, hl_id: i32, hist: bool) -> i32 {
     let mut retval = 0;
     let mut idx = 0usize;
     let mut plain_start = 0usize;
@@ -2441,13 +2436,13 @@ pub fn msg_outtrans_len(msgstr: &[u8], mut len: i32, hl_id: i32, hist: bool) -> 
     input_state().got_int.set(false);
 
     if hist {
-        msg_hist_add(slice, len, hl_id);
+        msg_hist_add(text, hl_id);
     }
 
     // When drawing over the command line no need to clear it later or remove
     // the mode message.
     if msg_state().msg_silent.get() == 0
-        && len > 0
+        && !text.is_empty()
         && msg_state().msg_row.get() >= cmdline_state().cmdline_row.get()
         && msg_state().msg_col.get() == 0
     {
@@ -2457,13 +2452,10 @@ pub fn msg_outtrans_len(msgstr: &[u8], mut len: i32, hl_id: i32, hist: bool) -> 
 
     // Go over the string.  Special characters are translated and printed.
     // Normal characters are printed several at a time.
-    while {
-        len -= 1;
-        len >= 0 && !input_state().got_int.get()
-    } {
-        let rem = &slice[idx..];
+    while idx < text.len() && !input_state().got_int.get() {
+        let rem = &text[idx..];
         // Don't include composing chars after the end.
-        let mb_l = utfc_ptr2len_len(rem, len + 1);
+        let mb_l = utfc_ptr2len_len(rem, i32::try_from(rem.len()).unwrap_or(i32::MAX));
         if mb_l > 1 {
             let c = utf_ptr2char(rem);
             if vim_isprintc(c) {
@@ -2473,12 +2465,7 @@ pub fn msg_outtrans_len(msgstr: &[u8], mut len: i32, hl_id: i32, hist: bool) -> 
                 // Unprintable multi-byte char: print the printable chars so
                 // far and the translation of the unprintable char.
                 if idx > plain_start {
-                    msg_puts_len(
-                        &slice[plain_start..idx],
-                        (idx - plain_start) as isize,
-                        hl_id,
-                        hist,
-                    );
+                    msg_puts_len(&text[plain_start..idx], hl_id, hist);
                 }
                 plain_start = idx + mb_l as usize;
                 msg_puts_hl(
@@ -2488,18 +2475,12 @@ pub fn msg_outtrans_len(msgstr: &[u8], mut len: i32, hl_id: i32, hist: bool) -> 
                 );
                 retval += char2cells(c);
             }
-            len -= mb_l - 1;
             idx += mb_l as usize;
         } else {
-            let s = transchar_byte_buf(None, i32::from(slice[idx]));
+            let s = transchar_byte_buf(None, i32::from(text[idx]));
             if s.to_bytes().len() > 1 {
                 if idx > plain_start {
-                    msg_puts_len(
-                        &slice[plain_start..idx],
-                        (idx - plain_start) as isize,
-                        hl_id,
-                        hist,
-                    );
+                    msg_puts_len(&text[plain_start..idx], hl_id, hist);
                 }
                 plain_start = idx + 1;
                 msg_puts_hl(&s, if hl_id == 0 { HLF_8 } else { hl_id }, false);
@@ -2512,12 +2493,7 @@ pub fn msg_outtrans_len(msgstr: &[u8], mut len: i32, hl_id: i32, hist: bool) -> 
     }
 
     if (idx > plain_start || plain_start == 0) && !input_state().got_int.get() {
-        msg_puts_len(
-            &msgstr[plain_start..],
-            (idx - plain_start) as isize,
-            hl_id,
-            hist,
-        );
+        msg_puts_part(&text[plain_start..idx], piece, hl_id, hist);
     }
 
     input_state()
@@ -2919,32 +2895,33 @@ pub fn msg_outtrans_long(longstr: &std::ffi::CStr, hl_id: i32) {
     let room = screen_state().columns_global.get() - msg_state().msg_col.get();
     if !ui_has(K_UIMESSAGES) && len > room && room >= 20 {
         slen = (room - 3) / 2;
-        msg_outtrans_len(bytes, slen, hl_id, false);
+        msg_outtrans_len(&bytes[..slen as usize], hl_id, false);
         msg_puts_hl(c"...", HLF_8, false);
     }
-    msg_outtrans_len(&bytes[(len - slen) as usize..], slen, hl_id, false);
+    msg_outtrans_len(&bytes[(len - slen) as usize..], hl_id, false);
 }
 
 /// Basic function for writing a message with highlight id.
 pub fn msg_puts_hl(s: &std::ffi::CStr, hl_id: i32, hist: bool) {
-    msg_puts_len(s.to_bytes(), -1, hl_id, hist);
+    msg_puts_len(s.to_bytes(), hl_id, hist);
 }
 
 /// Write a message with highlight id.
-pub fn msg_puts_len(str_: &[u8], len: isize, hl_id: i32, hist: bool) {
-    let str_non_nul = crate::memory::bytes_until_nul(str_);
-    let slice = if len < 0 {
-        str_non_nul
-    } else {
-        &str_[..(len as usize).min(str_.len())]
-    };
-    assert!(len < 0 || !slice.contains(&0));
+pub fn msg_puts_len(text: &[u8], hl_id: i32, hist: bool) {
+    msg_puts_part(text, false, hl_id, hist);
+}
+
+/// Like msg_puts_len(). When "piece" is true, "text" is part of a longer
+/// message: an empty piece is output, not an empty message.
+fn msg_puts_part(text: &[u8], piece: bool, hl_id: i32, hist: bool) {
+    assert!(!text.contains(&0));
+    let empty = text.is_empty() && !piece;
     // If redirection is on, also write to the redirection file.
-    redir_write(slice, len);
+    redir_write(text);
 
     // Don't print anything when using ":silent cmd" or empty message.
-    if msg_state().msg_silent.get() != 0 || str_non_nul.is_empty() {
-        if str_non_nul.is_empty() && ui_has(K_UIMESSAGES) {
+    if msg_state().msg_silent.get() != 0 || empty {
+        if empty && ui_has(K_UIMESSAGES) {
             msg_ext_no_fast();
             ui_call_msg_show(
                 cstr_as_string(Some(c"empty")),
@@ -2961,20 +2938,20 @@ pub fn msg_puts_len(str_: &[u8], len: isize, hl_id: i32, hist: bool) {
     }
 
     if hist {
-        msg_hist_add(slice, len as i32, hl_id);
+        msg_hist_add(text, hl_id);
     }
 
     let overflow = !ui_has(K_UIMESSAGES)
         && msg_state().msg_scrolled.get() > if opt_vars().p_ch.get() == 0 { 1 } else { 0 };
 
-    if overflow && !msg_state().msg_scrolled_ign.get() && slice != b"\r" {
+    if overflow && !msg_state().msg_scrolled_ign.get() && text != b"\r" {
         msg_state().need_wait_return.set(true);
     }
     msg_state().msg_didany.set(true);
 
     if msg_use_printf() && !MSG_STATE.with(|s| s.msg_special_case_for_lua_print.get()) {
         let saved_msg_col = msg_state().msg_col.get();
-        msg_puts_printf(slice, len);
+        msg_puts_printf(text);
         if exc_state().headless_mode.get() {
             msg_state().msg_col.set(saved_msg_col);
         }
@@ -2983,7 +2960,7 @@ pub fn msg_puts_len(str_: &[u8], len: isize, hl_id: i32, hist: bool) {
         || (exc_state().headless_mode.get()
             && crate::grid::grid_allocated(&screen_state().default_grid))
     {
-        msg_puts_display(slice, len as i32, hl_id, 0);
+        msg_puts_display(text, hl_id, 0);
     }
 
     msg_state().need_fileinfo.set(false);
@@ -3016,17 +2993,11 @@ fn msg_ext_emit_chunk() {
 
 /// The display part of msg_puts_len().
 /// May be called recursively to display scroll-back text.
-fn msg_puts_display(str_in: &[u8], maxlen: i32, hl_id: i32, recurse: i32) {
-    let str_slice = if maxlen < 0 {
-        crate::memory::bytes_until_nul(str_in)
-    } else {
-        let max_u = (maxlen as usize).min(str_in.len());
-        crate::memory::bytes_until_nul(&str_in[..max_u])
-    };
+fn msg_puts_display(text: &[u8], hl_id: i32, recurse: i32) {
     {
         let mut confirm_buttons_buf: Vec<u8>;
-        let mut s_slice: &[u8] = str_slice;
-        let mut sb_slice: &[u8] = str_slice;
+        let mut s_slice: &[u8] = text;
+        let mut sb_slice: &[u8] = text;
         let mut sb_col = msg_state().msg_col.get();
         let attr = if hl_id != 0 { syn_id2attr(hl_id) } else { 0 };
 
@@ -3038,19 +3009,17 @@ fn msg_puts_display(str_in: &[u8], maxlen: i32, hl_id: i32, recurse: i32) {
                 MSG_STATE.with(|s| s.msg_ext_last_attr.set(attr));
                 MSG_STATE.with(|s| s.msg_ext_last_hl_id.set(hl_id));
             }
-            if !str_slice.is_empty() {
+            if !text.is_empty() {
                 with_msg_ext(|ext| {
-                    ext.msg_ext_last_chunk
-                        .borrow_mut()
-                        .extend_from_slice(str_slice);
+                    ext.msg_ext_last_chunk.borrow_mut().extend_from_slice(text);
                 });
             }
 
-            let lastline_idx = str_slice.iter().rposition(|&b| b == b'\n');
+            let lastline_idx = text.iter().rposition(|&b| b == b'\n');
             let tail = if let Some(idx) = lastline_idx {
-                &str_slice[idx + 1..]
+                &text[idx + 1..]
             } else {
-                str_slice
+                text
             };
             let col = mb_string2cells_len(tail);
             msg_state().msg_col.set(
@@ -3465,10 +3434,7 @@ fn store_sb_text<'a>(
     }
 
     if sb_str.len() > s.len() {
-        let text_len = sb_str.len() - s.len();
-        let mut text = Vec::with_capacity(text_len + 1);
-        text.extend_from_slice(&sb_str[..text_len]);
-        text.push(0);
+        let text = sb_str[..sb_str.len() - s.len()].to_vec();
         with_msg_ext(|ext| {
             ext.msgchunks.borrow_mut().push(Msgchunk {
                 sb_eol: finish != 0,
@@ -3603,7 +3569,7 @@ fn disp_sb_line(row: i32, smp: usize) -> Option<usize> {
             )
         });
         msg_state().msg_col.set(sb_msg_col);
-        msg_puts_display(&text, -1, hl_id, 1);
+        msg_puts_display(&text, hl_id, 1);
         let len = with_msg_ext(|ext| ext.msgchunks.borrow().len());
         if eol || idx + 1 >= len {
             break;
@@ -3623,20 +3589,14 @@ pub fn msg_use_printf() -> bool {
 }
 
 /// Print a message when there is no valid screen.
-fn msg_puts_printf(str_: &[u8], maxlen: isize) {
-    let slice = if maxlen < 0 {
-        crate::memory::bytes_until_nul(str_)
-    } else {
-        let max_u = (maxlen as usize).min(str_.len());
-        crate::memory::bytes_until_nul(&str_[..max_u])
-    };
+fn msg_puts_printf(text: &[u8]) {
     {
         let mut buf = [0u8; 7];
 
         if crate::eval::typval::Callback::raw_cb_type(&msg_state().on_print)
             != K_CALLBACK_NONE_CONST
         {
-            let cstr = crate::memory::bytes_to_cstring(slice);
+            let cstr = crate::memory::bytes_to_cstring(text);
             let mut argv = [TypVal {
                 v_lock: VAR_UNLOCKED,
                 value: TvValue::from_cstr(&cstr),
@@ -3650,7 +3610,7 @@ fn msg_puts_printf(str_: &[u8], maxlen: isize) {
             return;
         }
 
-        let mut rem = slice;
+        let mut rem = text;
         while !rem.is_empty() {
             let len = (utf_ptr2len(rem) as usize).max(1).min(rem.len());
             let first = rem[0];
@@ -4206,15 +4166,9 @@ pub fn msg_check() {
 }
 
 /// May write a string to the redirection file.
-fn redir_write(str_: &[u8], maxlen: isize) {
-    let slice = if maxlen < 0 {
-        crate::memory::bytes_until_nul(str_)
-    } else {
-        let max_u = (maxlen as usize).min(str_.len());
-        crate::memory::bytes_until_nul(&str_[..max_u])
-    };
+fn redir_write(text: &[u8]) {
     {
-        if maxlen == 0 || slice.is_empty() {
+        if text.is_empty() {
             return;
         }
 
@@ -4227,7 +4181,7 @@ fn redir_write(str_: &[u8], maxlen: isize) {
         }
 
         if redirecting() {
-            if !matches!(slice[0], b'\n' | b'\r') {
+            if !matches!(text[0], b'\n' | b'\r') {
                 while MSG_STATE.with(|s| s.redir_col.get()) < msg_state().msg_col.get() {
                     msg_state().append_capture_byte(b' ');
                     if msg_state().redir_reg.get() != 0 {
@@ -4246,16 +4200,16 @@ fn redir_write(str_: &[u8], maxlen: isize) {
                 }
             }
 
-            let len = slice.len();
-            msg_state().append_capture_slice(slice);
+            let len = text.len();
+            msg_state().append_capture_slice(text);
             if msg_state().redir_reg.get() != 0 {
-                write_reg_contents(msg_state().redir_reg.get(), slice, len as isize, true);
+                write_reg_contents(msg_state().redir_reg.get(), text, len as isize, true);
             }
             if msg_state().redir_vname.get() {
-                var_redir_str(slice);
+                var_redir_str(text);
             }
 
-            for &b in slice {
+            for &b in text {
                 if msg_state().redir_reg.get() == 0
                     && !msg_state().redir_vname.get()
                     && !msg_state().is_capturing()

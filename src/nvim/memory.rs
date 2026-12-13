@@ -135,7 +135,7 @@ pub fn cstring_until_nul(bytes: &[u8]) -> CString {
 pub fn cstring_modify<R>(s: &mut CString, f: impl FnOnce(&mut [u8]) -> R) -> R {
     let mut v = std::mem::take(s).into_bytes_with_nul();
     let r = f(&mut v);
-    *s = cstring_until_nul(&v);
+    *s = vec_to_cstring(v);
     r
 }
 

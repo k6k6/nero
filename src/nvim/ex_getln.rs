@@ -4226,12 +4226,12 @@ fn draw_cmdline(start: i32, len: i32) {
                 .cmdbuff()
                 .wrapping_add(chunk_start as usize);
             let slice = sub.slice((chunk.end - chunk_start).max(0) as usize);
-            msg_outtrans_len(slice, chunk.end - chunk_start, chunk.hl_id, false);
+            msg_outtrans_len(slice, chunk.hl_id, false);
         }
     } else {
         let sub = get_cmdline_info().cmdbuff().wrapping_add(start as usize);
         let slice = sub.slice(len.max(0) as usize);
-        msg_outtrans_len(slice, len, 0, false);
+        msg_outtrans_len(slice, 0, false);
     }
 }
 
@@ -5500,8 +5500,7 @@ pub fn get_user_input(argvars: &[TypVal], rettv: &mut TypVal, inputdialog: bool,
             p_cstr = crate::memory::CStrSubslice::advance(prompt_cstr, nl_idx + 1);
             msg_start();
             msg_clr_eos();
-            let plen = (nl_idx + 1) as isize;
-            msg_puts_len(&prompt_bytes[..=nl_idx], plen, get_echo_hl_id(), false);
+            msg_puts_len(&prompt_bytes[..=nl_idx], get_echo_hl_id(), false);
             msg_state().msg_didout.set(false);
             msg_starthere();
         }

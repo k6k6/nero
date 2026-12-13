@@ -1985,10 +1985,7 @@ pub fn f_eval(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncData) {
 
         rettv.value = crate::eval::typval::TvValue::Number(0);
     } else if !s_bytes.is_empty() {
-        semsg!(
-            gettext(E_TRAILING_ARG),
-            crate::memory::bytes_to_cstring(s_bytes).as_c_str()
-        );
+        semsg!(gettext(E_TRAILING_ARG), s_bytes);
     }
 }
 
@@ -4037,7 +4034,7 @@ pub fn f_islocked(argvars: &mut [TypVal], rettv: &mut TypVal, _fptr: EvalFuncDat
                 } else {
                     E_TRAILING_ARG
                 }),
-                crate::memory::bytes_to_cstring(end_bytes).as_c_str(),
+                end_bytes,
             );
         } else if lv.ll_tv.is_null() {
             if let Some(di) =

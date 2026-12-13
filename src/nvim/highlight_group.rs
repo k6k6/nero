@@ -2146,10 +2146,16 @@ pub fn highlight_exists(name: &CStr) -> bool {
 }
 
 pub fn syn_id2name(id: i32) -> std::ffi::CString {
+    syn_id2name_shared(id)
+        .map(|name| name.as_ref().to_owned())
+        .unwrap_or_default()
+}
+
+pub fn syn_id2name_shared(id: i32) -> Option<Rc<CStr>> {
     if id <= 0 || id > hl_len() {
-        return std::ffi::CString::default();
+        return None;
     }
-    with_hl_group((id - 1) as usize, |g| g.sg_name.as_ref().to_owned())
+    Some(with_hl_group((id - 1) as usize, |g| g.sg_name.clone()))
 }
 
 pub fn syn_id2name_string(id: i32) -> Option<NvimString> {
@@ -3383,6 +3389,24 @@ mod tests {
         assert_eq!(changed.as_bytes()[0], b'd');
         assert_eq!(first.as_bytes(), name);
         assert_eq!(second.as_bytes(), name);
+    }
+
+    #[test]
+    fn shared_highlight_names_do_not_allocate_and_outlive_groups() {
+        let _editor = crate::main_init::test_editor();
+        let name = b"CompletionSnapshotNameLongerThanInline";
+        let id = syn_check_group(name);
+        let allocations = crate::alloc_count::allocations();
+        let first = syn_id2name_shared(id).unwrap();
+        let second = syn_id2name_shared(id).unwrap();
+        for invalid in [-1, 0, i32::MAX] {
+            assert!(syn_id2name_shared(invalid).is_none());
+        }
+        assert_eq!(crate::alloc_count::allocations(), allocations);
+        assert!(Rc::ptr_eq(&first, &second));
+        free_highlight();
+        assert_eq!(first.to_bytes(), name);
+        assert_eq!(second.to_bytes(), name);
     }
 
     #[test]

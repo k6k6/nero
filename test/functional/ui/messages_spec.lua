@@ -603,6 +603,36 @@ describe('ui/ext_messages', function()
     })
   end)
 
+  it('outputs empty pieces of a longer message', function()
+    -- An empty piece before a delimiter is output, not an "empty" message.
+    feed(':echo "\\x07"<CR>')
+    screen:expect({
+      grid = [[
+        ^                         |
+        {1:~                        }|*4
+      ]],
+      messages = { { content = { { '' } }, kind = 'echo' } },
+    })
+    feed(':echo "\\na\\t\\tb\\n\\r"<CR>')
+    screen:expect({
+      grid = [[
+        ^                         |
+        {1:~                        }|*4
+      ]],
+      messages = { { content = { { '\na\t\tb\n\r' } }, kind = 'echo' } },
+    })
+    feed(':lua vim.api.nvim_echo({ { "a" }, { "\\n", "ErrorMsg" }, { "\\tb" } }, false, {})<CR>')
+    screen:expect({
+      grid = [[
+        ^                         |
+        {1:~                        }|*4
+      ]],
+      messages = {
+        { content = { { 'a' }, { '\n', 9, 'ErrorMsg' }, { '\tb' } }, kind = 'echo' },
+      },
+    })
+  end)
+
   it(':echoerr', function()
     feed(':echoerr "raa"<cr>')
     screen:expect {

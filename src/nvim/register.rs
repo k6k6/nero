@@ -2477,10 +2477,10 @@ fn dis_msg(p_opt: Option<&CStr>, skip_esc: bool) {
         let l = utfc_ptr2len(p);
         if l > 1 {
             let l_u = (l as usize).min(p.len());
-            msg_outtrans_len(&p[..l_u], l, 0, false);
+            msg_outtrans_len(&p[..l_u], 0, false);
             p = &p[l_u..];
         } else {
-            msg_outtrans_len(&p[..1], 1, 0, false);
+            msg_outtrans_len(&p[..1], 0, false);
             p = &p[1..];
         }
     }
@@ -2567,7 +2567,7 @@ pub fn ex_display(eap: &mut Exarg) {
                         }
                         let clen = utfc_ptr2len(p);
                         let clen_u = (clen.max(0) as usize).min(p.len());
-                        msg_outtrans_len(&p[..clen_u], clen, 0, false);
+                        msg_outtrans_len(&p[..clen_u], 0, false);
                         p = &p[clen_u..];
                     }
                     j += 1;

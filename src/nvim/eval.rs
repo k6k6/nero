@@ -546,7 +546,7 @@ fn eval1_emsg(arg: &mut &[u8], rettv: &mut TypVal, eap: Option<&mut Exarg>) -> b
         && msg_state().did_emsg.get() == did_emsg_before
         && msg_state().called_emsg.get() == called_emsg_before
     {
-        semsg!(gettext(E_INVEXPR2), bytes_to_cstring(start).as_c_str());
+        semsg!(gettext(E_INVEXPR2), start);
     }
     ret
 }
@@ -624,7 +624,7 @@ fn eval_expr_string(expr: &TypVal, rettv: &mut TypVal) -> bool {
     let rem = crate::charset::skipwhite_slice(s);
     if !rem.is_empty() {
         tv_clear(rettv);
-        semsg!(gettext(E_INVEXPR2), bytes_to_cstring(rem).as_c_str());
+        semsg!(gettext(E_INVEXPR2), rem);
         return false;
     }
 
@@ -1078,13 +1078,13 @@ fn get_lval_dict_item<'a>(
             || get_funccal_args_ht()
                 .is_some_and(|aht| ptr::eq(&raw const lp.ll_dict.dv_hashtab, aht))
         {
-            semsg!(gettext(E_ILLVAR), bytes_to_cstring(name_bytes).as_c_str());
+            semsg!(gettext(E_ILLVAR), name_bytes);
             return GLV_FAIL;
         }
 
         if p0 == b'[' || p0 == b'.' || unlet {
             if !quiet {
-                semsg!(gettext(E_DICTKEY), bytes_to_cstring(key_bytes).as_c_str());
+                semsg!(gettext(E_DICTKEY), key_bytes);
             }
             return GLV_FAIL;
         }
@@ -1214,7 +1214,7 @@ fn get_lval_subscript<'a>(
             if !quiet {
                 semsg!(
                     gettext(E_DOT_CAN_ONLY_BE_USED_ON_DICTIONARY_STR),
-                    bytes_to_cstring(name_bytes).as_c_str(),
+                    name_bytes,
                 );
             }
             return None;
@@ -1409,10 +1409,7 @@ pub fn get_lval<'a>(
         let p0 = rem.first().copied().unwrap_or(0);
         if unlet && !ascii_iswhite(p0) && ends_excmd(i32::from(p0)) == 0 && p0 != b'[' && p0 != b'.'
         {
-            semsg!(
-                gettext(E_TRAILING_ARG),
-                bytes_to_cstring(p_slice).as_c_str()
-            );
+            semsg!(gettext(E_TRAILING_ARG), p_slice);
             return None;
         }
 
@@ -1427,7 +1424,7 @@ pub fn get_lval<'a>(
             lp.ll_name_off = 0;
             if !aborting() && !quiet {
                 msg_state().emsg_severe.set(true);
-                semsg!(gettext(E_INVARG2), bytes_to_cstring(name_bytes).as_c_str());
+                semsg!(gettext(E_INVARG2), name_bytes);
                 return None;
             }
             lp.ll_name_len = 0;
@@ -2045,9 +2042,9 @@ pub fn eval0(
             && msg_state().called_emsg.get() == called_emsg_before
         {
             if end_error {
-                semsg!(gettext(E_TRAILING_ARG), bytes_to_cstring(p).as_c_str());
+                semsg!(gettext(E_TRAILING_ARG), p);
             } else {
-                semsg!(gettext(E_INVEXPR2), bytes_to_cstring(arg_bytes).as_c_str());
+                semsg!(gettext(E_INVEXPR2), arg_bytes);
             }
         }
 
@@ -2449,7 +2446,7 @@ pub fn grow_string_tv(tv1: &mut TypVal, s2: &[u8]) -> bool {
     }
 
     let joined = concat_str(tv1.value.string_bytes(), s2);
-    crate::eval::typval::tv_set_string(tv1, Some(joined.as_c_str()));
+    tv1.value = crate::eval::typval::TvValue::from_cstring(joined);
     true
 }
 
@@ -2469,7 +2466,7 @@ fn eval_concat_str(tv1: &mut TypVal, tv2: &mut TypVal) -> bool {
     let mut buf1 = [0u8; NUMBUFLEN];
     let s1 = tv_get_string_buf(&*tv1, &mut buf1);
     let p = concat_str(s1.to_bytes(), s2_cstr.to_bytes());
-    crate::eval::typval::tv_set_string(tv1, Some(p.as_c_str()));
+    tv1.value = crate::eval::typval::TvValue::from_cstring(p);
 
     true
 }
@@ -2734,10 +2731,7 @@ fn eval7(
     let leader_slice = &start_arg[..leader_len];
 
     if EVAL_STATE.with(|s| s.eval7_recurse.get()) == MAX_EVAL7_RECURSE {
-        semsg!(
-            gettext(E_EXPRESSION_TOO_RECURSIVE_STR),
-            bytes_to_cstring(arg).as_c_str()
-        );
+        semsg!(gettext(E_EXPRESSION_TOO_RECURSIVE_STR), *arg);
         return false;
     }
     EVAL_STATE.with(|s| s.eval7_recurse.set(s.eval7_recurse.get() + (1)));
@@ -2792,10 +2786,7 @@ fn eval7(
                 if rem_b.is_empty() {
                     emsg(gettext(E_MISSING_CLOSING_PAREN));
                 } else {
-                    semsg!(
-                        gettext(E_MISSING_CLOSING_PAREN_STR),
-                        bytes_to_cstring(rem_b).as_c_str()
-                    );
+                    semsg!(gettext(E_MISSING_CLOSING_PAREN_STR), rem_b);
                 }
                 tv_clear(rettv);
                 ok = false;
@@ -3079,7 +3070,7 @@ fn eval_method<'a>(
             if lua_funcname.is_none() {
                 emsg(gettext(c"E260: Missing name after ->"));
             } else {
-                semsg!(gettext(E_INVEXPR2), bytes_to_cstring(name).as_c_str());
+                semsg!(gettext(E_INVEXPR2), name);
             }
         }
         ret = false;
@@ -3104,7 +3095,7 @@ fn eval_method<'a>(
                 *arg = &name_arg[consumed.min(name_arg.len())..];
                 if !crate::charset::skipwhite_slice(expr_cursor).is_empty() {
                     if verbose {
-                        semsg!(gettext(E_TRAILING_ARG), bytes_to_cstring(arg).as_c_str());
+                        semsg!(gettext(E_TRAILING_ARG), *arg);
                     }
                     ret = false;
                 } else if ref_tv.var_type() == VarType::VarFunc && !ref_tv.value.string_is_null() {
@@ -3128,10 +3119,7 @@ fn eval_method<'a>(
                     }
                 } else {
                     if verbose {
-                        semsg!(
-                            gettext(E_NOT_CALLABLE_TYPE_STR),
-                            bytes_to_cstring(expr_slice).as_c_str(),
-                        );
+                        semsg!(gettext(E_NOT_CALLABLE_TYPE_STR), expr_slice);
                     }
                     ret = false;
                 }
@@ -3142,7 +3130,7 @@ fn eval_method<'a>(
         if ret {
             if arg.first().copied().unwrap_or(0) != b'(' {
                 if verbose {
-                    semsg!(gettext(E_MISSINGPAREN), bytes_to_cstring(name).as_c_str());
+                    semsg!(gettext(E_MISSINGPAREN), name);
                 }
                 ret = false;
             } else if ascii_iswhite(i32::from(
@@ -3505,10 +3493,7 @@ pub fn eval_option(arg: &mut &[u8], rettv: Option<&mut TypVal>, evaluate: bool) 
 
     let Some(option_end) = option_end_opt else {
         if rettv.is_some() {
-            semsg!(
-                gettext(c"E112: Option name missing: %s"),
-                bytes_to_cstring(cur_arg).as_c_str(),
-            );
+            semsg!(gettext(c"E112: Option name missing: %s"), cur_arg);
         }
         return false;
     };
@@ -3631,7 +3616,7 @@ fn eval_number(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, want_string:
         );
         if len == 0 {
             if evaluate {
-                semsg!(gettext(E_INVEXPR2), bytes_to_cstring(arg_bytes).as_c_str());
+                semsg!(gettext(E_INVEXPR2), arg_bytes);
             }
             return false;
         }
@@ -3675,10 +3660,7 @@ fn eval_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpolate:
             }
             idx += 1;
             if arg_bytes[idx - 1] == b'}' && arg_bytes.get(idx) != Some(&b'}') {
-                semsg!(
-                    gettext(E_STRAY_CLOSING_CURLY_STR),
-                    bytes_to_cstring(arg_bytes).as_c_str(),
-                );
+                semsg!(gettext(E_STRAY_CLOSING_CURLY_STR), arg_bytes);
                 return false;
             }
             extra -= 1;
@@ -3688,10 +3670,7 @@ fn eval_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpolate:
 
     let cur_b = arg_bytes.get(idx).copied().unwrap_or(0);
     if cur_b != b'"' && !(interpolate && cur_b == b'{') {
-        semsg!(
-            gettext(c"E114: Missing quote: %s"),
-            bytes_to_cstring(arg_bytes).as_c_str(),
-        );
+        semsg!(gettext(c"E114: Missing quote: %s"), arg_bytes);
         return false;
     }
 
@@ -3836,10 +3815,7 @@ fn eval_lit_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpol
             } else if arg_bytes[idx] == b'}' {
                 idx += 1;
                 if arg_bytes.get(idx) != Some(&b'}') {
-                    semsg!(
-                        gettext(E_STRAY_CLOSING_CURLY_STR),
-                        bytes_to_cstring(arg_bytes).as_c_str(),
-                    );
+                    semsg!(gettext(E_STRAY_CLOSING_CURLY_STR), arg_bytes);
                     return false;
                 }
                 reduce += 1;
@@ -3850,10 +3826,7 @@ fn eval_lit_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpol
 
     let cur_b = arg_bytes.get(idx).copied().unwrap_or(0);
     if cur_b != b'\'' && !(interpolate && cur_b == b'{') {
-        semsg!(
-            gettext(c"E115: Missing quote: %s"),
-            bytes_to_cstring(arg_bytes).as_c_str(),
-        );
+        semsg!(gettext(c"E115: Missing quote: %s"), arg_bytes);
         return false;
     }
 
@@ -4001,10 +3974,7 @@ fn eval_list(arg: &mut &[u8], rettv: &mut TypVal, mut evalarg: Option<&mut Evala
         }
 
         if !had_comma {
-            semsg!(
-                gettext(c"E696: Missing comma in List: %s"),
-                bytes_to_cstring(arg).as_c_str(),
-            );
+            semsg!(gettext(c"E696: Missing comma in List: %s"), *arg);
             if evaluate {
                 tv_list_free(l.opt());
             }
@@ -4013,7 +3983,7 @@ fn eval_list(arg: &mut &[u8], rettv: &mut TypVal, mut evalarg: Option<&mut Evala
     }
 
     if arg.first() != Some(&b']') {
-        semsg!(gettext(E_LIST_END), bytes_to_cstring(arg).as_c_str());
+        semsg!(gettext(E_LIST_END), *arg);
         if evaluate {
             tv_list_free(l.opt());
         }
@@ -4569,10 +4539,7 @@ fn eval_dict(
             return Some(false);
         }
         if arg.first() != Some(&b':') {
-            semsg!(
-                gettext(c"E720: Missing colon in Dictionary: %s"),
-                bytes_to_cstring(arg).as_c_str(),
-            );
+            semsg!(gettext(c"E720: Missing colon in Dictionary: %s"), *arg);
             tv_clear(&mut tvkey);
             if let Some(d_ref) = d.opt() {
                 tv_dict_free(d_ref);
@@ -4630,10 +4597,7 @@ fn eval_dict(
             break;
         }
         if !had_comma {
-            semsg!(
-                gettext(c"E722: Missing comma in Dictionary: %s"),
-                bytes_to_cstring(arg).as_c_str(),
-            );
+            semsg!(gettext(c"E722: Missing comma in Dictionary: %s"), *arg);
             if let Some(d_ref) = d.opt() {
                 tv_dict_free(d_ref);
             }
@@ -4642,7 +4606,7 @@ fn eval_dict(
     }
 
     if arg.first() != Some(&b'}') {
-        semsg!(gettext(E_723_END), bytes_to_cstring(arg).as_c_str());
+        semsg!(gettext(E_723_END), *arg);
         if let Some(d_ref) = d.opt() {
             tv_dict_free(d_ref);
         }
@@ -5690,7 +5654,7 @@ pub fn get_name_len(
 
     len += get_id_len(arg);
     if len == 0 && verbose && !arg.is_empty() && arg[0] != 0 {
-        semsg!(gettext(E_INVEXPR2), bytes_to_cstring(arg).as_c_str());
+        semsg!(gettext(E_INVEXPR2), *arg);
     }
 
     len
@@ -6231,7 +6195,7 @@ pub fn ex_echo(eap: &mut Exarg) {
                         && msg_state().did_emsg.get() == did_emsg_before
                         && msg_state().called_emsg.get() == called_emsg_before
                     {
-                        semsg!(gettext(E_INVEXPR2), bytes_to_cstring(p).as_c_str());
+                        semsg!(gettext(E_INVEXPR2), p);
                     }
                     msg_state().need_clr_eos.set(false);
                     break;
@@ -6274,7 +6238,7 @@ pub fn ex_echo(eap: &mut Exarg) {
         if ui_has(K_UIMESSAGES)
             && (eap.arg.is_empty() || eap.arg.first_byte() == b'|' || eap.arg.first_byte() == b'\n')
         {
-            msg_puts_len(b"", 0, 0, false);
+            msg_puts_len(b"", 0, false);
         } else if need_clear {
             msg_clr_eos();
         }

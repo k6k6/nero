@@ -3574,7 +3574,6 @@ pub fn find_pattern_in_path(
                             let span = i.max(0) as usize;
                             msg_outtrans_len(
                                 &file_line_vec[p_idx..(p_idx + span).min(file_line_vec.len())],
-                                i,
                                 HLF_D,
                                 false,
                             );

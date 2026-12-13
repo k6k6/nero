@@ -119,7 +119,7 @@ fn tv_op_string(tv1: &mut TypVal, tv2: &TypVal) -> bool {
 
         let tvs = tv_get_string(&*tv1);
         let s = concat_str(tvs.to_bytes(), s2.to_bytes());
-        crate::eval::typval::tv_set_string(tv1, Some(s.as_c_str()));
+        tv1.value = crate::eval::typval::TvValue::from_cstring(s);
     }
 
     true

@@ -553,10 +553,7 @@ fn one_function_arg<'a>(
         || arg_slice == b"lastline"
     {
         if !skip {
-            semsg!(
-                gettext(c"E125: Illegal argument: %s"),
-                bytes_to_cstring(arg_in).as_c_str()
-            );
+            semsg!(gettext(c"E125: Illegal argument: %s"), arg_in);
         }
         return arg_in;
     }
@@ -644,7 +641,7 @@ fn get_function_args(
                     semsg!(
                         gettext(E_NO_WHITE_SPACE_ALLOWED_BEFORE_STR_STR),
                         c",",
-                        bytes_to_cstring(p_slice).as_c_str()
+                        p_slice
                     );
                     if let Some(newargs) = newargs.as_deref_mut() {
                         newargs.clear();
@@ -665,7 +662,7 @@ fn get_function_args(
         p_slice = crate::charset::skipwhite_slice(p_slice);
         if mustend && p_slice.first().copied().unwrap_or(0) != endchar {
             if !skip {
-                semsg!(gettext(E_INVARG2), bytes_to_cstring(argp).as_c_str());
+                semsg!(gettext(E_INVARG2), *argp);
             }
             break;
         }
@@ -823,10 +820,7 @@ pub fn get_lambda_tv(
     *arg = arg_ws;
 
     if arg_ws.first() != Some(&b'}') {
-        semsg!(
-            gettext(c"E451: Expected }: %s"),
-            bytes_to_cstring(arg_ws).as_c_str()
-        );
+        semsg!(gettext(c"E451: Expected }: %s"), arg_ws);
         if evaluate {
             set_eval_lavars_used(old_eval_lavars);
         }
@@ -2502,7 +2496,7 @@ pub fn trans_function_name(
     };
     if !lv.ll_tv.is_null() && (lead > 2 || lv.ll_range) {
         if !aborting() {
-            semsg!(gettext(E_INVARG2), bytes_to_cstring(start_slice).as_c_str());
+            semsg!(gettext(E_INVARG2), start_slice);
         } else {
             *pp = find_name_end(start_slice, None, FNE_INCL_BR);
         }
@@ -2658,7 +2652,7 @@ pub fn trans_function_name(
     {
         semsg!(
             gettext(c"E128: Function name must start with a capital or \"s:\": %s"),
-            bytes_to_cstring(start_slice).as_c_str(),
+            start_slice,
         );
         return None;
     }
@@ -2671,7 +2665,7 @@ pub fn trans_function_name(
         if ll_name_bytes[..check_len].contains(&b':') {
             semsg!(
                 gettext(c"E884: Function name cannot contain a colon: %s"),
-                bytes_to_cstring(start_slice).as_c_str(),
+                start_slice,
             );
             return None;
         }
@@ -4175,7 +4169,7 @@ pub fn ex_call(eap: &mut Exarg) {
         if ends_excmd(arg.first().copied().unwrap_or(0)) == 0 {
             if !failed && !aborting() {
                 msg_state().emsg_severe.set(true);
-                semsg!(gettext(E_TRAILING_ARG), bytes_to_cstring(arg).as_c_str());
+                semsg!(gettext(E_TRAILING_ARG), arg);
             }
         } else {
             eap.nextcmd = arg_slice.advance_to_opt_slice(check_nextcmd(arg));

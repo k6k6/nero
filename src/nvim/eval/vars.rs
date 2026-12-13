@@ -972,10 +972,7 @@ pub fn eval_one_expr_in_str<'a>(
     let block_start = crate::charset::skipwhite_slice(p_bytes.get(1..).unwrap_or(b""));
 
     if block_start.is_empty() {
-        semsg!(
-            gettext(E_MISSING_CLOSE_CURLY_STR),
-            bytes_to_cstring(p_bytes).as_c_str()
-        );
+        semsg!(gettext(E_MISSING_CLOSE_CURLY_STR), p_bytes);
         return None;
     }
     let mut block_end_slice = block_start;
@@ -984,10 +981,7 @@ pub fn eval_one_expr_in_str<'a>(
     }
     let block_end = crate::charset::skipwhite_slice(block_end_slice);
     if block_end.first() != Some(&b'}') {
-        semsg!(
-            gettext(E_MISSING_CLOSE_CURLY_STR),
-            bytes_to_cstring(p_bytes).as_c_str()
-        );
+        semsg!(gettext(E_MISSING_CLOSE_CURLY_STR), p_bytes);
         return None;
     }
     if evaluate {
@@ -1418,7 +1412,7 @@ pub fn skip_var_list<'a>(
             let s_slice = skip_var_one(p_slice);
             if s_slice.len() == p_slice.len() {
                 if !silent {
-                    semsg!(gettext(E_INVARG2), bytes_to_cstring(p_slice).as_c_str());
+                    semsg!(gettext(E_INVARG2), p_slice);
                 }
                 return None;
             }
@@ -1438,7 +1432,7 @@ pub fn skip_var_list<'a>(
                 *semicolon = 1;
             } else if p0 != b',' {
                 if !silent {
-                    semsg!(gettext(E_INVARG2), bytes_to_cstring(p_slice).as_c_str());
+                    semsg!(gettext(E_INVARG2), p_slice);
                 }
                 return None;
             }
@@ -1536,7 +1530,7 @@ fn list_arg_vars<'a>(eap: &mut Exarg, arg_in: &'a [u8], first: &mut i32) -> &'a 
             let b0 = arg.first().copied().unwrap_or(0);
             if !ascii_iswhite(b0) && ends_excmd(i32::from(b0)) == 0 {
                 msg_state().emsg_severe.set(true);
-                semsg!(gettext(E_TRAILING_ARG), bytes_to_cstring(arg).as_c_str());
+                semsg!(gettext(E_TRAILING_ARG), arg);
                 break;
             }
         } else {
@@ -1547,7 +1541,7 @@ fn list_arg_vars<'a>(eap: &mut Exarg, arg_in: &'a [u8], first: &mut i32) -> &'a 
             if len <= 0 {
                 if len < 0 && !aborting() {
                     msg_state().emsg_severe.set(true);
-                    semsg!(gettext(E_INVARG2), bytes_to_cstring(arg).as_c_str());
+                    semsg!(gettext(E_INVARG2), arg);
                     break;
                 }
                 error = true;
@@ -1579,10 +1573,7 @@ fn list_arg_vars<'a>(eap: &mut Exarg, arg_in: &'a [u8], first: &mut i32) -> &'a 
                                 b's' => list_script_vars(first),
                                 b'l' => list_func_vars(first),
                                 _ => {
-                                    semsg!(
-                                        gettext(c"E738: Can't list variables for %s"),
-                                        bytes_to_cstring(name).as_c_str()
-                                    );
+                                    semsg!(gettext(c"E738: Can't list variables for %s"), name);
                                 }
                             }
                         } else {
@@ -1595,19 +1586,11 @@ fn list_arg_vars<'a>(eap: &mut Exarg, arg_in: &'a [u8], first: &mut i32) -> &'a 
                             let name_size = if tofree.as_ref().is_some_and(|tf| {
                                 ptr::eq(used_name.as_ptr(), tf.as_bytes().as_ptr())
                             }) {
-                                used_name.len() as isize
+                                used_name.len()
                             } else {
-                                (used_name.len() - arg.len()) as isize
+                                used_name.len() - arg.len()
                             };
-                            let used_name_cstr = bytes_to_cstring(&used_name[..name_size as usize]);
-                            list_one_var_a(
-                                c"",
-                                Some(used_name_cstr.as_c_str()),
-                                name_size,
-                                tv.var_type(),
-                                &s,
-                                first,
-                            );
+                            list_one_var_a(c"", &used_name[..name_size], tv.var_type(), &s, first);
                         }
                         tv_clear(&mut tv);
                     }
@@ -1644,10 +1627,7 @@ fn ex_let_env<'a>(
     let arg_rem = &arg_in_bytes[1 + name.len() - arg.len()..];
     let op_b = op.and_then(|s| s.to_bytes().first().copied()).unwrap_or(0);
     if len == 0 {
-        semsg!(
-            gettext(E_INVARG2),
-            bytes_to_cstring(arg_in_bytes).as_c_str()
-        );
+        semsg!(gettext(E_INVARG2), arg_in_bytes);
     } else if op_b != 0 && crate::strings::vim_haschr(c"+-*/%", i32::from(op_b)) {
         semsg!(gettext(E_LETWRONG), op.unwrap());
     } else if endchars.is_some_and(|ec| {
@@ -1906,10 +1886,7 @@ fn ex_let_one<'a>(
             }
         }
         _ => {
-            semsg!(
-                gettext(E_INVARG2),
-                bytes_to_cstring(arg_in_bytes).as_c_str()
-            );
+            semsg!(gettext(E_INVARG2), arg_in_bytes);
         }
     }
 
@@ -1970,7 +1947,7 @@ fn ex_unletlock(
             lv.ll_tv = LvalTv::None;
             let mut arg_slice = &arg[1..];
             if get_env_len(&mut arg_slice) == 0 {
-                semsg!(gettext(E_INVARG2), bytes_to_cstring(name_start).as_c_str());
+                semsg!(gettext(E_INVARG2), name_start);
                 return;
             }
             arg = arg_slice;
@@ -1998,7 +1975,7 @@ fn ex_unletlock(
             let ne_b0 = ne.first().copied().unwrap_or(0);
             if !ascii_iswhite(ne_b0) && ends_excmd(i32::from(ne_b0)) == 0 {
                 msg_state().emsg_severe.set(true);
-                semsg!(gettext(E_TRAILING_ARG), bytes_to_cstring(ne).as_c_str());
+                semsg!(gettext(E_TRAILING_ARG), ne);
                 break;
             }
 
@@ -2920,24 +2897,10 @@ fn list_one_var(v: &Dictitem, prefix: &CStr, first: &mut i32) {
     let mut v_tv = v.tv().clone();
     let s = encode_tv2echo(&mut v_tv, None);
     let key_cstr = v.key_cstr();
-    list_one_var_a(
-        prefix,
-        Some(key_cstr),
-        key_cstr.to_bytes().len() as isize,
-        v_tv.var_type(),
-        &s,
-        first,
-    );
+    list_one_var_a(prefix, key_cstr.to_bytes(), v_tv.var_type(), &s, first);
 }
 
-fn list_one_var_a(
-    prefix: &CStr,
-    name: Option<&CStr>,
-    name_len: isize,
-    v_type: VarType,
-    string_in: &CStr,
-    first: &mut i32,
-) {
+fn list_one_var_a(prefix: &CStr, name: &[u8], v_type: VarType, string_in: &CStr, first: &mut i32) {
     let mut string = string_in;
     if *first != 0 {
         msg_ext_set_kind(c"list_cmd");
@@ -2948,9 +2911,7 @@ fn list_one_var_a(
     if !prefix.to_bytes().is_empty() {
         msg_puts(prefix);
     }
-    if let Some(name) = name {
-        msg_puts_len(name.to_bytes(), name_len, 0, false);
-    }
+    msg_puts_len(name, 0, false);
     msg_putchar(b' ' as i32);
     msg_advance(22);
     if v_type == VarType::VarNumber {
@@ -3054,12 +3015,12 @@ pub fn set_var_const(name_slice: &[u8], tv: &mut TypVal, copy: bool, is_const: b
     let watched = tv_dict_is_watched(dict_opt.as_deref());
 
     let Some(ht_dict) = ht_dict_opt else {
-        semsg!(gettext(E_ILLVAR), bytes_to_cstring(name_bytes).as_c_str());
+        semsg!(gettext(E_ILLVAR), name_bytes);
         return;
     };
     let ht_ref = &ht_dict.dv_hashtab;
     let Some(varname_bytes) = varname_opt.filter(|s| !s.is_empty()) else {
-        semsg!(gettext(E_ILLVAR), bytes_to_cstring(name_bytes).as_c_str());
+        semsg!(gettext(E_ILLVAR), name_bytes);
         return;
     };
     let varname_len = name_len.saturating_sub(name_bytes.len() - varname_bytes.len());
@@ -3114,7 +3075,7 @@ pub fn set_var_const(name_slice: &[u8], tv: &mut TypVal, copy: bool, is_const: b
         di
     } else {
         if is_vimvar_ht || get_funccal_args_dict().is_some_and(|ad| ad == ht_dict) {
-            semsg!(gettext(E_ILLVAR), bytes_to_cstring(name_bytes).as_c_str());
+            semsg!(gettext(E_ILLVAR), name_bytes);
             return;
         }
 
@@ -3248,14 +3209,14 @@ pub fn var_wrong_func_name(name: &[u8], new_var: bool) -> bool {
     {
         semsg!(
             gettext(c"E704: Funcref variable name must start with a capital: %s"),
-            bytes_to_cstring(bytes).as_c_str(),
+            bytes,
         );
         return true;
     }
     if new_var && function_exists(bytes, false) {
         semsg!(
             gettext(c"E705: Variable name conflicts with existing function: %s"),
-            bytes_to_cstring(bytes).as_c_str(),
+            bytes,
         );
         return true;
     }
@@ -3267,7 +3228,7 @@ pub fn valid_varname(varname: &[u8]) -> bool {
     let bytes = crate::memory::bytes_until_nul(varname);
     for (i, &b) in bytes.iter().enumerate() {
         if !eval_isnamec1(i32::from(b)) && (i == 0 || !ascii_isdigit(b)) && b != AUTOLOAD_CHAR {
-            semsg!(gettext(E_ILLVAR), bytes_to_cstring(bytes).as_c_str());
+            semsg!(gettext(E_ILLVAR), bytes);
             return false;
         }
     }

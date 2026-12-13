@@ -121,6 +121,41 @@ describe('startup', function()
     command('filetype detect')
     eq('filetype detection:ON  plugin:OFF  indent:OFF', exec_capture('filetype'))
   end)
+
+  it('keeps the glibc mmap threshold adaptive', function()
+    t.skip(not is_os('linux'), 'glibc allocator')
+    clear()
+    local mapped = exec_lua(function()
+      local has_ffi, ffi = pcall(require, 'ffi')
+      if not has_ffi then
+        return
+      end
+      ffi.cdef([[
+        struct nero_mallinfo2 {
+          size_t arena, ordblks, smblks, hblks, hblkhd;
+          size_t usmblks, fsmblks, uordblks, fordblks, keepcost;
+        };
+        struct nero_mallinfo2 mallinfo2(void);
+        void *malloc(size_t size);
+        void free(void *ptr);
+      ]])
+      if not pcall(function()
+        return ffi.C.mallinfo2
+      end) then
+        return
+      end
+      local size = 4 * 1024 * 1024
+      -- Freeing a mapped block raises an adaptive threshold above its size.
+      ffi.C.free(ffi.C.malloc(size))
+      local before = ffi.C.mallinfo2().hblks
+      local block = ffi.C.malloc(size)
+      local after = ffi.C.mallinfo2().hblks
+      ffi.C.free(block)
+      return tonumber(after - before)
+    end)
+    t.skip(mapped == nil, 'requires LuaJIT FFI and glibc mallinfo2')
+    eq(0, mapped)
+  end)
 end)
 
 describe('startup', function()

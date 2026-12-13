@@ -2133,6 +2133,76 @@ describe('completion', function()
     eq('Xcompletion-source', items[5].menu)
   end)
 
+  it('retains large completion snapshots across teardown and collection', function()
+    exec_lua(function()
+      local name = 'CompletionSnapshotNameLongerThanInline'
+      vim.api.nvim_set_hl(0, name, { fg = 0x11ff22 })
+      _G.SnapshotComplete = function(findstart)
+        if findstart == 1 then
+          return 0
+        end
+        local data = { tag = 'payload' }
+        local tail = data
+        for _ = 1, 12 do
+          tail.next = {}
+          tail = tail.next
+        end
+        tail.back = data
+        local items = {}
+        for i = 1, 512 do
+          items[i] = {
+            word = ('entry%04d'):format(i),
+            user_data = data,
+            abbr_hlgroup = i % 2 == 0 and name or nil,
+            kind_hlgroup = i % 2 == 0 and name or nil,
+          }
+        end
+        return items
+      end
+      vim.bo.omnifunc = 'v:lua.SnapshotComplete'
+      vim.opt.completeopt = { 'menuone', 'noinsert', 'noselect' }
+    end)
+    for _, finish in ipairs({ '<C-e><Esc>', '<C-n><C-y><Esc>' }) do
+      feed('i<C-x><C-o>')
+      eq(1, fn.pumvisible())
+      eq(
+        512,
+        exec_lua(function()
+          _G.saved_completion = vim.fn.complete_info({ 'items', 'selected' })
+          assert(_G.saved_completion.selected == -1)
+          return #_G.saved_completion.items
+        end)
+      )
+      feed(finish)
+      eq(
+        true,
+        exec_lua(function()
+          collectgarbage('collect')
+          for i, item in ipairs(_G.saved_completion.items) do
+            assert(item.word == ('entry%04d'):format(i))
+            local name = i % 2 == 0 and 'CompletionSnapshotNameLongerThanInline' or ''
+            assert(item.abbr_hlgroup == name and item.kind_hlgroup == name)
+            local tail = item.user_data
+            assert(tail.tag == 'payload')
+            for _ = 1, 12 do
+              tail = tail.next
+            end
+            assert(tail.back == item.user_data)
+          end
+          return true
+        end)
+      )
+      if finish == '<C-n><C-y><Esc>' then
+        eq('entry0001', api.nvim_get_current_line())
+        feed('u')
+      end
+      eq('', api.nvim_get_current_line())
+      exec_lua("_G.saved_completion = nil; collectgarbage('collect')")
+      command('call garbagecollect(1)')
+      poke_eventloop()
+    end
+  end)
+
   it('no crash when complete_check() navigates after interrupt #40199', function()
     exec_lua(function()
       function _G.Omni(findstart)
