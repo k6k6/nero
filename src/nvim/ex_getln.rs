@@ -177,12 +177,12 @@ impl CmdlineGlobalState {
     }
 
     #[inline]
-    pub fn take_cmod_filter_regmatch(&self) -> crate::regexp::Regmatch {
-        std::mem::take(&mut self.cmdmod.borrow_mut().cmod_filter_regmatch)
+    pub fn take_cmod_filter_regmatch(&self) -> Option<Box<crate::regexp::Regmatch>> {
+        self.cmdmod.borrow_mut().cmod_filter_regmatch.take()
     }
 
     #[inline]
-    pub fn set_cmod_filter_regmatch(&self, rm: crate::regexp::Regmatch) {
+    pub fn set_cmod_filter_regmatch(&self, rm: Option<Box<crate::regexp::Regmatch>>) {
         self.cmdmod.borrow_mut().cmod_filter_regmatch = rm;
     }
 
@@ -195,11 +195,6 @@ impl CmdlineGlobalState {
     pub fn set_cmdmod(&self, cmod: crate::ex_docmd::Cmdmod) {
         let prev = std::mem::replace(&mut *self.cmdmod.borrow_mut(), cmod);
         drop(prev);
-    }
-
-    #[inline]
-    pub fn cmod_has_filter(&self) -> bool {
-        !self.cmdmod.borrow().cmod_filter_regmatch.regprog.is_null()
     }
 
     #[inline]

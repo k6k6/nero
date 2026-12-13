@@ -37,7 +37,6 @@ use crate::lua::executor::{api_free_luaref, api_new_luaref};
 use crate::mbyte::mb_islower;
 use crate::memory::bytes_to_cstring;
 use crate::msgpack_rpc::packer::Integer;
-use crate::regexp::{RE_MAGIC, vim_regcomp};
 use crate::register::valid_yank_reg;
 use crate::usercmd::{
     UC_BUFFER, commands_array, get_user_command_name, parse_addr_type_arg, parse_compl_arg,
@@ -963,8 +962,7 @@ pub fn nvim_cmd(
                 cmod.cmod_filter_force = filter.force;
                 if !filter.pattern.cstr_bytes().is_empty() || cmod.cmod_filter_force {
                     let pat_bytes = filter.pattern.cstr_bytes();
-                    cmod.cmod_filter_regmatch
-                        .set_prog(vim_regcomp(pat_bytes, RE_MAGIC));
+                    cmod.cmod_filter_regmatch = crate::ex_docmd::filter_regmatch(pat_bytes);
                     cmod.cmod_filter_pat = Some(bytes_to_cstring(pat_bytes));
                 }
             }

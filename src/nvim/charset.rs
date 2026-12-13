@@ -841,8 +841,7 @@ pub fn skipwhite_at(p: &CStr, offset: usize) -> &CStr {
 
 #[inline]
 pub fn skipwhite_len(bytes: &[u8]) -> usize {
-    let b = crate::memory::bytes_until_nul(bytes);
-    b.len() - skipwhite_slice(b).len()
+    bytes.len() - skipwhite_slice(bytes).len()
 }
 
 pub fn getwhitecols_curline() -> isize {
@@ -855,20 +854,17 @@ pub fn getwhitecols(bytes: &[u8]) -> isize {
 
 #[inline]
 pub fn skipdigits_len(bytes: &[u8]) -> usize {
-    let b = crate::memory::bytes_until_nul(bytes);
-    b.len() - skipdigits_slice(b).len()
+    bytes.len() - skipdigits_slice(bytes).len()
 }
 
 #[inline]
 pub fn skiptowhite_len(bytes: &[u8]) -> usize {
-    let b = crate::memory::bytes_until_nul(bytes);
-    b.len() - skiptowhite_slice(b).len()
+    bytes.len() - skiptowhite_slice(bytes).len()
 }
 
 #[inline]
 pub fn skiptowhite_esc_len(bytes: &[u8]) -> usize {
-    let b = crate::memory::bytes_until_nul(bytes);
-    b.len() - skiptowhite_esc_slice(b).len()
+    bytes.len() - skiptowhite_esc_slice(bytes).len()
 }
 
 pub fn try_getdigits(s: &mut &[u8], nr: &mut i64) -> bool {

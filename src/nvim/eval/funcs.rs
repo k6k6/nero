@@ -1116,12 +1116,52 @@ const INTERNAL_FUNC_NAME_MAP: &[(&[u8], i32)] = &[
     (b"xor", 19),
 ];
 
+/// Open-addressing index of `INTERNAL_FUNC_NAME_MAP`, built at compile time,
+/// like the hash upstream generates for the same lookup.
+const FUNC_INDEX_BITS: u32 = 11;
+const FUNC_INDEX_MASK: usize = (1 << FUNC_INDEX_BITS) - 1;
+const FUNC_INDEX_EMPTY: u16 = u16::MAX;
+
+/// FNV-1a, folded to an index slot.
+const fn func_index_slot(name: &[u8]) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut i = 0;
+    while i < name.len() {
+        hash = (hash ^ name[i] as u32).wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    (hash >> (32 - FUNC_INDEX_BITS)) as usize
+}
+
+const FUNC_INDEX: [u16; FUNC_INDEX_MASK + 1] = {
+    assert!(INTERNAL_FUNC_NAME_MAP.len() * 2 <= FUNC_INDEX_MASK + 1);
+    let mut index = [FUNC_INDEX_EMPTY; FUNC_INDEX_MASK + 1];
+    let mut i = 0;
+    while i < INTERNAL_FUNC_NAME_MAP.len() {
+        let mut slot = func_index_slot(INTERNAL_FUNC_NAME_MAP[i].0);
+        while index[slot] != FUNC_INDEX_EMPTY {
+            slot = (slot + 1) & FUNC_INDEX_MASK;
+        }
+        index[slot] = i as u16;
+        i += 1;
+    }
+    index
+};
+
 #[inline]
 pub fn find_internal_func_hash(slice: &[u8]) -> Option<i32> {
-    INTERNAL_FUNC_NAME_MAP
-        .binary_search_by_key(&slice, |&(k, _)| k)
-        .ok()
-        .map(|i| INTERNAL_FUNC_NAME_MAP[i].1)
+    let mut slot = func_index_slot(slice);
+    loop {
+        let entry = FUNC_INDEX[slot];
+        if entry == FUNC_INDEX_EMPTY {
+            return None;
+        }
+        let (name, idx) = INTERNAL_FUNC_NAME_MAP[usize::from(entry)];
+        if name == slice {
+            return Some(idx);
+        }
+        slot = (slot + 1) & FUNC_INDEX_MASK;
+    }
 }
 
 /// Gets a builtin (aka "vimfn", "eval") function from the generated hash table.

@@ -12,7 +12,8 @@
 //!
 //! The statements mirror `ex_let()`, `ex_if()`, `ex_else()`, `ex_endif()`,
 //! `ex_while()`, `ex_endwhile()`, `ex_continue()`, `ex_break()` and
-//! `ex_return()`; MAINTAIN.md lists what a change to those, to `do_cmdline()`,
+//! `ex_return()`, and blank lines and comments, in which `do_one_cmd()` finds
+//! no command; MAINTAIN.md lists what a change to those, to `do_cmdline()`,
 //! to `do_one_cmd()` or to `get_func_line()` needs here.
 #![forbid(unsafe_code)]
 
@@ -52,6 +53,8 @@ type NextCmd = Option<Box<[u8]>>;
 pub(super) type Parsed = Option<Rc<Line>>;
 
 enum Stmt {
+    /// A blank line or a comment, in which `do_one_cmd()` finds no command.
+    Nop,
     /// `:let {var} {op} {expr}`: `arg` from the variable on, `text` from the
     /// expression on.
     Let {
@@ -101,6 +104,8 @@ impl Stmt {
     /// so a run skips them.
     fn flags(&self) -> u32 {
         match self {
+            // Not a command, so none of its checks apply.
+            Self::Nop => 0,
             Self::Let { .. }
             | Self::If { .. }
             | Self::Elseif { .. }
@@ -137,7 +142,7 @@ pub(super) enum Ran {
 
 /// The state of `do_cmdline()` a loop run uses.
 pub(super) struct Run<'a> {
-    pub(super) cstack: &'a mut Box<Cstack>,
+    pub(super) cstack: &'a mut Cstack,
     pub(super) cookie: &'a RefCell<LoopCookie>,
     pub(super) current_line: &'a mut i32,
     pub(super) count: &'a mut i32,
@@ -147,7 +152,7 @@ pub(super) struct Run<'a> {
 
 /// The state of `do_cmdline()` a function run uses.
 pub(super) struct FuncRun<'a> {
-    pub(super) cstack: &'a mut Box<Cstack>,
+    pub(super) cstack: &'a mut Cstack,
     pub(super) cookie: &'a RefCell<LoopCookie>,
     pub(super) count: &'a mut i32,
     pub(super) cmdline_buf: &'a mut Vec<u8>,
@@ -206,26 +211,28 @@ fn finish(saved: Saved) {
 /// left the run.
 // As a call from both runs, it made loop lines up to 7% slower on Windows.
 #[inline(always)]
-fn step(line: &Line, cstack: &mut Box<Cstack>, fgetline: &LineGetter, level: i32) -> Flow {
+fn step(line: &Line, cstack: &mut Cstack, fgetline: &LineGetter, level: i32) -> Flow {
     let save_reg_executing = input_state().reg_executing.get();
     let save_pending_end_reg_executing = input_state().pending_end_reg_executing.get();
     if DOCMD_STATE.with(|s| s.quitmore.get()) != 0 && !fgetline.is_func() && !fgetline.is_autocmd()
     {
         DOCMD_STATE.with(|s| s.quitmore.set(s.quitmore.get() - 1));
     }
-    dbg_clear_skipped();
+    let command = !matches!(line.stmt, Stmt::Nop);
+    // do_one_cmd() checks for a breakpoint only at a command.
+    if command {
+        dbg_clear_skipped();
+    }
     let called_emsg = msg_state().called_emsg.get();
 
     let flow = exec(line, cstack);
 
     // do_one_cmd() after the command, which needs the condition stack in a
     // command for what it rarely has to do.
-    if exc_state().need_rethrow.get() || DOCMD_STATE.with(|s| s.check_cstack.get()) {
-        let mut ea = Exarg::new();
-        ea.cstack = Some(std::mem::take(cstack));
+    if command && (exc_state().need_rethrow.get() || DOCMD_STATE.with(|s| s.check_cstack.get())) {
+        let mut ea = Exarg::with_cstack(cstack);
         ea.ea_getline = fgetline.clone();
         after_command(&mut ea, fgetline);
-        *cstack = ea.cstack.take().unwrap_or_default();
     }
     if curwin().w_cursor.get().lnum == 0 {
         curwin().w_cursor.set_lnum(1);
@@ -507,6 +514,15 @@ fn parsed(text: &[u8]) -> Parsed {
 
 /// Parses line `text`, or returns `None` when a run does not run it.
 fn compile(text: &[u8]) -> Option<Line> {
+    if is_blank_or_comment(text) {
+        return Some(Line {
+            stmt: Stmt::Nop,
+            // do_one_cmd() gives do_errthrow() the name of the command its
+            // "ea" starts with.
+            cmdidx: Cmdidx::CmdAppend,
+            next: None,
+        });
+    }
     let (cmdidx, name_end) = cmd_name(text)?;
     let after = &text[name_end..];
     // None of these commands takes a "!".
@@ -557,6 +573,20 @@ fn compile_return(arg: &[u8]) -> Option<(Stmt, NextCmd)> {
         },
         next,
     ))
+}
+
+/// Whether `parse_command_modifiers()` finds no command in `line`: after
+/// white space and colons it ends, or has a comment that no newline ends.
+fn is_blank_or_comment(line: &[u8]) -> bool {
+    let start = line
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t' | b':'))
+        .count();
+    match line[start..].first() {
+        None => true,
+        Some(b'"') => !line[start..].contains(&b'\n'),
+        Some(_) => false,
+    }
 }
 
 /// The command of `line` and the offset after its name, when the line has no
@@ -669,6 +699,7 @@ fn can_run(line: &Line, cstack: &Cstack) -> bool {
     let flags = |i: i32| cstack.cs_flags[i as usize];
     let in_if = top >= 0 && flags(top) & (CSF_WHILE | CSF_FOR | CSF_TRY) == 0;
     match &line.stmt {
+        Stmt::Nop => true,
         Stmt::Let { expr, .. } => expr.fits(),
         Stmt::If { expr, .. } => top != CSTACK_LEN as i32 - 1 && expr.fits(),
         Stmt::Elseif { expr, .. } => in_if && flags(top) & CSF_ELSE == 0 && expr.fits(),
@@ -718,6 +749,7 @@ fn skipping(cstack: &Cstack) -> bool {
 /// Runs `line`, as its command does when `can_run()`.
 fn exec(line: &Line, cstack: &mut Cstack) -> Flow {
     match &line.stmt {
+        Stmt::Nop => Flow::Next,
         // ex_let()
         Stmt::Let {
             arg,
@@ -925,5 +957,19 @@ mod tests {
         ] {
             assert!(compile(line.as_bytes()).is_some(), "{line}");
         }
+    }
+
+    #[test]
+    fn compiles_blank_lines_and_comments_without_a_command() {
+        let _editor = crate::main_init::test_editor();
+        for line in ["", " \t", "\" note", "  :\" note | let x = 1"] {
+            let parsed = compile(line.as_bytes()).expect(line);
+            assert!(
+                matches!(parsed.stmt, Stmt::Nop) && parsed.next.is_none(),
+                "{line}"
+            );
+        }
+        // A newline ends a comment, and do_one_cmd() runs what follows it.
+        assert!(compile(b"\" note\nlet x = 1").is_none());
     }
 }

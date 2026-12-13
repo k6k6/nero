@@ -1314,9 +1314,9 @@ pub fn ex_let(eap: &mut Exarg) {
     }
 }
 
-/// Assign the typevalue "tv" to the variable or variables at "arg_start".
+/// Assign the typevalue "tv" to the variable or variables at "arg".
 pub fn ex_let_vars(
-    arg_start: &[u8],
+    mut arg: &[u8],
     tv: &mut TypVal,
     copy: i32,
     semicolon: i32,
@@ -1324,7 +1324,6 @@ pub fn ex_let_vars(
     is_const: i32,
     op: Option<&CStr>,
 ) -> bool {
-    let mut arg = crate::memory::bytes_until_nul(arg_start);
     let mut ltv: TypVal = TypVal::new();
 
     if arg.first() != Some(&b'[') {
@@ -1399,12 +1398,11 @@ pub fn ex_let_vars(
 
 /// Skip over assignable variable "var" or list of variables "[var, var]".
 pub fn skip_var_list<'a>(
-    arg_in: &'a [u8],
+    arg_bytes: &'a [u8],
     var_count: &mut i32,
     semicolon: &mut i32,
     silent: bool,
 ) -> Option<&'a [u8]> {
-    let arg_bytes = crate::memory::bytes_until_nul(arg_in);
     if arg_bytes.first() == Some(&b'[') {
         let mut p_slice = arg_bytes;
         loop {
@@ -1443,9 +1441,8 @@ pub fn skip_var_list<'a>(
 }
 
 /// Skip one (assignable) variable name, including @r, $VAR, &option, d.key, l[idx].
-fn skip_var_one(arg_in: &[u8]) -> &[u8] {
-    let arg_bytes = crate::memory::bytes_until_nul(arg_in);
-    if arg_bytes.first() == Some(&b'@') && arg_bytes.len() > 1 {
+fn skip_var_one(arg_bytes: &[u8]) -> &[u8] {
+    if arg_bytes.first() == Some(&b'@') && arg_bytes.get(1).is_some_and(|&b| b != 0) {
         return &arg_bytes[2..];
     }
     find_name_end(
@@ -1608,7 +1605,7 @@ fn list_arg_vars<'a>(eap: &mut Exarg, arg_in: &'a [u8], first: &mut i32) -> &'a 
 
 /// Set an environment variable, part of ex_let_one().
 fn ex_let_env<'a>(
-    arg_in: &'a [u8],
+    arg_in_bytes: &'a [u8],
     tv: &mut TypVal,
     is_const: bool,
     endchars: Option<&CStr>,
@@ -1619,7 +1616,6 @@ fn ex_let_env<'a>(
         return None;
     }
 
-    let arg_in_bytes = crate::memory::bytes_until_nul(arg_in);
     let mut arg = &arg_in_bytes[1..];
     let name = arg;
     let mut arg_end: Option<&'a [u8]> = None;
@@ -1663,7 +1659,7 @@ fn ex_let_env<'a>(
 
 /// Set an option, part of ex_let_one().
 fn ex_let_option<'a>(
-    arg_in: &'a [u8],
+    arg_in_bytes: &'a [u8],
     tv: &mut TypVal,
     is_const: bool,
     endchars: Option<&CStr>,
@@ -1677,7 +1673,6 @@ fn ex_let_option<'a>(
     let mut opt_idx: OptIndex = 0;
     let mut opt_flags: i32 = 0;
 
-    let arg_in_bytes = crate::memory::bytes_until_nul(arg_in);
     let mut arg_bytes = arg_in_bytes;
     let p_opt = find_option_var_end(&mut arg_bytes, &mut opt_idx, &mut opt_flags);
 
@@ -1780,7 +1775,7 @@ fn ex_let_option<'a>(
 
 /// Set a register, part of ex_let_one().
 fn ex_let_register<'a>(
-    arg_in: &'a [u8],
+    arg_in_bytes: &'a [u8],
     tv: &mut TypVal,
     is_const: bool,
     endchars: Option<&CStr>,
@@ -1791,7 +1786,6 @@ fn ex_let_register<'a>(
         return None;
     }
 
-    let arg_in_bytes = crate::memory::bytes_until_nul(arg_in);
     let arg = &arg_in_bytes[1..];
     let mut arg_end: Option<&'a [u8]> = None;
     let op_b = op.and_then(|s| s.to_bytes().first().copied()).unwrap_or(0);
@@ -1843,7 +1837,7 @@ fn ex_let_register<'a>(
 
 /// Set one item of `:let var = expr` or `:let [v1, v2] = list` to its value.
 fn ex_let_one<'a>(
-    arg_in: &'a [u8],
+    arg_in_bytes: &'a [u8],
     tv: &mut TypVal,
     copy: bool,
     is_const: bool,
@@ -1851,7 +1845,6 @@ fn ex_let_one<'a>(
     op: Option<&CStr>,
 ) -> Option<&'a [u8]> {
     let mut arg_end: Option<&'a [u8]> = None;
-    let arg_in_bytes = crate::memory::bytes_until_nul(arg_in);
 
     match arg_in_bytes.first().copied().unwrap_or(0) {
         b'$' => return ex_let_env(arg_in_bytes, tv, is_const, endchars, op),
@@ -2605,9 +2598,8 @@ pub fn eval_variable(
 ) -> bool {
     let mut ret = true;
     let mut tv: Option<TypVal> = None;
-    let name_bytes = crate::memory::bytes_until_nul(name);
 
-    if let Some(v) = find_var(name_bytes, len as usize, false, i32::from(no_autoload)) {
+    if let Some(v) = find_var(name, len as usize, false, i32::from(no_autoload)) {
         tv = Some(v.tv().clone());
         if let Some(dip) = dip {
             *dip = Some(v);
@@ -2620,8 +2612,7 @@ pub fn eval_variable(
         }
     } else {
         if rettv.is_some() && verbose {
-            let name_cstr =
-                bytes_to_cstring(&name_bytes[..(len.max(0) as usize).min(name_bytes.len())]);
+            let name_cstr = bytes_to_cstring(&name[..(len.max(0) as usize).min(name.len())]);
             semsg!(
                 gettext(c"E121: Undefined variable: %.*s"),
                 len,
@@ -2661,14 +2652,13 @@ pub fn find_var(
     has_htp: bool,
     no_autoload: i32,
 ) -> Option<crate::eval::typval::DictitemId> {
-    let name_bytes = crate::memory::bytes_until_nul(name);
     let mut varname_opt: Option<&[u8]> = None;
-    let ht_dict = find_var_ht(name_bytes, name_len, &mut varname_opt)?;
+    let ht_dict = find_var_ht(name, name_len, &mut varname_opt)?;
     let varname = varname_opt.unwrap_or(b"");
-    let varname_len = name_len.saturating_sub(name_bytes.len() - varname.len());
+    let varname_len = name_len.saturating_sub(name.len() - varname.len());
     let ret = find_var_in_ht(
         &ht_dict.dv_hashtab,
-        name_bytes.first().copied().unwrap_or(0) as i32,
+        name.first().copied().unwrap_or(0) as i32,
         varname,
         varname_len,
         i32::from(no_autoload != 0 || has_htp),
@@ -2678,7 +2668,7 @@ pub fn find_var(
     }
 
     find_var_in_scoped_ht(
-        &name_bytes[..name_len.min(name_bytes.len())],
+        &name[..name_len.min(name.len())],
         i32::from(no_autoload != 0 || has_htp),
     )
 }
@@ -2716,8 +2706,7 @@ pub fn find_var_in_ht(
         return if id.is_null() { None } else { Some(id) };
     }
 
-    let varname_bytes = crate::memory::bytes_until_nul(varname);
-    let varname_slice = &varname_bytes[..varname_len.min(varname_bytes.len())];
+    let varname_slice = &varname[..varname_len.min(varname.len())];
     let mut hi = hash_find_len(ht, varname_slice);
     if hashitem_empty(&hi) {
         if std::ptr::eq(ht, &get_globvar_dict().dv_hashtab) && no_autoload == 0 {
@@ -2745,13 +2734,12 @@ fn find_var_ht_dict<'a>(
     if name_len == 0 {
         return None;
     }
-    let name_bytes = crate::memory::bytes_until_nul(name_in);
-    let name_slice = &name_bytes[..name_len.min(name_bytes.len())];
+    let name_slice = &name_in[..name_len.min(name_in.len())];
     if name_len == 1 || name_slice.get(1) != Some(&b':') {
         if matches!(name_slice[0], b':' | AUTOLOAD_CHAR) {
             return None;
         }
-        *varname = Some(name_bytes);
+        *varname = Some(name_in);
 
         let compat_d = get_compat_dict();
         let hi = hash_find_len(&compat_d.dv_hashtab, name_slice);
@@ -2769,7 +2757,7 @@ fn find_var_ht_dict<'a>(
         return Some(glob_d);
     }
 
-    *varname = Some(&name_bytes[2..]);
+    *varname = Some(&name_in[2..]);
     let scope_b = name_slice[0];
     let mut dict_ptr = crate::eval::typval::DictId::NULL;
     if scope_b == b'g' {
@@ -3006,8 +2994,7 @@ pub fn set_var(name_slice: &[u8], tv: &mut TypVal, copy: bool) {
 }
 
 /// Set variable to the given value, optionally locking as const.
-pub fn set_var_const(name_slice: &[u8], tv: &mut TypVal, copy: bool, is_const: bool) {
-    let name_bytes = crate::memory::bytes_until_nul(name_slice);
+pub fn set_var_const(name_bytes: &[u8], tv: &mut TypVal, copy: bool, is_const: bool) {
     let name_len = name_bytes.len();
     let mut varname_opt: Option<&[u8]> = None;
     let mut dict_opt: Option<crate::eval::typval::DictId> = None;
@@ -3224,8 +3211,7 @@ pub fn var_wrong_func_name(name: &[u8], new_var: bool) -> bool {
 }
 
 /// Check if a variable name is valid.
-pub fn valid_varname(varname: &[u8]) -> bool {
-    let bytes = crate::memory::bytes_until_nul(varname);
+pub fn valid_varname(bytes: &[u8]) -> bool {
     for (i, &b) in bytes.iter().enumerate() {
         if !eval_isnamec1(i32::from(b)) && (i == 0 || !ascii_isdigit(b)) && b != AUTOLOAD_CHAR {
             semsg!(gettext(E_ILLVAR), bytes);

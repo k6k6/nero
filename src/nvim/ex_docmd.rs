@@ -318,7 +318,7 @@ pub struct ExMagic {
     pub bar: bool,
 }
 
-pub struct Exarg {
+pub struct Exarg<'a> {
     pub arg: crate::option_vars::RcSlice,
     pub args: Vec<crate::option_vars::RcSlice>,
     pub arglens: Vec<usize>,
@@ -349,11 +349,19 @@ pub struct Exarg {
     pub useridx: i32,
     pub errmsg: Option<std::borrow::Cow<'static, std::ffi::CStr>>,
     pub ea_getline: LineGetter,
-    pub cstack: Option<Box<crate::ex_eval::Cstack>>,
+    cstack: CstackSlot<'a>,
     pub magic: ExMagic,
 }
 
-impl Exarg {
+/// The condition stack a command uses: the one of the `do_cmdline()` that runs
+/// it, or one of its own for a command that runs another way.
+enum CstackSlot<'a> {
+    Unset,
+    Caller(&'a mut crate::ex_eval::Cstack),
+    Own(Box<crate::ex_eval::Cstack>),
+}
+
+impl Exarg<'_> {
     pub const fn new() -> Self {
         Self {
             arg: crate::option_vars::RcSlice::NULL,
@@ -386,7 +394,7 @@ impl Exarg {
             useridx: 0,
             errmsg: None,
             ea_getline: LineGetter::None,
-            cstack: None,
+            cstack: CstackSlot::Unset,
             magic: ExMagic {
                 file: false,
                 bar: false,
@@ -441,15 +449,36 @@ impl Exarg {
     }
 }
 
-impl Exarg {
+impl<'a> Exarg<'a> {
+    /// An `Exarg` for a command that `do_cmdline()` runs with `cstack`.
     #[inline]
-    pub fn cstack(&self) -> &crate::ex_eval::Cstack {
-        self.cstack.as_deref().expect("Exarg::cstack must be set")
+    fn with_cstack(cstack: &'a mut crate::ex_eval::Cstack) -> Self {
+        Self {
+            cstack: CstackSlot::Caller(cstack),
+            ..Self::new()
+        }
     }
 
     #[inline]
+    pub fn cstack(&self) -> &crate::ex_eval::Cstack {
+        match &self.cstack {
+            CstackSlot::Caller(cstack) => cstack,
+            CstackSlot::Own(cstack) => cstack,
+            CstackSlot::Unset => panic!("Exarg::cstack must be set"),
+        }
+    }
+
+    /// The condition stack, a new one when the command has none.
+    #[inline]
     pub fn cstack_mut(&mut self) -> &mut crate::ex_eval::Cstack {
-        self.cstack.get_or_insert_with(Box::default)
+        if matches!(self.cstack, CstackSlot::Unset) {
+            self.cstack = CstackSlot::Own(Box::default());
+        }
+        match &mut self.cstack {
+            CstackSlot::Caller(cstack) => cstack,
+            CstackSlot::Own(cstack) => cstack,
+            CstackSlot::Unset => unreachable!(),
+        }
     }
 
     #[inline]
@@ -476,7 +505,7 @@ impl Exarg {
     }
 }
 
-impl Default for Exarg {
+impl Default for Exarg<'_> {
     #[inline]
     fn default() -> Self {
         Self::new()
@@ -489,7 +518,8 @@ pub struct Cmdmod {
     pub cmod_split: i32,
     pub cmod_tab: i32,
     pub cmod_filter_pat: Option<std::ffi::CString>,
-    pub cmod_filter_regmatch: Regmatch,
+    /// The `:filter` pattern compiled, when it compiled.
+    pub cmod_filter_regmatch: Option<Box<Regmatch>>,
     pub cmod_filter_force: bool,
     pub cmod_verbose: i32,
     pub cmod_save_ei: Option<std::ffi::CString>,
@@ -507,7 +537,7 @@ impl Cmdmod {
             cmod_split: 0,
             cmod_tab: 0,
             cmod_filter_pat: None,
-            cmod_filter_regmatch: Regmatch::new(),
+            cmod_filter_regmatch: None,
             cmod_filter_force: false,
             cmod_verbose: 0,
             cmod_save_ei: None,
@@ -5236,9 +5266,8 @@ pub fn do_cmdline(cmdline: Option<&[u8]>, fgetline: LineGetter, flags: i32) -> b
             }
 
             let mut current_line_before: i32 = 0;
-            let next_cmdline_cstr = crate::memory::bytes_as_cstr(&cmdline_buf);
-            let using_loop_cookie =
-                cstack.cs_looplevel > 0 || has_loop_cmd(next_cmdline_cstr.to_bytes());
+            // has_loop_cmd() stops at the NUL that ends the line.
+            let using_loop_cookie = cstack.cs_looplevel > 0 || has_loop_cmd(&cmdline_buf);
             if using_loop_cookie {
                 {
                     let mut loop_cookie = cmd_loop_cookie.borrow_mut();
@@ -5248,7 +5277,10 @@ pub fn do_cmdline(cmdline: Option<&[u8]>, fgetline: LineGetter, flags: i32) -> b
                         i32::from((current_line as usize) < loop_cookie.lines.len());
 
                     if (current_line as usize) == loop_cookie.lines.len() {
-                        store_loop_line(&mut loop_cookie.lines, next_cmdline_cstr);
+                        store_loop_line(
+                            &mut loop_cookie.lines,
+                            crate::memory::bytes_as_cstr(&cmdline_buf),
+                        );
                     }
                 }
                 cmd_getline = LineGetter::Loop(cmd_loop_cookie.clone());
@@ -5782,15 +5814,14 @@ fn get_wincmd_addr_type(arg: &[u8], eap: &mut Exarg) {
     }
 }
 
-fn skip_colon_white(p: &[u8], skipleadingwhite: bool) -> &[u8] {
-    let mut p_bytes = crate::memory::bytes_until_nul(p);
+fn skip_colon_white(mut p: &[u8], skipleadingwhite: bool) -> &[u8] {
     if skipleadingwhite {
-        p_bytes = crate::charset::skipwhite_slice(p_bytes);
+        p = crate::charset::skipwhite_slice(p);
     }
-    while p_bytes.first() == Some(&b':') {
-        p_bytes = crate::charset::skipwhite_slice(&p_bytes[1..]);
+    while p.first() == Some(&b':') {
+        p = crate::charset::skipwhite_slice(&p[1..]);
     }
-    p_bytes
+    p
 }
 
 pub fn set_cmd_addr_type(eap: &mut Exarg, p: Option<&[u8]>) {
@@ -6334,7 +6365,7 @@ pub fn execute_cmd(eap: &mut Exarg, cmod: &mut Cmdmod, preview: bool) -> i32 {
             break 'end;
         }
 
-        eap.cstack = Some(Box::default());
+        eap.cstack = CstackSlot::Own(Box::default());
 
         let _ = execute_cmd0(&mut retv, eap, &mut errormsg, preview);
     }
@@ -6492,17 +6523,16 @@ fn skip_cmd(eap: &Exarg) -> bool {
 fn do_one_cmd(
     cmdline_buf: &mut Vec<u8>,
     flags: i32,
-    cstack: &mut Box<Cstack>,
+    cstack: &mut Cstack,
     fgetline: LineGetter,
 ) -> bool {
     let mut errormsg: Option<std::borrow::Cow<'static, std::ffi::CStr>> = None;
     let save_reg_executing = input_state().reg_executing.get();
     let save_pending_end_reg_executing = input_state().pending_end_reg_executing.get();
 
-    let mut ea: Exarg = Exarg::new();
+    let mut ea = Exarg::with_cstack(cstack);
     ea.line1 = 1;
     ea.line2 = 1;
-    ea.cstack = Some(std::mem::take(cstack));
     exc_state()
         .ex_nesting_level
         .set(exc_state().ex_nesting_level.get() + (1));
@@ -6515,10 +6545,7 @@ fn do_one_cmd(
     let save_cmdmod = cmdline_state().take_cmdmod();
 
     'doend: {
-        if crate::memory::bytes_as_cstr(cmdline_buf)
-            .to_bytes()
-            .starts_with(b"#!")
-        {
+        if cmdline_buf.starts_with(b"#!") {
             break 'doend;
         }
 
@@ -6846,8 +6873,6 @@ fn do_one_cmd(
         after_command(&mut ea, &fgetline);
     }
 
-    *cstack = ea.cstack.take().unwrap();
-
     if curwin().w_cursor.get().lnum == 0 {
         curwin().w_cursor.set_lnum(1);
         curwin().w_cursor.set_col(0);
@@ -6865,11 +6890,9 @@ fn do_one_cmd(
         }
         let _ = emsg(&msg);
     }
-    do_errthrow(
-        Some(&mut *cstack),
-        (ea.cmdidx != Cmdidx::CmdSize && !ea.cmdidx.is_user())
-            .then(|| CMDNAMES[ea.cmdidx as usize].cmd_name),
-    );
+    let cmdname = (ea.cmdidx != Cmdidx::CmdSize && !ea.cmdidx.is_user())
+        .then(|| CMDNAMES[ea.cmdidx as usize].cmd_name);
+    do_errthrow(Some(ea.cstack_mut()), cmdname);
 
     let mut cur_cmod = cmdline_state().take_cmdmod();
     undo_cmdmod(&mut cur_cmod);
@@ -7098,11 +7121,10 @@ pub fn parse_command_modifiers(
                 }
                 if !skip_only {
                     let pat_owned = reg_pat.unwrap_or_default();
-                    cmod.cmod_filter_regmatch.free_prog();
-                    cmod.cmod_filter_regmatch
-                        .set_prog(vim_regcomp(pat_owned.as_bytes(), RE_MAGIC));
+                    cmod.cmod_filter_regmatch = None;
+                    cmod.cmod_filter_regmatch = filter_regmatch(pat_owned.as_bytes());
                     cmod.cmod_filter_pat = Some(pat_owned);
-                    if cmod.cmod_filter_regmatch.regprog.is_null() {
+                    if cmod.cmod_filter_regmatch.is_none() {
                         break;
                     }
                 }
@@ -7346,6 +7368,14 @@ pub fn apply_cmdmod(cmod: &mut Cmdmod) {
     }
 }
 
+/// The `:filter` pattern `pat` compiled, or `None` after an error.
+pub(crate) fn filter_regmatch(pat: &[u8]) -> Option<Box<Regmatch>> {
+    let prog = vim_regcomp(pat, RE_MAGIC)?;
+    let mut regmatch = Box::new(Regmatch::new());
+    regmatch.set_prog(Some(prog));
+    Some(regmatch)
+}
+
 pub fn undo_cmdmod(cmod: &mut Cmdmod) {
     if cmod.cmod_verbose_save > 0 {
         opt_vars().p_verbose.set(cmod.cmod_verbose_save - 1);
@@ -7362,7 +7392,7 @@ pub fn undo_cmdmod(cmod: &mut Cmdmod) {
     }
 
     cmod.cmod_filter_pat = None;
-    cmod.cmod_filter_regmatch.free_prog();
+    cmod.cmod_filter_regmatch = None;
 
     if cmod.cmod_save_msg_silent > 0 {
         if msg_state().did_emsg.get() == 0
@@ -7871,8 +7901,11 @@ pub fn excmd_get_argt(idx: Cmdidx) -> u32 {
     CMDNAMES[idx as usize].cmd_argt
 }
 
+/// Skips the range at the start of command `cmd_in`, stopping at a NUL as
+/// upstream does.
 pub fn skip_range<'a>(cmd_in: &'a [u8], mut ctx: Option<&mut i32>) -> &'a [u8] {
-    let mut cmd = crate::memory::bytes_until_nul(cmd_in);
+    let at_end = |cmd: &[u8]| matches!(cmd.first(), None | Some(0));
+    let mut cmd = cmd_in;
     while let Some(&b0) = cmd.first() {
         if !b" \t0123456789.$%'/?-+,;\\".contains(&b0) {
             break;
@@ -7886,7 +7919,7 @@ pub fn skip_range<'a>(cmd_in: &'a [u8], mut ctx: Option<&mut i32>) -> &'a [u8] {
             }
         } else if b0 == b'\'' {
             cmd = &cmd[1..];
-            if cmd.is_empty()
+            if at_end(cmd)
                 && let Some(ref mut ctx) = ctx
             {
                 **ctx = EXPAND_NOTHING;
@@ -7897,14 +7930,14 @@ pub fn skip_range<'a>(cmd_in: &'a [u8], mut ctx: Option<&mut i32>) -> &'a [u8] {
                 i32::from(b0),
                 i32::from(opt_vars().p_magic.get()),
             );
-            cmd = &cmd[cmd.len() - rem.len()..];
-            if cmd.is_empty()
+            cmd = &cmd[crate::memory::offset_in(cmd, rem).unwrap_or(cmd.len())..];
+            if at_end(cmd)
                 && let Some(ref mut ctx) = ctx
             {
                 **ctx = EXPAND_NOTHING;
             }
         }
-        if !cmd.is_empty() {
+        if !at_end(cmd) {
             cmd = &cmd[1..];
         }
     }
@@ -7936,7 +7969,7 @@ pub fn get_address(
     address_count: i32,
     errormsg: &mut Option<std::borrow::Cow<'static, std::ffi::CStr>>,
 ) -> Linenr {
-    let orig_opt = cmd_opt.map(crate::memory::bytes_until_nul);
+    let orig_opt = *cmd_opt;
     let mut cmd_cur: Option<&[u8]> = orig_opt.map(crate::charset::skipwhite_slice);
     let mut lnum: Linenr = MAXLNUM;
 
@@ -9149,13 +9182,12 @@ pub fn ends_excmd<C: crate::charset::AsciiInt>(c: C) -> i32 {
 }
 
 pub fn find_nextcmd(p: &[u8]) -> Option<&[u8]> {
-    let bytes = crate::memory::bytes_until_nul(p);
-    let idx = bytes.iter().position(|&b| b == b'|' || b == b'\n')?;
-    Some(&bytes[idx + 1..])
+    let idx = p.iter().position(|&b| matches!(b, b'|' | b'\n' | 0))?;
+    (p[idx] != 0).then(|| &p[idx + 1..])
 }
 
 pub fn check_nextcmd(p: &[u8]) -> Option<&[u8]> {
-    let s = crate::charset::skipwhite_slice(crate::memory::bytes_until_nul(p));
+    let s = crate::charset::skipwhite_slice(p);
     if matches!(s.first(), Some(&b'|' | &b'\n')) {
         return Some(&s[1..]);
     }
@@ -13060,11 +13092,16 @@ mod tests {
         assert_eq!(find_nextcmd(b"echo 1 | echo 2"), Some(&b" echo 2"[..]));
         assert_eq!(find_nextcmd(b"echo 1\necho 2"), Some(&b"echo 2"[..]));
         assert_eq!(find_nextcmd(b"echo 1"), None);
+        assert_eq!(find_nextcmd(b"echo 1\0| echo 2"), None);
 
         assert_eq!(check_nextcmd(b"  | echo 2"), Some(&b" echo 2"[..]));
         assert_eq!(check_nextcmd(b"  echo 2"), None);
+        assert_eq!(check_nextcmd(b"  \0| echo 2"), None);
 
         assert_eq!(skip_colon_white(b"  : :  echo 1", true), b"echo 1");
+        let mut ctx = crate::cmdexpand::EXPAND_COMMANDS;
+        assert_eq!(skip_range(b"1,'\0'a", Some(&mut ctx)), b"\0'a");
+        assert_eq!(ctx, EXPAND_NOTHING);
         assert_eq!(skip_cmd_arg(b"foo\\ bar baz", false), b" baz");
 
         assert_eq!(checkforcmd(&b"hideextra"[..4], b"hide", 3), Some(4));

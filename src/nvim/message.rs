@@ -3205,13 +3205,11 @@ pub fn msg_cursor_goto(mut row: i32, mut col: i32) {
 /// @return  true when ":filter pattern" was used and "msg" does not match
 ///          "pattern".
 pub fn message_filtered(msg: &std::ffi::CStr) -> bool {
-    if !cmdline_state().cmod_has_filter() {
+    let Some(mut rm) = cmdline_state().take_cmod_filter_regmatch() else {
         return false;
-    }
-
-    let mut rm = cmdline_state().take_cmod_filter_regmatch();
+    };
     let match_ = vim_regexec(&mut rm, msg.to_bytes(), 0);
-    cmdline_state().set_cmod_filter_regmatch(rm);
+    cmdline_state().set_cmod_filter_regmatch(Some(rm));
     if cmdline_state().cmod_filter_force() {
         match_
     } else {

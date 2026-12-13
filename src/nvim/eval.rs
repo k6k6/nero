@@ -1383,7 +1383,7 @@ fn get_lval_subscript<'a>(
 
 /// Get an lvalue
 pub fn get_lval<'a>(
-    name_in: &'a [u8],
+    name_bytes: &'a [u8],
     rettv: Option<&mut TypVal>,
     lp: &mut Lval,
     unlet: bool,
@@ -1391,7 +1391,6 @@ pub fn get_lval<'a>(
     flags: i32,
     fne_flags: i32,
 ) -> Option<&'a [u8]> {
-    let name_bytes = crate::memory::bytes_until_nul(name_in);
     let quiet = (flags & GLV_QUIET) != 0;
 
     *lp = Lval::new();
@@ -1480,13 +1479,12 @@ pub fn get_lval<'a>(
 /// Set a variable that was parsed by get_lval() to "rettv".
 pub fn set_var_lval(
     lp: &mut Lval,
-    endp: &[u8],
+    endp_bytes: &[u8],
     rettv: &mut TypVal,
     copy: bool,
     is_const: bool,
     op_opt: Option<&CStr>,
 ) {
-    let endp_bytes = crate::memory::bytes_until_nul(endp);
     if lp.ll_tv.is_null() {
         let ll_bytes = lp.ll_name_bytes();
         let full_len = if lp.ll_exp_name.is_some() {
@@ -1969,15 +1967,14 @@ fn eval_func(
     let evaluate = (flags & EVAL_EVALUATE) != 0;
     let mut len = name_len;
     let mut found_var = false;
-    let name_bytes = crate::memory::bytes_until_nul(name);
 
     if !evaluate {
-        check_vars(&name_bytes[..(len as usize).min(name_bytes.len())]);
+        check_vars(&name[..(len as usize).min(name.len())]);
     }
 
     let mut partial_opt: Option<std::rc::Rc<TvPartial>> = None;
     let deref = deref_func_name(
-        name_bytes,
+        name,
         &mut len,
         Some(&mut partial_opt),
         !evaluate,
@@ -3794,7 +3791,9 @@ fn eval_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpolate:
 /// Allocate a variable for a 'str''ing' constant.
 fn eval_lit_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpolate: bool) -> bool {
     let arg_bytes = *arg;
-    let mut reduce: isize = if interpolate { -1 } else { 0 };
+    // How many quotes, or braces in an interpolated string, are doubled to
+    // stand for one.
+    let mut doubled = 0;
     let off: usize = if interpolate { 0 } else { 1 };
 
     let mut idx = off.min(arg_bytes.len());
@@ -3803,7 +3802,7 @@ fn eval_lit_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpol
             if arg_bytes.get(idx + 1) != Some(&b'\'') {
                 break;
             }
-            reduce += 1;
+            doubled += 1;
             idx += 1;
         } else if interpolate {
             if arg_bytes[idx] == b'{' {
@@ -3811,14 +3810,14 @@ fn eval_lit_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpol
                     break;
                 }
                 idx += 1;
-                reduce += 1;
+                doubled += 1;
             } else if arg_bytes[idx] == b'}' {
                 idx += 1;
                 if arg_bytes.get(idx) != Some(&b'}') {
                     semsg!(gettext(E_STRAY_CLOSING_CURLY_STR), arg_bytes);
                     return false;
                 }
-                reduce += 1;
+                doubled += 1;
             }
         }
         idx += crate::mbyte::utfc_slice2len(&arg_bytes[idx.min(arg_bytes.len())..]).max(1);
@@ -3836,26 +3835,28 @@ fn eval_lit_string(arg: &mut &[u8], rettv: &mut TypVal, evaluate: bool, interpol
         return true;
     }
 
-    let alloc_len = ((idx as isize) - reduce) as usize;
-    let mut buf_vec = Vec::with_capacity(alloc_len);
-    let mut rem = &arg_bytes[off.min(arg_bytes.len())..];
-
-    while !rem.is_empty() {
-        if rem[0] == b'\'' {
-            if rem.get(1) != Some(&b'\'') {
-                break;
+    let start = off.min(arg_bytes.len());
+    rettv.value = if doubled == 0 {
+        crate::eval::typval::TvValue::from_bytes(&arg_bytes[start..idx])
+    } else {
+        // Copy the text between the doubled characters, stepping through it
+        // as the loop above did, without the first of each pair.
+        let mut text = Vec::with_capacity(idx - start - doubled + 1);
+        let mut run = start;
+        let mut pos = start;
+        while pos < idx {
+            let b = arg_bytes[pos];
+            if b == b'\'' || (interpolate && (b == b'{' || b == b'}')) {
+                text.extend_from_slice(&arg_bytes[run..pos]);
+                pos += 1;
+                run = pos;
             }
-            rem = &rem[1..];
-        } else if interpolate && (rem[0] == b'{' || rem[0] == b'}') {
-            if rem[0] == b'{' && rem.get(1) != Some(&b'{') {
-                break;
-            }
-            rem = &rem[1..];
+            pos += crate::mbyte::utfc_slice2len(&arg_bytes[pos..]).max(1);
         }
-        mb_copy_char(&mut rem, &mut buf_vec);
-    }
-    buf_vec.push(0);
-    crate::eval::typval::tv_set_string(rettv, Some(crate::memory::bytes_as_cstr(&buf_vec)));
+        text.extend_from_slice(&arg_bytes[run..idx]);
+        // The loop above stops at a NUL, so the text has none.
+        crate::eval::typval::TvValue::from_cstring(std::ffi::CString::new(text).unwrap_or_default())
+    };
     *arg = &arg_bytes[end_off..];
 
     true
@@ -5586,8 +5587,9 @@ pub fn get_env_len(arg: &mut &[u8]) -> i32 {
 
 /// Get the length of the name of a function or internal variable.
 pub fn get_id_len(arg: &mut &[u8]) -> i32 {
-    let bytes = crate::memory::bytes_until_nul(arg);
+    let bytes = *arg;
     let mut idx = 0usize;
+    // eval_isnamec() is false for the NUL that may end "arg".
     while idx < bytes.len() && eval_isnamec(i32::from(bytes[idx])) {
         if bytes[idx] == b':'
             && (idx > 1 || (idx == 1 && vim_strchr(NAMESPACE_CHAR, i32::from(bytes[0])).is_none()))
@@ -5612,8 +5614,7 @@ pub fn get_name_len(
     verbose: bool,
 ) -> i32 {
     *alias = None;
-    let start_arg = crate::memory::bytes_until_nul(arg);
-    *arg = start_arg;
+    let start_arg = *arg;
 
     if start_arg.starts_with(&[K_SPECIAL, KS_EXTRA, KE_SNR]) {
         *arg = &start_arg[3..];
@@ -5670,7 +5671,7 @@ pub fn find_name_end<'a>(
         **er = None;
     }
 
-    let bytes = crate::memory::bytes_until_nul(arg);
+    let bytes = arg;
     if (flags & FNE_CHECK_START) != 0
         && !bytes
             .first()
@@ -5679,13 +5680,15 @@ pub fn find_name_end<'a>(
         return bytes;
     }
 
+    // Like upstream, every step stops at a NUL.
+    let at_end = |idx: usize| matches!(bytes.get(idx), None | Some(0));
     let mut mb_nest: i32 = 0;
     let mut br_nest: i32 = 0;
     let mut expr_start_off: Option<usize> = None;
     let mut expr_end_off: Option<usize> = None;
     let mut idx = 0usize;
 
-    while idx < bytes.len() {
+    while !at_end(idx) {
         let b0 = bytes[idx];
         if !(eval_isnamec(i32::from(b0))
             || b0 == b'{'
@@ -5703,21 +5706,21 @@ pub fn find_name_end<'a>(
 
         if b0 == b'\'' {
             idx += 1;
-            while idx < bytes.len() && bytes[idx] != b'\'' {
+            while !at_end(idx) && bytes[idx] != b'\'' {
                 idx += crate::mbyte::utfc_slice2len(&bytes[idx..]).max(1);
             }
-            if idx >= bytes.len() {
+            if at_end(idx) {
                 break;
             }
         } else if b0 == b'"' {
             idx += 1;
-            while idx < bytes.len() && bytes[idx] != b'"' {
-                if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            while !at_end(idx) && bytes[idx] != b'"' {
+                if bytes[idx] == b'\\' && !at_end(idx + 1) {
                     idx += 1;
                 }
                 idx += crate::mbyte::utfc_slice2len(&bytes[idx..]).max(1);
             }
-            if idx >= bytes.len() {
+            if at_end(idx) {
                 break;
             }
         } else if br_nest == 0
@@ -7010,6 +7013,19 @@ mod tests {
     }
 
     #[test]
+    fn find_name_end_stops_at_nul() {
+        let _editor = crate::main_init::test_editor();
+        for (text, rest) in [
+            (&b"name\0x"[..], &b"\0x"[..]),
+            (b"l[1\0]x", b"\0]x"),
+            (b"d['a\0']", b"\0']"),
+            (b"d[\"\\\0\"]", b"\0\"]"),
+        ] {
+            assert_eq!(find_name_end(text, None, FNE_INCL_BR), rest);
+        }
+    }
+
+    #[test]
     fn test_var_flavour_and_luafunc_name() {
         assert_eq!(var_flavour(b"foo"), VAR_FLAVOUR_DEFAULT);
         assert_eq!(var_flavour(b"Foo"), VAR_FLAVOUR_SESSION);
@@ -7031,6 +7047,39 @@ mod tests {
         assert!(val.is_infinite() && val.is_sign_negative());
         assert_eq!(string2float(b"nan", &mut val), 3);
         assert!(val.is_nan());
+    }
+
+    #[test]
+    fn literal_strings_drop_the_first_of_doubled_quotes_and_braces() {
+        let _editor = crate::main_init::test_editor();
+        let long = "x".repeat(30);
+        for (expr, expected) in [
+            ("'abc'".to_owned(), "abc".to_owned()),
+            ("''".to_owned(), String::new()),
+            ("'it''s'".to_owned(), "it's".to_owned()),
+            ("''''''".to_owned(), "''".to_owned()),
+            ("'é''x\u{301}'".to_owned(), "é'x\u{301}".to_owned()),
+            ("'''\u{301}'".to_owned(), "'\u{301}".to_owned()),
+            (format!("'{long}''{long}'"), format!("{long}'{long}")),
+            ("$'a{{b}}c'".to_owned(), "a{b}c".to_owned()),
+            ("$'{{''}}'".to_owned(), "{'}".to_owned()),
+            ("$'x{1 + 1}y'".to_owned(), "x2y".to_owned()),
+            (
+                format!("$'{long}}}}}{{{{{long}'"),
+                format!("{long}}}{{{long}"),
+            ),
+        ] {
+            let mut rettv = tv_initial_value();
+            let mut evalarg = Evalarg {
+                eval_flags: EVAL_EVALUATE,
+            };
+            assert!(
+                eval0(expr.as_bytes(), &mut rettv, None, &mut evalarg),
+                "{expr}"
+            );
+            assert_eq!(rettv.value.string_bytes(), expected.as_bytes(), "{expr}");
+            tv_clear(&mut rettv);
+        }
     }
 
     #[test]

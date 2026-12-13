@@ -1460,7 +1460,7 @@ mod tests {
         inp.set_scriptout(None);
         assert!(inp.take_scriptout().is_none());
 
-        assert!(!cmd.cmod_has_filter());
+        assert!(cmd.snapshot_cmdmod().cmod_filter_regmatch.is_none());
         assert_eq!(cmd.snapshot_cmdmod().cmod_tab, 5);
     }
 

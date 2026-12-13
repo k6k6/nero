@@ -9,21 +9,24 @@ use crate::syntax::{IdlCache, Keyentry, SynCluster, SynTime, Synpat, Synstate};
 use crate::window::K_WIN_OPT_COUNT;
 
 #[inline]
-pub(crate) fn rc_cstr_from_clean_bytes(clean: &[u8]) -> std::sync::Arc<std::ffi::CStr> {
+pub(crate) fn rc_cstr_from_clean_bytes<T>(clean: &[u8]) -> T
+where
+    T: for<'a> From<&'a std::ffi::CStr> + From<std::ffi::CString>,
+{
     if clean.len() < 128 {
         let mut stack = [0u8; 128];
         stack[..clean.len()].copy_from_slice(clean);
         let cstr = std::ffi::CStr::from_bytes_with_nul(&stack[..=clean.len()])
             .expect("stack buffer is NUL-terminated without interior NULs");
-        std::sync::Arc::from(cstr)
+        T::from(cstr)
     } else if clean.len() < 512 {
         let mut stack = [0u8; 512];
         stack[..clean.len()].copy_from_slice(clean);
         let cstr = std::ffi::CStr::from_bytes_with_nul(&stack[..=clean.len()])
             .expect("stack buffer is NUL-terminated without interior NULs");
-        std::sync::Arc::from(cstr)
+        T::from(cstr)
     } else {
-        std::sync::Arc::from(crate::memory::bytes_to_cstring(clean))
+        T::from(crate::memory::bytes_to_cstring(clean))
     }
 }
 
@@ -436,8 +439,11 @@ impl std::fmt::Debug for RcCStr {
 enum RcSliceBuf {
     Null,
     Static(&'static std::ffi::CStr),
+    /// Text shared with an `RcCStr`, which other threads may read.
     SharedCStr(std::sync::Arc<std::ffi::CStr>),
     SharedBuf(std::sync::Arc<[u8]>, u32),
+    /// Text this thread created for itself, with a non-atomic count.
+    LocalCStr(std::rc::Rc<std::ffi::CStr>),
     Packed(PackedText),
     SharedBytes(std::rc::Rc<[u8]>),
 }
@@ -473,7 +479,7 @@ impl RcSlice {
             Self::default()
         } else {
             Self {
-                buf: RcSliceBuf::SharedCStr(std::sync::Arc::from(s)),
+                buf: RcSliceBuf::LocalCStr(std::rc::Rc::from(s)),
                 start: 0,
                 with_nul: false,
             }
@@ -495,7 +501,7 @@ impl RcSlice {
             Self::default()
         } else {
             Self {
-                buf: RcSliceBuf::SharedCStr(rc_cstr_from_clean_bytes(clean)),
+                buf: RcSliceBuf::LocalCStr(rc_cstr_from_clean_bytes(clean)),
                 start: 0,
                 with_nul: false,
             }
@@ -532,6 +538,7 @@ impl RcSlice {
             (RcSliceBuf::SharedBuf(a, end_a), RcSliceBuf::SharedBuf(b, end_b)) => {
                 end_a == end_b && std::sync::Arc::ptr_eq(a, b)
             }
+            (RcSliceBuf::LocalCStr(a), RcSliceBuf::LocalCStr(b)) => std::rc::Rc::ptr_eq(a, b),
             (RcSliceBuf::SharedBytes(a), RcSliceBuf::SharedBytes(b)) => std::rc::Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -553,6 +560,7 @@ impl RcSlice {
             RcSliceBuf::Static(s) => s.to_bytes_with_nul(),
             RcSliceBuf::SharedCStr(ref s) => s.to_bytes_with_nul(),
             RcSliceBuf::SharedBuf(ref s, _) => s,
+            RcSliceBuf::LocalCStr(ref s) => s.to_bytes_with_nul(),
             RcSliceBuf::SharedBytes(ref s) => s,
         }
     }
@@ -587,6 +595,10 @@ impl RcSlice {
             }
             RcSliceBuf::SharedBuf(ref b, end) => {
                 crate::memory::bytes_until_nul(&b[self.start.min(end as usize)..=end as usize])
+            }
+            RcSliceBuf::LocalCStr(ref s) => {
+                let b = s.to_bytes();
+                &b[self.start.min(b.len())..]
             }
             RcSliceBuf::SharedBytes(ref b) => {
                 crate::memory::bytes_until_nul(&b[self.start.min(b.len())..])
@@ -624,6 +636,14 @@ impl RcSlice {
                 &b[self.start.min(end as usize)..=end as usize],
             )
             .unwrap_or(c""),
+            RcSliceBuf::LocalCStr(ref s) => {
+                if self.start == 0 {
+                    s
+                } else {
+                    let len = s.to_bytes().len();
+                    &s[self.start.min(len)..]
+                }
+            }
             RcSliceBuf::SharedBytes(ref b) => {
                 std::ffi::CStr::from_bytes_until_nul(&b[self.start.min(b.len())..]).unwrap_or(c"")
             }
@@ -663,6 +683,9 @@ impl RcSlice {
                 self.start = 0;
             }
             RcSliceBuf::SharedCStr(ref s) => {
+                self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
+            }
+            RcSliceBuf::LocalCStr(ref s) => {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
             }
             RcSliceBuf::SharedBytes(ref mut rc) => {
@@ -711,6 +734,9 @@ impl RcSlice {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(&b[..=end as usize]));
             }
             RcSliceBuf::SharedCStr(ref s) => {
+                self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
+            }
+            RcSliceBuf::LocalCStr(ref s) => {
                 self.buf = RcSliceBuf::SharedBytes(std::rc::Rc::from(s.to_bytes_with_nul()));
             }
             RcSliceBuf::SharedBytes(ref mut rc) => {
@@ -2520,6 +2546,35 @@ mod tests {
         assert_eq!(rc.slice(2).as_cstr(), c"llo");
         assert!(RcCStr::from_bytes(b"").is_empty());
         assert!(RcCStr::from_bytes(b"\0abc").is_empty());
+    }
+
+    #[test]
+    fn local_text_and_shared_file_views_keep_independent_copy_on_write() {
+        let backing = std::sync::Arc::<[u8]>::from(&b"first\0second\0"[..]);
+        let first = RcCStr::from_shared_buf(backing.clone(), 0, 5);
+        let second = RcCStr::from_shared_buf(backing, 6, 6);
+        for local in [
+            RcSlice::from_bytes(b"first\0ignored"),
+            RcSlice::from_cstr(c"first"),
+        ] {
+            assert!(matches!(local.buf, RcSliceBuf::LocalCStr(_)));
+            assert_eq!(local.wrapping_add(2).cstr_buf(), b"rst\0");
+            let mut suffix = local.clone().wrapping_add(2);
+            let mut alias = local.clone();
+            let mut file_view = first.to_bytes_slice();
+            assert!(suffix.shares_buf(&alias));
+            assert!(!alias.shares_buf(&file_view));
+            suffix.mutate_in_place(&mut [&mut alias, &mut file_view], false, |bytes| {
+                bytes[0] = b'R'
+            });
+            assert_eq!(suffix.as_bytes(), b"Rst");
+            assert_eq!(alias.as_bytes(), b"fiRst");
+            assert_eq!(local.as_cstr(), c"first");
+            assert_eq!(file_view.as_cstr(), c"first");
+            assert_eq!(second.as_cstr(), c"second");
+            assert!(suffix.shares_buf(&alias));
+            assert!(!alias.shares_buf(&file_view));
+        }
     }
 
     #[test]

@@ -897,11 +897,10 @@ pub fn deref_func_name<'a>(
         **partialp = None;
     }
 
-    let name_bytes = crate::memory::bytes_until_nul(name);
-    let Some(v) =
-        crate::eval::vars::find_var_opt(name_bytes, *lenp as usize, false, no_autoload as i32)
+    // Only the first "*lenp" bytes of "name" are the name.
+    let Some(v) = crate::eval::vars::find_var_opt(name, *lenp as usize, false, no_autoload as i32)
     else {
-        return std::borrow::Cow::Borrowed(name_bytes);
+        return std::borrow::Cow::Borrowed(name);
     };
     let tv = v.tv();
     if let Some(found_var) = found_var {
@@ -933,7 +932,7 @@ pub fn deref_func_name<'a>(
         return std::borrow::Cow::Owned(bytes);
     }
 
-    std::borrow::Cow::Borrowed(name_bytes)
+    std::borrow::Cow::Borrowed(name)
 }
 
 /// Give an error message with a function name. Handle `<SNR>` things.
@@ -958,7 +957,7 @@ fn get_func_arguments(
     argvars: &mut [TypVal],
     argcount: &mut i32,
 ) -> bool {
-    let mut argp = crate::memory::bytes_until_nul(arg);
+    let mut argp = *arg;
     let mut ret = true;
 
     while *argcount < MAX_FUNC_ARGS as i32 - partial_argc {
@@ -1012,7 +1011,7 @@ pub fn get_func_tv(
         .as_ref()
         .is_some_and(|p| (p.eval_flags & EVAL_EVALUATE) != 0);
 
-    let mut argp = crate::memory::bytes_until_nul(arg);
+    let mut argp = *arg;
     let partial_argc = if funcexe.fe_partial.is_null() {
         0
     } else {
@@ -2113,7 +2112,7 @@ pub fn call_func(
     argvars_in: &mut [TypVal],
     funcexe: &mut Funcexe,
 ) -> bool {
-    let mut funcname = crate::memory::bytes_until_nul(funcname_in);
+    let mut funcname = funcname_in;
     let mut ret = false;
     let mut error = FCERR_NONE;
     let mut fp: Option<std::rc::Rc<UserFunc>> = None;
@@ -2132,6 +2131,8 @@ pub fn call_func(
     rettv.value = crate::eval::typval::TvValue::Unknown;
 
     if len <= 0 {
+        // Without a length the name ends at a NUL.
+        funcname = crate::memory::bytes_until_nul(funcname_in);
         len = funcname.len() as i32;
     }
     if let Some(partial_ref) = funcexe.partial_opt() {

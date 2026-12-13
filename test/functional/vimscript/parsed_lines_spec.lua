@@ -10,7 +10,9 @@ local describe, it = t.describe, t.it
 local eq = t.eq
 local clear = n.clear
 local call = n.call
+local command = n.command
 local exec = n.exec
+local feed = n.feed
 
 local harness = [[
   function! W(d, k, z)
@@ -204,6 +206,9 @@ local loop_cases = {
   { 'continue' },
   { 'for i in range(3)', 'let g:a +=', 'endfor' },
   { 'let g:final = 0', 'for i in range(3)', 'let g:final += i', 'endfor' },
+  { 'for i in range(3)', '" note', '', 'let g:a += i', '  :" indented | let g:b = 99', 'endfor' },
+  { 'for i in range(3)', 'let g:a = g:nope', '" after an error', '', 'let g:b += 1', 'endfor' },
+  { 'for i in range(3)', 'if i == 1', '" skipped', '', 'else', '" taken', 'endif', 'endfor' },
 }
 
 local function_cases = {
@@ -239,6 +244,11 @@ local function_cases = {
   { 'try', 'let g:a = g:nope', 'catch', 'return 7', 'endtry', 'return 8' },
   { 'let g:a = 1', 'return g:a ? "yes" : "no"' },
   { 'let x = 5', 'return -x' },
+  { '" note', '', 'let x = 1', '  " indented', ':" colon', 'return x' },
+  { 'if 0', '" skipped', '', 'endif', '" after', 'return 1' },
+  { 'let g:a = g:nope', '" after an error', '', 'return 5' },
+  { 'try', 'return 1', '" not reached', 'finally', '" cleanup', 'let g:a = 9', 'endtry' },
+  { 'try', 'throw "oops"', 'catch', '" caught', '', 'return 7', 'endtry' },
 }
 
 --- Runs each case in a new Nero with `env` and returns what each way left.
@@ -270,6 +280,49 @@ local function check(cases)
   end
 end
 
+--- Stops at each breakpoint, at a blank line or comment, in a new Nero with
+--- `env`, and returns the `g:x` each stop saw and the `g:x` at the end.
+local function breakpoint_stops(env)
+  clear({ env = env })
+  t.write_file(
+    'Xparsed_break.vim',
+    'let g:x = 0\nfor i in range(3)\n  " note\n  let g:x += 1\nendfor\n'
+  )
+  exec([[
+    function F()
+      let g:x = 1
+      " note
+
+      let g:x = 2
+      if 0
+        " skipped
+      endif
+      let g:x = 3
+    endfunction
+  ]])
+  local results = {}
+  for _, bp in ipairs({ 'func 2 F', 'func 3 F', 'func 6 F', 'file 3 Xparsed_break.vim' }) do
+    command('let g:seen = [] | unlet! g:end')
+    command('breakadd ' .. bp)
+    local run = bp:match('^func') and 'call F()' or 'source Xparsed_break.vim'
+    feed(':' .. run .. ' | let g:end = g:x<CR>')
+    -- Each debug prompt hides the typeahead, so a line is fed only when a
+    -- request, handled once the input runs out, finds the prompt waiting.
+    for _ = 1, 5 do
+      if n.eval('exists("g:end")') == 1 then
+        break
+      end
+      feed('call add(g:seen, g:x)<CR>')
+      n.eval('0')
+      feed('cont<CR>')
+    end
+    table.insert(results, n.eval('[g:seen, g:end]'))
+    command('breakdel *')
+  end
+  os.remove('Xparsed_break.vim')
+  return results
+end
+
 describe('lines run from parsed statements', function()
   it('do what do_one_cmd() does in repeating loops', function()
     check(loop_cases)
@@ -277,5 +330,13 @@ describe('lines run from parsed statements', function()
 
   it('do what do_one_cmd() does in functions', function()
     check(function_cases)
+  end)
+
+  it('stop at the command after a breakpoint at a blank line or comment', function()
+    local parsed = breakpoint_stops({})
+    eq(breakpoint_stops({ NERO_NO_PARSED_LINES = '1' }), parsed)
+    -- A stop in skipped lines waits for the ":endif", and one in a loop
+    -- stops in each pass.
+    eq({ { { 1 }, 3 }, { { 1 }, 3 }, { { 2 }, 3 }, { { 0, 1, 2 }, 3 } }, parsed)
   end)
 end)
