@@ -155,6 +155,35 @@ describe('fileio', function()
     end
   end)
 
+  it('writes Latin-1 ASCII runs around split characters and embedded NULs', function()
+    clear()
+    local file = fn.tempname()
+    t.finally(function()
+      os.remove(file)
+      os.remove(file .. '~')
+    end)
+    local prefix = string.rep('x', 8191)
+    local cases = {
+      { { 'ASCII\0text', 'next' }, { 'ASCII\0text', 'next' } },
+      {
+        { prefix .. fn.nr2char(0xe9) .. 'tail\0text', 'next' .. fn.nr2char(0xff) },
+        { prefix .. '\233tail\0text', 'next\255' },
+      },
+    }
+    command('set nobackup nofsync backupskip=')
+    for _, case in ipairs(cases) do
+      api.nvim_buf_set_lines(0, 0, -1, false, case[1])
+      for _, backup in ipairs({ 'nowritebackup', 'writebackup' }) do
+        command('set ' .. backup)
+        for _, format in ipairs({ { 'unix', '\n' }, { 'dos', '\r\n' }, { 'mac', '\r' } }) do
+          command(('setlocal fileformat=%s fileencoding=latin1'):format(format[1]))
+          command('write! ' .. fn.fnameescape(file))
+          eq(table.concat(case[2], format[2]) .. format[2], read_file(file))
+        end
+      end
+    end
+  end)
+
   it('finishes UTF-7 on each write pass, not between chunks', function()
     clear()
     local file = fn.tempname()

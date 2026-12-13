@@ -261,8 +261,31 @@ fn buf_write_convert(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
         };
     }
 
-    // Latin1 can only get shorter, so it is converted in place.
-    let latin1 = (flags & FIO_LATIN1) != 0;
+    // Select the output once, rather than checking encoding flags for every
+    // character. Other flag bits cannot affect a Latin-1 byte.
+    if (flags & (FIO_UCS4 | FIO_UTF16 | FIO_UCS2 | FIO_LATIN1)) == FIO_LATIN1 {
+        if ip.bw_buf[..len].is_ascii() {
+            // ASCII already has its Latin-1 representation.
+            ip.bw_start_lnum +=
+                ip.bw_buf[..len].iter().filter(|&&b| b == NL_CHAR).count() as Linenr;
+            return Some((len, Staged::WriteBuf(len)));
+        }
+        return buf_write_convert_builtin::<true>(ip, len, FIO_LATIN1);
+    }
+    if (flags & FIO_LATIN1) != 0 {
+        // Preserve the original flag precedence even for combined targets.
+        buf_write_convert_builtin::<true>(ip, len, flags)
+    } else {
+        buf_write_convert_builtin::<false>(ip, len, flags)
+    }
+}
+
+#[inline(always)]
+fn buf_write_convert_builtin<const LATIN1: bool>(
+    ip: &mut BwInfo,
+    len: usize,
+    flags: i32,
+) -> Option<(usize, Staged)> {
     let conv_buflen = ip.bw_conv_buf.len();
     let mut out = 0usize;
     let mut consumed = 0usize;
@@ -279,7 +302,7 @@ fn buf_write_convert(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
             u32::from(pending[0])
         };
 
-        if !latin1 {
+        if !LATIN1 {
             let need = if (flags & FIO_UCS4) != 0 || ((flags & FIO_UTF16) != 0 && c >= 0x10000) {
                 4
             } else {
@@ -290,7 +313,7 @@ fn buf_write_convert(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
             }
         }
 
-        let err = if latin1 {
+        let err = if LATIN1 {
             ucs2bytes(c, &mut ip.bw_buf, &mut out, flags)
         } else {
             ucs2bytes(c, &mut ip.bw_conv_buf, &mut out, flags)
@@ -305,7 +328,7 @@ fn buf_write_convert(ip: &mut BwInfo, len: usize) -> Option<(usize, Staged)> {
         consumed += n;
     }
 
-    let staged = if latin1 {
+    let staged = if LATIN1 {
         Staged::WriteBuf(out)
     } else {
         Staged::ConvBuf(out)
@@ -2173,6 +2196,101 @@ pub fn buf_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn latin1_info(text: &[u8]) -> BwInfo {
+        BwInfo {
+            bw_fd: -1,
+            bw_buf: text.to_vec(),
+            bw_len: text.len(),
+            bw_flags: FIO_LATIN1,
+            bw_conv_buf: Vec::new(),
+            bw_conv_error: 0,
+            bw_conv_error_lnum: 0,
+            bw_start_lnum: 7,
+            encoder: None,
+        }
+    }
+
+    #[test]
+    fn latin1_ascii_runs_preserve_text_and_error_lines() {
+        for (input, expected, error_line, end_line) in [
+            (
+                &b"one\0two\n\nthree\n"[..],
+                &b"one\0two\n\nthree\n"[..],
+                0,
+                10,
+            ),
+            (
+                "first\né\0tail\nÿ\n".as_bytes(),
+                &b"first\n\xe9\0tail\n\xff\n"[..],
+                0,
+                10,
+            ),
+            (
+                "a\nb\nĀASCII\nmoreĀ\n".as_bytes(),
+                &b"a\nb\n\xbfASCII\nmore\xbf\n"[..],
+                9,
+                11,
+            ),
+            (
+                &b"ascii\n\x80 \xff \xc3broken\n"[..],
+                &b"ascii\n\x80 \xff \xc3broken\n"[..],
+                0,
+                9,
+            ),
+        ] {
+            let mut info = latin1_info(input);
+            let (consumed, staged) = buf_write_convert(&mut info, input.len()).unwrap();
+            assert_eq!(consumed, input.len());
+            assert_eq!(info.staged(staged), expected);
+            assert_eq!(info.bw_conv_error, i32::from(error_line != 0));
+            assert_eq!(info.bw_conv_error_lnum, error_line);
+            assert_eq!(info.bw_start_lnum, end_line);
+        }
+    }
+
+    #[test]
+    fn builtin_conversion_preserves_target_flag_precedence() {
+        for (flags, expected, write_buf) in [
+            (FIO_LATIN1 | FIO_ENDIAN_L, &b"A"[..], true),
+            (FIO_UTF16 | FIO_ENDIAN_L, &b"A\0"[..], false),
+            (FIO_LATIN1 | FIO_UTF16 | FIO_ENDIAN_L, &b"A\0"[..], true),
+            (FIO_LATIN1 | FIO_UCS4 | FIO_ENDIAN_L, &b"A\0\0\0"[..], true),
+        ] {
+            let mut info = latin1_info(b"A");
+            info.bw_flags = flags;
+            info.bw_buf.resize(8, 0);
+            info.bw_conv_buf.resize(8, 0);
+            let (consumed, staged) = buf_write_convert(&mut info, 1).unwrap();
+            assert_eq!(consumed, 1);
+            assert_eq!(info.staged(staged), expected);
+            assert_eq!(matches!(staged, Staged::WriteBuf(_)), write_buf);
+            assert_eq!(info.bw_conv_error, 0);
+            assert_eq!(info.bw_start_lnum, 7);
+        }
+    }
+
+    #[test]
+    fn latin1_ascii_run_retains_an_incomplete_character() {
+        let mut text = vec![b'x'; WRITEBUFSIZE - 1];
+        text.push(0xc3);
+        let mut info = latin1_info(&text);
+        assert_eq!(buf_write_bytes(&mut info), Some(WRITEBUFSIZE - 1));
+        assert_eq!(info.bw_len, 1);
+        assert_eq!(info.bw_buf[0], 0xc3);
+        assert_eq!(info.bw_conv_error, 0);
+        assert_eq!(info.bw_start_lnum, 7);
+
+        info.push(0xa9);
+        info.push(b'x');
+        info.push(NL_CHAR);
+        let len = info.bw_len;
+        let (consumed, staged) = buf_write_convert(&mut info, len).unwrap();
+        assert_eq!(consumed, len);
+        assert_eq!(info.staged(staged), b"\xe9x\n");
+        assert_eq!(info.bw_conv_error, 0);
+        assert_eq!(info.bw_start_lnum, 8);
+    }
 
     #[test]
     fn ucs2bytes_and_make_bom_encode_utf8_and_utf16() {
