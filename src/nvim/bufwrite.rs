@@ -38,7 +38,8 @@ use crate::globals::IOSIZE;
 use crate::globals::*;
 use crate::mbyte::{FileIconv, IconvError, enc_canonize, utf_ptr2char, utf_ptr2len_len};
 use crate::memline::{
-    get_file_in_dir, make_percent_swname, ml_preserve, ml_timestamp, with_ml_buf_bytes_with_nul,
+    get_file_in_dir, make_percent_swname, ml_bytes_exceed, ml_preserve, ml_timestamp,
+    with_ml_buf_bytes_with_nul,
 };
 use crate::message::{emsg, msg, msg_progress, msg_puts_hl, msg_with_id, semsg, set_keep_msg};
 use crate::option::{copy_option_part, get_bkc_flags, get_fileformat_force, shortmess};
@@ -75,6 +76,7 @@ const NL_CHAR: u8 = b'\n';
 const CAR_CHAR: u8 = b'\r';
 
 const ICONV_MULT: usize = 8;
+const LARGE_WRITEBUFSIZE: usize = 64 * 1024;
 
 pub(crate) const NODE_WRITABLE: i32 = 1;
 
@@ -1158,6 +1160,14 @@ fn buf_write_make_backup(
     true
 }
 
+fn write_buf_size(converted: bool, device: bool, filtering: bool, large_buffer: bool) -> usize {
+    if !converted && !device && !filtering && large_buffer {
+        LARGE_WRITEBUFSIZE
+    } else {
+        WRITEBUFSIZE
+    }
+}
+
 /// Write to file `fname` lines `start` through `end`.
 pub fn buf_write(
     buf_arg: &FileBuf,
@@ -1200,7 +1210,7 @@ pub fn buf_write(
 
     let mut write_info = BwInfo {
         bw_fd: 0,
-        bw_buf: vec![0; WRITEBUFSIZE],
+        bw_buf: Vec::new(),
         bw_len: 0,
         bw_flags: 0,
         bw_conv_buf: Vec::new(),
@@ -1512,6 +1522,14 @@ pub fn buf_write(
                     }
                     notconverted = true;
                 }
+
+                let buf_size = write_buf_size(
+                    converted,
+                    device,
+                    filtering,
+                    ml_bytes_exceed(buf, WRITEBUFSIZE),
+                );
+                write_info.bw_buf = vec![0; buf_size];
 
                 let mut no_eol = false;
                 let mut nchars: i64;
@@ -2306,5 +2324,17 @@ mod tests {
             FIO_UCS2 | FIO_ENDIAN_L
         ));
         assert_eq!([buf[0], buf[1]], [0xff, 0xfe]);
+    }
+
+    #[test]
+    fn write_buf_size_enlarges_only_large_direct_regular_writes() {
+        assert_eq!(
+            write_buf_size(false, false, false, true),
+            LARGE_WRITEBUFSIZE
+        );
+        assert_eq!(write_buf_size(false, false, false, false), WRITEBUFSIZE);
+        assert_eq!(write_buf_size(true, false, false, true), WRITEBUFSIZE);
+        assert_eq!(write_buf_size(false, true, false, true), WRITEBUFSIZE);
+        assert_eq!(write_buf_size(false, false, true, true), WRITEBUFSIZE);
     }
 }

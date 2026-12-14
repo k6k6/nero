@@ -268,6 +268,27 @@ describe(':write', function()
     end
   end)
 
+  it('writes text and line breaks across the 64 KiB write buffer', function()
+    -- The first line fills the 64 KiB direct-write buffer up to its last byte so CR-LF straddles
+    -- it; the second line exceeds the buffer.
+    local lines = { ('a'):rep(1024 * 64 - 1), ('b'):rep(80000) }
+    for i = 1, 200 do
+      lines[#lines + 1] = ('c'):rep(i % 37) .. '\n\r' .. ('d'):rep(i % 11)
+    end
+    fn.setline(1, lines)
+    for _, ff in ipairs({ 'unix', 'dos', 'mac' }) do
+      local eol = ({ unix = '\n', dos = '\r\n', mac = '\r' })[ff]
+      local cr = ff == 'mac' and '\n' or '\r'
+      local expected = {}
+      for i, line in ipairs(lines) do
+        expected[i] = line:gsub('\n', '\0'):gsub('\r', cr) .. eol
+      end
+      command('set fileformat=' .. ff)
+      command('write! ' .. fname)
+      eq(table.concat(expected), read_bytes(fname))
+    end
+  end)
+
   it('converts characters that straddle the 8 KiB write buffer', function()
     -- The 4096th 'é' straddles the end of the buffer.
     fn.setline(1, { 'a' .. ('é'):rep(5000), 'x', 'y€z', 'w' })

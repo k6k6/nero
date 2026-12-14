@@ -731,6 +731,17 @@ mod chunks {
             }
         }
 
+        pub(super) fn bytes_exceed(&self, limit: usize) -> bool {
+            let mut total = 0usize;
+            for ch in &self.list {
+                total = total.saturating_add(ch.totalsize.max(0) as usize);
+                if total > limit {
+                    return true;
+                }
+            }
+            false
+        }
+
         /// Each chunk with the number of its first line.
         pub(super) fn iter(&self) -> impl Iterator<Item = (Linenr, &LineChunk)> {
             self.list.iter().scan(1, |next, ch| {
@@ -4037,6 +4048,11 @@ pub fn with_ml_buf_bytes_with_nul<R>(buf: &FileBuf, lnum: Linenr, f: impl FnOnce
         };
         f(slice)
     })
+}
+
+/// Return whether `buf`'s stored line bytes (including NUL terminators) exceed `limit`.
+pub(crate) fn ml_bytes_exceed(buf: &FileBuf, limit: usize) -> bool {
+    buf.b_ml.ml_chunks.borrow().bytes_exceed(limit)
 }
 
 /// Return a reference to a (read-only copy of a) line in `curbuf`.
