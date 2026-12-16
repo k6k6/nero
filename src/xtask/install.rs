@@ -302,6 +302,27 @@ fn probe(root: &Path, executable: &Path, runtime: Option<&Path>, log: &Path) -> 
 }
 
 fn bundle_library(stage: &Path, info: &Value) -> Result<()> {
+    let is_static = info.pointer("/ghostty/link_kind").and_then(Value::as_str) == Some("static");
+    if is_static {
+        if let Some(link_dir) = info
+            .pointer("/ghostty/link_directory")
+            .and_then(Value::as_str)
+            && let Some(root) = Path::new(link_dir).parent()
+        {
+            let provenance = root.join("ghostty-build.json");
+            if provenance.is_file() {
+                fs::copy(provenance, stage.join("share/nero/ghostty-build.json"))?;
+            }
+            let licenses = root.join("share/licenses/libghostty-vt");
+            if licenses.is_dir() {
+                crate::deps_build::copy_dir_all(
+                    &licenses,
+                    &stage.join("share/licenses/libghostty-vt"),
+                )?;
+            }
+        }
+        return Ok(());
+    }
     let Some(path) = info.pointer("/ghostty/loaded_path").and_then(Value::as_str) else {
         if info["terminal_backend"] == "ghostty-vt" {
             return Err(error("cannot locate loaded Ghostty library"));
@@ -399,6 +420,16 @@ fn verify_probe(prefix: &Path, info: &Value, manifest: &Manifest) -> Result<()> 
         return Err(error("installed terminal backend does not match manifest"));
     }
     if let Some(ghostty) = info.get("ghostty") {
+        if let (Some(actual_kind), Some(expected_kind)) = (
+            ghostty.get("link_kind").and_then(Value::as_str),
+            manifest
+                .build
+                .pointer("/ghostty/link_kind")
+                .and_then(Value::as_str),
+        ) && actual_kind != expected_kind
+        {
+            return Err(error("installed Ghostty link mode does not match manifest"));
+        }
         let path = Path::new(
             ghostty["loaded_path"]
                 .as_str()
@@ -412,9 +443,6 @@ fn verify_probe(prefix: &Path, info: &Value, manifest: &Manifest) -> Result<()> 
             .replace('\\', "/");
         if manifest.files.get(&relative) != Some(&hash(&path)?) {
             return Err(error("loaded Ghostty library does not match manifest"));
-        }
-        if ghostty["compatibility_flags"] != manifest.build["ghostty"]["compatibility_flags"] {
-            return Err(error("Ghostty capabilities changed during installation"));
         }
     }
     Ok(())
@@ -478,14 +506,10 @@ pub fn record_build(root: &Path, executable: &Path, destination: &Path) -> Resul
     for key in ["runtime", "runtimepath", "executable", "installation"] {
         build.as_object_mut().unwrap().remove(key);
     }
-    let inputs = [
-        "Cargo.lock",
-        "deps.txt",
-        "src/nvim/vterm/patches/libghostty-vt-nero-compat.patch",
-    ]
-    .into_iter()
-    .map(|name| Ok((name.to_owned(), hash(&root.join(name))?)))
-    .collect::<Result<BTreeMap<_, _>>>()?;
+    let inputs = ["Cargo.lock", "deps.txt"]
+        .into_iter()
+        .map(|name| Ok((name.to_owned(), hash(&root.join(name))?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
     build["inputs_sha256"] = json!(inputs);
     // This also works in release source archives and CI checkouts without .git.
     let mut sources = BTreeMap::new();
@@ -739,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_library_must_be_the_bundled_file_with_the_recorded_capabilities() {
+    fn loaded_library_must_be_the_bundled_file() {
         let f = Fixture::new();
         fs::create_dir_all(f.0.join("share/nvim/runtime")).unwrap();
         fs::create_dir_all(f.0.join("lib/nero")).unwrap();
@@ -747,21 +771,46 @@ mod tests {
         fs::write(&native, "native library").unwrap();
         let manifest = Manifest {
             schema: 1,
-            build: json!({"terminal_backend": "ghostty-vt", "ghostty": {"compatibility_flags": 15}}),
+            build: json!({"terminal_backend": "ghostty-vt"}),
             files: BTreeMap::from([("lib/nero/ghostty".into(), hash(&native).unwrap())]),
         };
         let mut info = json!({
             "runtime": f.0.join("share/nvim/runtime"), "terminal_backend": "ghostty-vt",
-            "ghostty": {"loaded_path": native, "compatibility_flags": 15}
+            "ghostty": {"loaded_path": native}
         });
         verify_probe(&f.0, &info, &manifest).unwrap();
-        info["ghostty"]["compatibility_flags"] = json!(0);
-        assert!(verify_probe(&f.0, &info, &manifest).is_err());
-        info["ghostty"]["compatibility_flags"] = json!(15);
         fs::write(&native, "different library").unwrap();
         assert!(verify_probe(&f.0, &info, &manifest).is_err());
         info["ghostty"]["loaded_path"] = json!(std::env::current_exe().unwrap());
         assert!(verify_probe(&f.0, &info, &manifest).is_err());
+    }
+
+    #[test]
+    fn static_ghostty_verifies_executable_without_bundling_shared_library() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.0.join("share/nvim/runtime")).unwrap();
+        fs::create_dir_all(f.0.join("bin")).unwrap();
+        let exe = f.0.join("bin/nero");
+        fs::write(&exe, "static binary").unwrap();
+        let manifest = Manifest {
+            schema: 1,
+            build: json!({
+                "terminal_backend": "ghostty-vt",
+                "ghostty": {"link_kind": "static"}
+            }),
+            files: BTreeMap::from([("bin/nero".into(), hash(&exe).unwrap())]),
+        };
+        let info = json!({
+            "runtime": f.0.join("share/nvim/runtime"),
+            "terminal_backend": "ghostty-vt",
+            "ghostty": {"link_kind": "static", "loaded_path": exe}
+        });
+        verify_probe(&f.0, &info, &manifest).unwrap();
+
+        let stage = f.0.join("stage-static");
+        fs::create_dir_all(stage.join("share/nero")).unwrap();
+        bundle_library(&stage, &info).unwrap();
+        assert!(!stage.join("lib/nero").exists());
     }
 
     #[cfg(unix)]

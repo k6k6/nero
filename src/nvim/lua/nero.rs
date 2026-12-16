@@ -27,20 +27,16 @@ pub extern "C-unwind" fn info(lstate: *mut lua_State) -> i32 {
     }
     lua_pushboolean_safe(lstate, false);
     lua_setfield(lstate, -2, c"image_rendering");
-    #[cfg(not(feature = "ghostty-vt"))]
-    string(lstate, c"terminal_backend", "rust-vterm");
-    #[cfg(feature = "ghostty-vt")]
     {
         use crate::os::ghostty_vt::{self, GhosttyTerminal};
         string(lstate, c"terminal_backend", "ghostty-vt");
         lua_createtable_safe(lstate, 0, 5);
         string(lstate, c"version", &GhosttyTerminal::version());
+        string(lstate, c"link_kind", env!("NERO_GHOSTTY_LINK_KIND"));
         string(lstate, c"link_directory", env!("NERO_GHOSTTY_LINK_DIR"));
         if let Some(path) = ghostty_vt::loaded_library_path() {
             string(lstate, c"loaded_path", &path.to_string_lossy());
         }
-        super::converter::lua_pushinteger_safe(lstate, ghostty_vt::compatibility_flags() as isize);
-        lua_setfield(lstate, -2, c"compatibility_flags");
         if let Some(value) = ghostty_vt::kitty_graphics_available() {
             lua_pushboolean_safe(lstate, value);
             lua_setfield(lstate, -2, c"kitty_graphics");

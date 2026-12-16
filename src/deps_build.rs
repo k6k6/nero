@@ -168,6 +168,8 @@ pub const BUILD_ENV_VARS: &[&str] = &[
     "NERO_DEPS_LUV_CFLAGS",
     "NERO_DEPS_TREESITTER_CFLAGS",
     "NERO_DEPS_PARSERS_CFLAGS",
+    "GHOSTTY_VT_LIB_DIR",
+    "ZIG",
 ];
 
 const FLAG_GROUPS: &[&str] = &["LIBUV", "LUAJIT", "LUA", "LUV", "TREESITTER", "PARSERS"];
@@ -1315,6 +1317,157 @@ fn build_treesitter_parsers(
     }
 }
 
+fn host_memory_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(bytes / (1024 * 1024))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn detect_zig_017() -> Option<(PathBuf, String)> {
+    let zig = env::var_os("ZIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("zig"));
+    let output = Command::new(&zig).arg("version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let mut parts = version.split(['.', '-', '+']);
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+    matches!((major, minor), (Some(0), Some(17))).then_some((zig, version))
+}
+
+fn pkg_config_has_ghostty() -> bool {
+    let pkg_config = env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
+    Command::new(pkg_config)
+        .args(["--exists", "libghostty-vt"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn ghostty_static_lib_file() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "ghostty-vt-static.lib"
+    } else {
+        "libghostty-vt.a"
+    }
+}
+
+fn ghostty_is_present(deps_prefix: &Path) -> bool {
+    deps_prefix
+        .join("lib")
+        .join(ghostty_static_lib_file())
+        .is_file()
+        && deps_prefix
+            .join("include")
+            .join("ghostty")
+            .join("vt.h")
+            .is_file()
+}
+
+fn build_ghostty_vt(
+    zig: &Path,
+    zig_version: &str,
+    deps: &HashMap<String, String>,
+    downloads_dir: &Path,
+    build_src_dir: &Path,
+    deps_prefix: &Path,
+) {
+    let src_dir = build_src_dir.join("ghostty");
+    download_and_extract(deps, "ghostty", downloads_dir, &src_dir, false);
+
+    // Match upstream Neovim's BuildGhostty.cmake: always build optimized with
+    // portable baseline CPU so cached .deps do not SIGILL across hosts, disable
+    // macOS xcframework, and constrain parallelism on low-memory systems.
+    let mut options = vec![
+        "-Demit-lib-vt=true".to_owned(),
+        "-Demit-exe=false".to_owned(),
+        "-Doptimize=ReleaseFast".to_owned(),
+        "-Dcpu=baseline".to_owned(),
+        "-Dsimd=true".to_owned(),
+        "-Dstrip=true".to_owned(),
+    ];
+    if cfg!(target_os = "macos") {
+        options.push("-Demit-xcframework=false".to_owned());
+    }
+    if host_memory_mib().is_some_and(|mib| mib < 4096) {
+        options.push("-j1".to_owned());
+    }
+
+    eprintln!(
+        "[deps] Building libghostty-vt with Zig {zig_version} ({})",
+        options.join(" ")
+    );
+
+    let zig_cache = build_src_dir.join("ghostty-zig-cache");
+    fs::create_dir_all(&zig_cache).expect("failed to create ghostty-zig-cache");
+
+    let mut cmd = Command::new(zig);
+    cmd.current_dir(&src_dir)
+        .env("ZIG_GLOBAL_CACHE_DIR", &zig_cache)
+        .arg("build");
+    let vendored_deps = src_dir.join("zig-pkg");
+    if vendored_deps.is_dir() {
+        cmd.arg("--system").arg(&vendored_deps);
+    }
+    cmd.args(&options).arg("--prefix").arg(deps_prefix);
+    run_cmd(&mut cmd, "zig build libghostty-vt");
+
+    let licenses = deps_prefix.join("share/licenses/libghostty-vt");
+    fs::create_dir_all(&licenses).expect("failed to create libghostty-vt license dir");
+    if src_dir.join("LICENSE").is_file() {
+        let _ = fs::copy(src_dir.join("LICENSE"), licenses.join("LICENSE"));
+    }
+    if vendored_deps.is_dir()
+        && let Ok(entries) = fs::read_dir(&vendored_deps)
+    {
+        for dep in entries.flatten() {
+            if !dep.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(dep.path()) {
+                for entry in files.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if entry.file_type().is_ok_and(|ft| ft.is_file())
+                        && (name.starts_with("LICENSE")
+                            || name.starts_with("COPYING")
+                            || name.starts_with("NOTICE"))
+                    {
+                        let dest = licenses.join(dep.file_name());
+                        let _ = fs::create_dir_all(&dest);
+                        let _ = fs::copy(entry.path(), dest.join(name));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_win32yank(
     deps: &HashMap<String, String>,
     downloads_dir: &Path,
@@ -1402,7 +1555,25 @@ pub fn ensure_deps(manifest_dir: &Path, deps_prefix: &Path, prefer_lua: bool, fo
     } else {
         env::var("AR").unwrap_or_else(|_| "ar".to_string())
     };
+    let is_cross_build = match (env::var_os("HOST"), env::var_os("TARGET")) {
+        (Some(host), Some(target)) => host != target,
+        _ => false,
+    };
+    let explicit_ghostty = env::var_os("GHOSTTY_VT_LIB_DIR").is_some();
+    let zig_tool = (!explicit_ghostty && !is_cross_build)
+        .then(detect_zig_017)
+        .flatten();
+    let bundle_ghostty =
+        !explicit_ghostty && !is_cross_build && (zig_tool.is_some() || !pkg_config_has_ghostty());
+
     let mut tools = vec![c_env.tool_identity(&cc), c_env.tool_identity(&ar)];
+    if let Some((ref zig_path, ref zig_version)) = zig_tool {
+        tools.push(format!("zig:{}:{zig_version}", zig_path.display()));
+    } else if bundle_ghostty {
+        tools.push("zig:missing".into());
+    } else {
+        tools.push("ghostty:external".into());
+    }
     if !cfg!(target_os = "windows") {
         for linker in configured_linkers(&flags, prefer_lua, |key| env::var(key).ok())
             .unwrap_or_else(|error| panic!("invalid native linker flags: {error}"))
@@ -1441,8 +1612,10 @@ pub fn ensure_deps(manifest_dir: &Path, deps_prefix: &Path, prefer_lua: bool, fo
     let stamp_path = deps_prefix.join(".deps-stamp");
     let existing = fs::read_to_string(&stamp_path).ok();
 
+    let ghostty_ok = !bundle_ghostty || ghostty_is_present(deps_prefix);
     if !force
         && deps_are_present(deps_prefix, prefer_lua)
+        && ghostty_ok
         && stamp_matches(existing.as_deref(), &stamp_expected)
     {
         return;
@@ -1514,6 +1687,23 @@ pub fn ensure_deps(manifest_dir: &Path, deps_prefix: &Path, prefer_lua: bool, fo
         deps_prefix,
     );
     build_win32yank(&deps, &downloads_dir, &build_src_dir, deps_prefix);
+    if bundle_ghostty {
+        let (zig_path, zig_version) = zig_tool.unwrap_or_else(|| {
+            panic!(
+                "Zig 0.17.x is required to build bundled libghostty-vt from deps.txt \
+                 (install Zig 0.17.x, set ZIG=/path/to/zig, install system libghostty-vt >= 1.1.0, \
+                 or set GHOSTTY_VT_LIB_DIR)"
+            )
+        });
+        build_ghostty_vt(
+            &zig_path,
+            &zig_version,
+            &deps,
+            &downloads_dir,
+            &build_src_dir,
+            deps_prefix,
+        );
+    }
 
     fs::write(&stamp_path, &stamp_expected).expect("failed to write dependency stamp");
 }

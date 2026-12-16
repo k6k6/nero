@@ -111,9 +111,6 @@ pub(crate) mod strings;
 pub(crate) mod syntax;
 pub(crate) mod tag;
 pub(crate) mod terminal;
-#[cfg(feature = "ghostty-vt")]
-#[path = "vterm/ghostty.rs"]
-pub(crate) mod terminal_ghostty;
 pub(crate) mod testing;
 pub(crate) mod textformat;
 pub(crate) mod textobject;
@@ -126,7 +123,6 @@ pub(crate) mod usercmd;
 pub(crate) mod utf8proc;
 pub(crate) mod version;
 pub(crate) mod viml;
-pub(crate) mod vterm;
 pub(crate) mod window;
 pub(crate) mod winfloat;
 #[path = "../xdiff/mod.rs"]

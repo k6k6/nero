@@ -47,29 +47,15 @@ backend and 73–81% for Ghostty in these workloads. Small-capacity results have
 more overlap between individual samples. These Linux measurements do not cover
 interactive input latency, memory use, resize speed or other platforms.
 
-The original benchmark stopped at 50,000 because the Ghostty adapter then
-lost history around its native 100,000-row limit. A subsequent tracked-row
-synchronization fix resolves that case; these capacities remain unchanged for
-comparison. [ghostty_history_spec.lua](../functional/terminal/ghostty_history_spec.lua)
-now exercises output beyond the native limit.
-[scrollback_storage_spec.lua](../functional/terminal/scrollback_storage_spec.lua)
-covers ordering, eviction, limit changes, clearing and resize behavior separately.
+The original benchmark stopped at 50,000 because the earlier Ghostty adapter
+lost history around its native 100,000-row limit. Nero later migrated directly
+to stock `libghostty-vt 1.1.0` as its sole terminal backend and removed the
+legacy `libvterm` backend and its standalone adapter tests.
 
-Release validation covered 243 cases across the scrollback storage, scrollback,
-alternate screen, buffer, highlight, window, API and synchronized output suites.
-The default backend passed all 243 before and after the change. Ghostty passed
-221 and failed the same 22 named cases before and after; neither run skipped a
-case. Both new storage tests passed on both backends. The changed Ghostty build
-also passed its 12 dedicated cases. Both backend configurations passed Clippy,
-and Rust/Lua formatting checks passed. These are the storage-change results;
-current compatibility results after the history synchronization fixes are in
-[GHOSTTY.md](../../src/nvim/vterm/GHOSTTY.md).
-
-Run the current implementation with either backend:
+Run the current benchmark suite:
 
 ```sh
 cargo xtask benchmark --release test/benchmark/terminal_spec.lua
-cargo xtask benchmark --release --ghostty-vt test/benchmark/terminal_spec.lua
 ```
 
 For a before/after comparison, preserve each release binary before replacing it,
@@ -92,10 +78,8 @@ cargo xtask benchmark --release --build-dir target/terminal-bench-fixtures --nvi
 ```
 
 Repeat the pair seven times, alternating order, and compare medians for matching
-cases. Use identical compiler settings and dependencies for both builds. To
-compare Ghostty builds, add `--ghostty-vt` to both **build** commands and keep
-their artifacts in separate directories. With `--nvim-bin`, the preserved binary
-selects the backend; do not also pass `--ghostty-vt`. Custom-binary benchmark runs
+cases. Use identical compiler settings and dependencies for both builds, and
+keep their artifacts in separate directories. Custom-binary benchmark runs
 do not stage fixtures themselves, so retain the build directory populated by
 `cargo xtask build`.
 

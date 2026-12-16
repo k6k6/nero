@@ -1073,7 +1073,7 @@ pub(crate) fn sigwinch_cb(tui: &mut TUIData) {
     // Follow Neovim #39803: once DEC 2048 supplies ordered size reports,
     // ignore SIGWINCH rather than querying a possibly newer PTY size or
     // requesting a second redraw for the same resize. This intentionally
-    // forgoes the manual SIGWINCH redraw from #23411; see vterm/GHOSTTY.md.
+    // forgoes the manual SIGWINCH redraw from #23411.
     if tui_is_stopped(tui) || tui.resize_events_enabled {
         return;
     }

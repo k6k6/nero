@@ -38,30 +38,19 @@ function M.check()
   if info.ghostty then
     local g = info.ghostty
     health.info('libghostty-vt version: ' .. g.version)
+    health.info('Link mode: ' .. (g.link_kind or 'unknown'))
     health.info('Build link directory: ' .. g.link_directory)
-    if g.loaded_path then
+    if g.link_kind == 'static' then
+      health.ok('Linked statically into: ' .. (g.loaded_path or info.executable))
+    elseif g.loaded_path then
       health.ok('Loaded library: ' .. g.loaded_path)
     else
       health.warn('The loader did not provide the library path')
-    end
-    health.info('Nero compatibility flags: ' .. g.compatibility_flags)
-    for _, capability in ipairs({
-      { 1, 'Erased-cell colors' },
-      { 2, 'Inactive primary-screen resize' },
-      { 4, 'U+FEFF display spans' },
-      { 8, 'Insert/delete-line cursor column' },
-    }) do
-      if bit.band(g.compatibility_flags, capability[1]) ~= 0 then
-        health.ok(capability[2] .. ': available')
-      else
-        health.warn(capability[2] .. ': compatibility extension unavailable')
-      end
     end
     health.info(
       'Library Kitty graphics support: '
         .. (g.kitty_graphics == nil and 'unknown' or tostring(g.kitty_graphics))
     )
-    health.warn('Experimental backend; see src/nvim/vterm/GHOSTTY.md for remaining differences')
   end
   health.info('Image rendering in Nero: unavailable')
 end

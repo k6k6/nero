@@ -107,7 +107,7 @@ fn packaged_version(exe: &Path) -> String {
         .to_string()
 }
 
-fn build_cargo_bins(root: &Path, release: bool, prefer_lua: bool, ghostty_vt: bool) -> PathBuf {
+fn build_cargo_bins(root: &Path, release: bool, prefer_lua: bool) -> PathBuf {
     let deps_prefix = default_deps_prefix(root);
     deps_build::ensure_deps(root, &deps_prefix, prefer_lua, false);
 
@@ -129,14 +129,8 @@ fn build_cargo_bins(root: &Path, release: bool, prefer_lua: bool, ghostty_vt: bo
     if release {
         cmd.arg("--release");
     }
-    let features = match (prefer_lua, ghostty_vt) {
-        (true, true) => Some("puc-lua,ghostty-vt"),
-        (true, false) => Some("puc-lua"),
-        (false, true) => Some("ghostty-vt"),
-        (false, false) => None,
-    };
-    if let Some(features) = features {
-        cmd.args(["--features", features]);
+    if prefer_lua {
+        cmd.args(["--features", "puc-lua"]);
     }
     run_status(&mut cmd, "cargo build --bins");
 
@@ -652,7 +646,6 @@ fn stage_dist_licenses(root: &Path, stage: &Path) -> std::io::Result<()> {
         "LICENSE.txt",
         "src/lpeg/LICENSE",
         "src/mpack/LICENSE-MIT",
-        "src/nvim/vterm/LICENSE",
         "src/xdiff/COPYING",
         "src/xtask/UNICODE-LICENSE.txt",
     ] {
@@ -1430,26 +1423,26 @@ fn print_help() {
          \x20 gen-ir165 [map-dir]         Regenerate the Windows ISO-IR-165 extension\n\
          \x20 gen-hkscs [map-dir]         Regenerate the Windows Big5-HKSCS extension\n\
          \x20 gen-gb18030 [map-dir]       Regenerate the pinned Windows GB18030 and GB18030:2022 mappings\n\
-         \x20 build [--release] [--ghostty-vt] Compile binaries and stage runtime in target/nvim-build/\n\
+         \x20 build [--release]           Compile binaries and stage runtime in target/nvim-build/\n\
          \x20 runtime [--release]         Generate runtime files (tags, generated.vim) in target/nvim-build/\n\
-         \x20 install [--prefix <dir>] [--ghostty-vt] Build release and install {DISPLAY_NAME} (default: %LOCALAPPDATA%\\Programs\\{DISPLAY_NAME} on Windows, ~/.local on Unix)\n\
+         \x20 install [--prefix <dir>]    Build release and install {DISPLAY_NAME} (default: %LOCALAPPDATA%\\Programs\\{DISPLAY_NAME} on Windows, ~/.local on Unix)\n\
          \x20 install-check [--prefix <dir>] Verify hashes, loaded library, help and terminal\n\
          \x20 rollback [--prefix <dir>] [--force] Restore the previous installation or recover an interrupted install\n\
-         \x20 ghostty-deps [--stock] [--zig <path>] [--prefix <dir>] [--cpu <target>] Build optimized external Ghostty (CPU: native; baseline for portability)\n\
-         \x20 plugin-fetch / plugin-test [--release] [--ghostty-vt] Fetch pinned plugins / test real workflows\n\
+         \x20 ghostty-deps [--zig <path>] [--prefix <dir>] [--cpu <target>] Build stock libghostty-vt from deps.txt (default CPU: baseline)\n\
+         \x20 plugin-fetch / plugin-test [--release] Fetch pinned plugins / test real workflows\n\
          \x20 dist [--out-dir <dir>]      Build release archive in target/release/ (e.g. target/release/{EXECUTABLE_NAME}-win64.zip)\n\
          \x20 doc / doc-vim / doc-eval    Regenerate documentation files\n\
          \x20 lint                        Run all linters (lintrust, lintlua, linterrcodes, lintdoc)\n\
-         \x20 lintrust [--ghostty-vt]     Run cargo clippy (optionally include external Ghostty backend)\n\
+         \x20 lintrust                    Run cargo clippy\n\
          \x20 formatrust                  Run cargo fmt\n\
          \x20 lintlua / formatlua         Run stylua check / format\n\
          \x20 lintdoc / lintdocurls       Run documentation linter\n\
          \x20 linterrcodes / lintcommit   Run error code / commit message linter\n\
          \x20 test                        Run unittest and functionaltest\n\
          \x20 unittest / testrust [args]  Run Rust unit tests (cargo test)\n\
-         \x20 functionaltest [args...]    Run functional tests (--ghostty-vt selects experimental backend)\n\
+         \x20 functionaltest [args...]    Run functional tests\n\
          \x20 oldtest [args...]           Run legacy Vim test suite\n\
-         \x20 benchmark [--nvim-bin <p> | --ghostty-vt] Run benchmark suite (including cold startup)\n\
+         \x20 benchmark [--nvim-bin <p>]  Run benchmark suite (including cold startup)\n\
          \x20 clean / distclean           Remove target/ build artifacts (distclean also removes .deps)"
     );
 }
@@ -1531,25 +1524,6 @@ fn main() -> ExitCode {
     let force = args.iter().any(|a| a == "--force");
     let compare = args.iter().any(|a| a == "--compare");
     let update_readme = args.iter().any(|a| a == "--update-readme");
-    let ghostty_vt = args.iter().any(|a| a == "--ghostty-vt");
-    if ghostty_vt
-        && !matches!(
-            subcmd,
-            "build"
-                | "install"
-                | "lint"
-                | "lintrust"
-                | "functionaltest"
-                | "benchmark"
-                | "plugin-test"
-        )
-    {
-        eprintln!(
-            "--ghostty-vt is supported by build, install, lint, lintrust, functionaltest, benchmark, and plugin-test; \
-             use cargo xtask build --release --ghostty-vt to build this backend"
-        );
-        return ExitCode::FAILURE;
-    }
     let prefer_lua = env::var("PREFER_LUA").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
         || args.iter().any(|a| a == "--prefer-lua");
 
@@ -1567,7 +1541,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--release" | "--debug" | "--force" | "--prefer-lua" | "--compare"
-            | "--update-readme" | "--ghostty-vt" => {}
+            | "--update-readme" => {}
             "--build-dir" if i + 1 < args.len() => {
                 build_dir = PathBuf::from(&args[i + 1]);
                 i += 1;
@@ -1610,15 +1584,12 @@ fn main() -> ExitCode {
             deps_build::ensure_deps(&root, &deps_prefix, prefer_lua, force);
         }
         "ghostty-deps" => {
-            let stock = args.iter().any(|a| a == "--stock");
             let prefix = if args.iter().any(|a| a == "--prefix") {
                 prefix_dir.clone()
             } else {
-                target_dir
-                    .join("ghostty-vt")
-                    .join(if stock { "stock" } else { "patched" })
+                target_dir.join("ghostty-vt").join("stock")
             };
-            ghostty::run(&root, &target_dir, &prefix, stock, &extra_args)
+            ghostty::run(&root, &target_dir, &prefix, &extra_args)
                 .expect("external Ghostty build failed");
         }
         "plugin-fetch" | "plugin-test" => {
@@ -1627,7 +1598,7 @@ fn main() -> ExitCode {
                 let binary = if let Some(binary) = custom_nvim_bin {
                     binary.canonicalize().expect("test binary")
                 } else {
-                    let profile = build_cargo_bins(&root, release, prefer_lua, ghostty_vt);
+                    let profile = build_cargo_bins(&root, release, prefer_lua);
                     stage_build_dir(&root, &profile, &build_dir)
                 };
                 plugins::test(&root, &build_dir, &binary, &cache)
@@ -1661,16 +1632,16 @@ fn main() -> ExitCode {
             }
         }
         "runtime" => {
-            let profile_dir = build_cargo_bins(&root, release, prefer_lua, ghostty_vt);
+            let profile_dir = build_cargo_bins(&root, release, prefer_lua);
             stage_build_dir(&root, &profile_dir, &build_dir);
         }
         "build" => {
-            let profile_dir = build_cargo_bins(&root, release, prefer_lua, ghostty_vt);
+            let profile_dir = build_cargo_bins(&root, release, prefer_lua);
             stage_build_dir(&root, &profile_dir, &build_dir);
         }
         "install" => {
             let use_release = !debug;
-            let profile_dir = build_cargo_bins(&root, use_release, prefer_lua, ghostty_vt);
+            let profile_dir = build_cargo_bins(&root, use_release, prefer_lua);
             install::run(&root, &profile_dir, &build_dir, &prefix_dir)
                 .expect("installation failed");
             eprintln!(
@@ -1686,7 +1657,7 @@ fn main() -> ExitCode {
         }
         "dist" => {
             let use_release = !debug;
-            let profile_dir = build_cargo_bins(&root, use_release, prefer_lua, false);
+            let profile_dir = build_cargo_bins(&root, use_release, prefer_lua);
             let pkg_name = if cfg!(target_os = "windows") {
                 if cfg!(target_arch = "aarch64") {
                     concat!(branding::executable_name!(), "-win-arm64")
@@ -1923,7 +1894,7 @@ fn main() -> ExitCode {
             }
         }
         "doc-vim" | "doc-eval" | "doc" | "lintdoc" | "lintdocurls" => {
-            let profile_dir = build_cargo_bins(&root, release, prefer_lua, false);
+            let profile_dir = build_cargo_bins(&root, release, prefer_lua);
             let nvim_bin = stage_build_dir(&root, &profile_dir, &build_dir);
             let preload = root.join("src").join("gen").join("preload.lua");
             let runtime_dir = root.join("runtime");
@@ -1972,14 +1943,7 @@ fn main() -> ExitCode {
             run_status(&mut fmt_cmd, "cargo fmt --check");
 
             let mut cmd = Command::new(cargo);
-            // Keep the default lint usable without the optional native VT library.
-            // Include vendor-bit as before; test the Ghostty adapter explicitly.
-            let features = match (prefer_lua, ghostty_vt) {
-                (true, true) => "puc-lua,ghostty-vt",
-                (true, false) => "puc-lua",
-                (false, true) => "vendor-bit,ghostty-vt",
-                (false, false) => "vendor-bit",
-            };
+            let features = if prefer_lua { "puc-lua" } else { "vendor-bit" };
             cmd.current_dir(&root).args([
                 "clippy",
                 "--workspace",
@@ -2042,9 +2006,6 @@ fn main() -> ExitCode {
             for step in ["lintrust", "lintlua", "linterrcodes", "lintdoc"] {
                 let mut cmd = Command::new(&exe);
                 cmd.current_dir(&root).arg(step);
-                if ghostty_vt && step == "lintrust" {
-                    cmd.arg("--ghostty-vt");
-                }
                 if prefer_lua {
                     cmd.arg("--prefer-lua");
                 }
@@ -2077,18 +2038,7 @@ fn main() -> ExitCode {
             run_status(&mut cmd, "cargo test");
         }
         "functionaltest" | "benchmark" => {
-            if ghostty_vt && custom_nvim_bin.is_some() {
-                eprintln!("--ghostty-vt builds the test binary; do not combine it with --nvim-bin");
-                return ExitCode::FAILURE;
-            }
             if subcmd == "benchmark" && (compare || update_readme || from_logs.is_some()) {
-                if ghostty_vt {
-                    eprintln!(
-                        "--ghostty-vt is not supported with --compare, --update-readme, or --from-logs; \
-                         run a benchmark suite directly to measure this backend"
-                    );
-                    return ExitCode::FAILURE;
-                }
                 bench::run_compare_benchmarks(
                     &root,
                     &target_dir,
@@ -2111,7 +2061,7 @@ fn main() -> ExitCode {
                 let s = canon.to_string_lossy();
                 PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
             } else {
-                let profile_dir = build_cargo_bins(&root, release, prefer_lua, ghostty_vt);
+                let profile_dir = build_cargo_bins(&root, release, prefer_lua);
                 stage_build_dir(&root, &profile_dir, &build_dir)
             };
             if subcmd == "benchmark" {
@@ -2132,7 +2082,7 @@ fn main() -> ExitCode {
             );
         }
         "oldtest" => {
-            let profile_dir = build_cargo_bins(&root, release, prefer_lua, false);
+            let profile_dir = build_cargo_bins(&root, release, prefer_lua);
             let nvim_bin = stage_build_dir(&root, &profile_dir, &build_dir);
             let norm_slashes = |p: &Path| p.to_string_lossy().replace('\\', "/");
             let mut cmd = Command::new(&nvim_bin);

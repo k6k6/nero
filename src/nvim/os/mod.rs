@@ -7,7 +7,6 @@ pub mod env;
 pub mod fileio;
 #[allow(unsafe_code)]
 pub mod fs;
-#[cfg(feature = "ghostty-vt")]
 #[allow(unsafe_code)]
 pub mod ghostty_vt;
 pub mod input;

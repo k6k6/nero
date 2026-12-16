@@ -54,8 +54,6 @@ path = "test/functional/fixtures/tty-test.rs"
 [features]
 vendor-bit = []
 puc-lua = ["vendor-bit"]
-# Opt-in terminal backend linked against an externally installed libghostty-vt.
-ghostty-vt = []
 
 [dependencies]
 sha2 = { version = "0.11.1", default-features = false }

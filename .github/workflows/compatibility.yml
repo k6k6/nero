@@ -16,83 +16,42 @@ concurrency:
 
 jobs:
   backends:
-    name: release / ${{ matrix.backend }} / plugins and terminal
+    name: release / libghostty-vt / plugins and terminal
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [default, stock, patched]
     env:
       BIN_DIR: ${{ github.workspace }}/target/nvim-build/bin
       NVIM_LOG_FILE: ${{ github.workspace }}/target/nvim-build/nvim.log
       NVIM_TEST_INTEG: 1
-      BACKEND: ${{ matrix.backend }}
-      GHOSTTY_VT_LIB_DIR: ${{ github.workspace }}/target/ghostty-vt/${{ matrix.backend }}/lib
+      GHOSTTY_VT_LIB_DIR: ${{ github.workspace }}/target/ghostty-vt/stock/lib
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: Test dependencies
-        run: sudo apt-get install -y ripgrep patch
-      - name: Install the locked Zig toolchain
-        if: matrix.backend != 'default'
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, urllib.request
-          lock = json.loads(pathlib.Path('src/nvim/vterm/patches/ghostty.lock.json').read_text())
-          entry = lock['zig']['linux_x86_64']
-          archive = pathlib.Path(os.environ['RUNNER_TEMP']) / 'nero-zig.tar.xz'
-          urllib.request.urlretrieve(entry['url'], archive)
-          assert hashlib.sha256(archive.read_bytes()).hexdigest() == entry['sha256']
-          PY
-          mkdir -p "$RUNNER_TEMP/nero-zig"
-          tar -xf "$RUNNER_TEMP/nero-zig.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/nero-zig"
-      - name: Build locked external library
-        if: matrix.backend != 'default'
-        run: |
-          flags=()
-          if [ "$BACKEND" = stock ]; then flags+=(--stock); fi
-          cargo xtask ghostty-deps "${flags[@]}" --zig "$RUNNER_TEMP/nero-zig/zig"
+        run: sudo apt-get install -y ripgrep
+      - name: Build stock libghostty-vt from deps.txt
+        run: cargo xtask ghostty-deps
       - name: Release diagnostics and terminal regressions
         run: |
-          flags=()
-          if [ "$BACKEND" != default ]; then flags+=(--ghostty-vt); fi
-          cargo xtask functionaltest --release "${flags[@]}" \
+          cargo xtask functionaltest --release \
             test/functional/plugin/nero_health_spec.lua \
             test/functional/terminal/damage_spec.lua \
-            test/functional/terminal/ghostty_history_spec.lua \
-            test/functional/terminal/scrollback_storage_spec.lua
-          if [ "$BACKEND" != default ]; then
-            cargo xtask functionaltest --release --ghostty-vt \
-              test/functional/terminal/ghostty_spec.lua \
-              test/functional/terminal/ghostty_damage_spec.lua
-          fi
-          if [ "$BACKEND" != stock ]; then
-            cargo xtask functionaltest --release "${flags[@]}" \
-              test/functional/terminal/ghostty_compat_spec.lua \
-              test/functional/terminal/unprintable_spec.lua \
-              test/functional/terminal/line_edit_spec.lua \
-              test/functional/terminal/altscreen_spec.lua
-          fi
-          if [ "$BACKEND" = patched ]; then
-            cargo xtask functionaltest --release --ghostty-vt test/functional/terminal/ghostty_patch_spec.lua
-          fi
+            test/functional/terminal/ghostty_spec.lua \
+            test/functional/terminal/ghostty_damage_spec.lua \
+            test/functional/terminal/ghostty_reflow_spec.lua \
+            test/functional/terminal/synchronized_scrollback_spec.lua \
+            test/functional/terminal/altscreen_spec.lua
       - name: Pinned plugin workflows
-        run: |
-          flags=()
-          if [ "$BACKEND" != default ]; then flags+=(--ghostty-vt); fi
-          cargo xtask plugin-test --release "${flags[@]}"
+        run: cargo xtask plugin-test --release
       - name: Install, validate backend, upgrade and rollback
         run: |
-          flags=()
-          if [ "$BACKEND" != default ]; then flags+=(--ghostty-vt); fi
           prefix="$RUNNER_TEMP/nero install"
-          cargo xtask install "${flags[@]}" --prefix "$prefix"
+          cargo xtask install --prefix "$prefix"
           cargo xtask install-check --prefix "$prefix"
-          "$prefix/bin/nero" --clean --headless -l scripts/compat_backend.lua "$BACKEND"
-          cargo xtask install "${flags[@]}" --prefix "$prefix"
+          "$prefix/bin/nero" --clean --headless -l scripts/compat_backend.lua
+          cargo xtask install --prefix "$prefix"
           cargo xtask rollback --prefix "$prefix"
           cargo xtask install-check --prefix "$prefix"
           cp "$prefix/.nero-install/current.json" target/install-manifest.json
@@ -100,12 +59,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.0
         with:
-          name: compatibility-${{ matrix.backend }}
+          name: compatibility-ghostty-vt
           path: |
             target/nvim-build/*.log
             target/nvim-build/nero-metadata/*.json
             target/install-manifest.json
-            target/ghostty-vt/*/ghostty-build.json
+            target/ghostty-vt/stock/ghostty-build.json
             test/compat/plugins.lock.json
             ${{ runner.temp }}/nero install/.nero-install/*.log
           if-no-files-found: warn

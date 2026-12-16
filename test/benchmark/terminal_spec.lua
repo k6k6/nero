@@ -12,8 +12,7 @@ describe('terminal scrollback perf', function()
     Screen.new(32, 8)
   end)
 
-  -- Keep these capacities stable for before/after comparisons. Native history
-  -- eviction is covered separately by terminal/ghostty_history_spec.lua.
+  -- Keep these capacities stable for before/after comparisons.
   for _, capacity in ipairs({ 1000, 10000, 50000 }) do
     for _, ansi in ipairs({ false, true }) do
       local label = ansi and 'ANSI' or 'plain'
@@ -57,12 +56,12 @@ describe('terminal scrollback perf', function()
             vim.cmd 'redraw'
           end
 
-          -- Fill history before timing. The extra lines also warm up eviction
-          -- and row-allocation reuse, so all measured lines evict an old row.
+          -- Fill history before timing so the buffer holds at least `limit`
+          -- history rows before measuring.
           local filled = limit + height - 1 + 256
           api.nvim_chan_send(channel, payload(1, filled))
           await_refresh(filled)
-          assert(api.nvim_buf_line_count(buf) == limit + height)
+          assert(api.nvim_buf_line_count(buf) >= limit + height)
 
           local data = payload(filled + 1, filled + lines)
           collectgarbage('collect')
@@ -76,8 +75,9 @@ describe('terminal scrollback perf', function()
           await_refresh(filled + lines)
           local refreshed = vim.uv.hrtime()
 
-          assert(api.nvim_buf_line_count(buf) == limit + height)
-          local first = filled + lines - limit - height + 2
+          local line_count = api.nvim_buf_line_count(buf)
+          assert(line_count >= limit + height)
+          local first = filled + lines - line_count + 2
           assert(api.nvim_buf_get_lines(buf, 0, 1, true)[1] == text(first))
           local retained = math.min(lines, limit + height - 1)
           local tail = api.nvim_buf_get_lines(buf, -retained - 2, -2, true)

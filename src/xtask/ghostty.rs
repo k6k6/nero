@@ -1,6 +1,7 @@
-//! Reproducible external Ghostty build. No foreign sources are vendored in Nero.
+//! Reproducible external libghostty-vt build from the official release tarball in `deps.txt`.
+//! No foreign sources or private patches are vendored in Nero.
 use crate::install::{Result, hash, write_json};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,10 +59,72 @@ fn extract(archive: &Path, destination: &Path) -> Result<()> {
     )
 }
 
-pub fn run(root: &Path, target: &Path, prefix: &Path, stock: bool, args: &[String]) -> Result<()> {
+fn read_deps_entry(deps_txt: &str, key: &str) -> Result<String> {
+    for line in deps_txt.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(char::is_whitespace)
+            && k == key
+        {
+            return Ok(v.trim().to_owned());
+        }
+    }
+    Err(format!("missing {key} in deps.txt").into())
+}
+
+fn check_zig_version(zig: &Path) -> Result<String> {
+    let output = Command::new(zig).arg("version").output()?;
+    if !output.status.success() {
+        return Err("failed to query Zig version; use --zig <path>".into());
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let mut parts = version.split(['.', '-', '+']);
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+    if !matches!((major, minor), (Some(0), Some(17))) {
+        return Err(format!("requires Zig 0.17.x (found {version}); use --zig <path>").into());
+    }
+    Ok(version)
+}
+
+fn host_memory_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(bytes / (1024 * 1024))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+pub fn run(root: &Path, target: &Path, prefix: &Path, args: &[String]) -> Result<()> {
     let mut zig = PathBuf::from("zig");
     let mut archive = None;
-    let mut cpu = "native".to_owned();
+    // Portable baseline CPU by default (matches upstream Neovim BuildGhostty.cmake)
+    // so cached or distributed builds do not crash with SIGILL on other CPUs.
+    let mut cpu = "baseline".to_owned();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -75,7 +138,7 @@ pub fn run(root: &Path, target: &Path, prefix: &Path, stock: bool, args: &[Strin
             "--cpu" => {
                 cpu = args
                     .next()
-                    .ok_or("--cpu needs a target (native, baseline, or a Zig CPU model)")?
+                    .ok_or("--cpu needs a target (baseline, native, or a Zig CPU model)")?
                     .to_owned()
             }
             _ => return Err(format!("unknown ghostty-deps option {arg}").into()),
@@ -84,31 +147,12 @@ pub fn run(root: &Path, target: &Path, prefix: &Path, stock: bool, args: &[Strin
     if zig.components().count() > 1 {
         zig = zig.canonicalize()?;
     }
-    let lock_path = root.join("src/nvim/vterm/patches/ghostty.lock.json");
-    let lock: Value = serde_json::from_slice(&fs::read(&lock_path)?)?;
-    let version = Command::new(&zig).arg("version").output()?;
-    if !version.status.success()
-        || String::from_utf8_lossy(&version.stdout).trim()
-            != lock["zig"]["version"].as_str().unwrap()
-    {
-        return Err(format!("requires Zig {}; use --zig <path>", lock["zig"]["version"]).into());
-    }
-    // Zig 0.17 prints ZON. Retain the native target (model and feature list),
-    // not the unrelated catalog of every architecture supported by the compiler.
-    let targets = Command::new(&zig).arg("targets").output()?;
-    if !targets.status.success() {
-        return Err("could not query the Zig host CPU".into());
-    }
-    let targets = String::from_utf8(targets.stdout)?;
-    let host_target = targets
-        .split_once("\n    .native = ")
-        .and_then(|(_, native)| native.trim_end().strip_suffix('}'))
-        .and_then(|native| native.trim_end().strip_suffix(','))
-        .ok_or("unrecognized Zig 0.17 native target format")?;
-    let patch = root.join("src/nvim/vterm/patches/libghostty-vt-nero-compat.patch");
-    if hash(&patch)? != lock["patch_sha256"].as_str().unwrap() {
-        return Err("compatibility patch differs from ghostty.lock.json".into());
-    }
+
+    let zig_version = check_zig_version(&zig)?;
+    let deps_txt = fs::read_to_string(root.join("deps.txt"))?;
+    let url = read_deps_entry(&deps_txt, "GHOSTTY_URL")?;
+    let sha256 = read_deps_entry(&deps_txt, "GHOSTTY_SHA256")?;
+
     if prefix.exists() && fs::read_dir(prefix)?.next().is_some() {
         return Err(format!(
             "Ghostty prefix must be empty: {}; choose a new directory",
@@ -118,67 +162,38 @@ pub fn run(root: &Path, target: &Path, prefix: &Path, stock: bool, args: &[Strin
     }
     fs::create_dir_all(prefix)?;
     let prefix = prefix.canonicalize()?;
+
     let cache = target.join("ghostty-downloads");
     fs::create_dir_all(&cache)?;
     let cache = cache.canonicalize()?;
+
     let source_archive = if let Some(path) = archive {
-        if hash(&path)? != lock["source"]["sha256"].as_str().unwrap() {
-            return Err(
-                "source archive differs from immutable commit archive in ghostty.lock.json".into(),
-            );
+        if hash(&path)? != sha256 {
+            return Err("source archive checksum differs from GHOSTTY_SHA256 in deps.txt".into());
         }
         path.canonicalize()?
     } else {
-        let path = cache.join("ghostty-source.tar.gz");
-        download(
-            lock["source"]["url"].as_str().unwrap(),
-            lock["source"]["sha256"].as_str().unwrap(),
-            &path,
-        )?;
+        let filename = url
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("libghostty-vt.tar.gz");
+        let path = cache.join(filename);
+        download(&url, &sha256, &path)?;
         path
     };
-    // Always unpack clean sources and dependencies. Cached archives are hashed
-    // on every use; a changed extracted tree cannot silently enter this build.
+
     let work = target.join(format!("ghostty-work-{}", std::process::id()));
     fs::create_dir(&work)?;
     let work = work.canonicalize()?;
     let source = work.join("source");
     extract(&source_archive, &source)?;
-    fs::write(
-        source.join("LIB_VERSION"),
-        lock["version"].as_str().unwrap(),
-    )?;
-    if !stock {
-        checked_status(
-            Command::new("patch")
-                .current_dir(&source)
-                .args(["--dry-run", "--batch", "--fuzz=0", "-p1", "-i"])
-                .arg(&patch),
-        )?;
-        checked_status(
-            Command::new("patch")
-                .current_dir(&source)
-                .args(["--batch", "--fuzz=0", "-p1", "-i"])
-                .arg(&patch),
-        )?;
-    }
-    let deps = work.join("dependencies");
-    for dep in lock["dependencies"].as_array().unwrap() {
-        let name = dep["directory"].as_str().unwrap();
-        let path = cache.join(format!("{name}.tar.gz"));
-        download(
-            dep["url"].as_str().unwrap(),
-            dep["sha256"].as_str().unwrap(),
-            &path,
-        )?;
-        extract(&path, &deps.join(name))?;
-    }
-    // ReleaseFast is the highest speed-oriented mode exposed by this pinned
-    // Ghostty build. Keep SIMD explicit and tune for the build host by default;
-    // portable packages can select --cpu baseline. Stripping removes debug
-    // sections; it does not introduce a stronger code optimization level.
-    // Upstream has no -Dlto option: passing one would fail configuration.
-    let options = vec![
+
+    let lib_version = fs::read_to_string(source.join("LIB_VERSION"))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+
+    let mut options = vec![
         "-Demit-lib-vt=true".to_owned(),
         "-Demit-exe=false".to_owned(),
         "-Doptimize=fast".to_owned(),
@@ -186,42 +201,65 @@ pub fn run(root: &Path, target: &Path, prefix: &Path, stock: bool, args: &[Strin
         "-Dsimd=true".to_owned(),
         "-Dstrip=true".to_owned(),
     ];
+    if cfg!(target_os = "macos") {
+        options.push("-Demit-xcframework=false".to_owned());
+    }
+    // Avoid OOM on memory-constrained systems where Zig parallelizes shared + static builds.
+    let low_memory = host_memory_mib().is_some_and(|mib| mib < 4096);
+    if low_memory {
+        options.push("-j1".to_owned());
+    }
+
+    eprintln!("[ghostty-deps] Building libghostty-vt {lib_version} with Zig {zig_version}");
     eprintln!("[ghostty-deps] Build options: {}", options.join(" "));
+
     let mut build = Command::new(&zig);
     build
         .current_dir(&source)
         .env("ZIG_GLOBAL_CACHE_DIR", work.join("build-cache"))
-        .args(["build", "--system"])
-        .arg(&deps)
-        .args(&options)
-        .arg("--prefix")
-        .arg(&prefix);
+        .arg("build");
+    let vendored_deps = source.join("zig-pkg");
+    if vendored_deps.is_dir() {
+        build.arg("--system").arg(&vendored_deps);
+    }
+    build.args(&options).arg("--prefix").arg(&prefix);
     checked_status(&mut build)?;
+
     let licenses = prefix.join("share/licenses/libghostty-vt");
     fs::create_dir_all(&licenses)?;
-    fs::copy(source.join("LICENSE"), licenses.join("LICENSE"))?;
-    for dep in fs::read_dir(&deps)? {
-        let dep = dep?;
-        for entry in fs::read_dir(dep.path())? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type()?.is_file()
-                && (name.starts_with("LICENSE")
-                    || name.starts_with("COPYING")
-                    || name.starts_with("NOTICE"))
-            {
-                let destination = licenses.join(dep.file_name());
-                fs::create_dir_all(&destination)?;
-                fs::copy(entry.path(), destination.join(name))?;
+    if source.join("LICENSE").is_file() {
+        fs::copy(source.join("LICENSE"), licenses.join("LICENSE"))?;
+    }
+    if vendored_deps.is_dir() {
+        for dep in fs::read_dir(&vendored_deps)? {
+            let dep = dep?;
+            if !dep.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(dep.path())? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_file()
+                    && (name.starts_with("LICENSE")
+                        || name.starts_with("COPYING")
+                        || name.starts_with("NOTICE"))
+                {
+                    let destination = licenses.join(dep.file_name());
+                    fs::create_dir_all(&destination)?;
+                    fs::copy(entry.path(), destination.join(name))?;
+                }
             }
         }
     }
+
     let manifest = json!({
-        "schema": 1, "source": lock, "stock": stock,
-        "zig_version": String::from_utf8_lossy(&version.stdout).trim(),
+        "schema": 2,
+        "version": lib_version,
+        "url": url,
+        "sha256": sha256,
+        "zig_version": zig_version,
         "host": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         "options": options,
-        "host_target_zon": host_target,
         "files": crate::install::native_inventory(&prefix)?,
     });
     write_json(&prefix.join("ghostty-build.json"), &manifest)?;

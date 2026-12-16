@@ -25,7 +25,7 @@ def asset(ext):
 
 def smoke(binary, prefix, cwd):
     licenses = prefix / "share" / "licenses" / "nero"
-    for notice in ("LICENSE.txt", "luajit/COPYRIGHT", "libuv/LICENSE", "treesitter/LICENSE"):
+    for notice in ("LICENSE.txt", "luajit/COPYRIGHT", "libuv/LICENSE", "treesitter/LICENSE", "ghostty/LICENSE"):
         if not (licenses / notice).is_file():
             raise ValueError(f"missing packaged notice: {notice}")
     env = os.environ.copy()

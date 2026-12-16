@@ -124,7 +124,7 @@ use crate::spell::{compile_cap_prog, did_set_spell_option, init_spell_chartab, p
 use crate::spellsuggest::{spell_apply_sps, spell_check_sps};
 use crate::strings::{format_to_buf, format_to_buf_safelen, gettext, tr, vim_strsave_escaped};
 use crate::tag::free_tagfunc_option;
-use crate::terminal::on_scrollback_option_changed;
+use crate::terminal::{on_scrollback_option_changed, terminal_update_colors_all};
 use crate::ui::ui_call_option_set;
 use crate::undo::{buf_is_changed_fn, curbuf_is_changed_fn, u_compute_hash, u_read_undo, u_sync};
 use crate::window::{
@@ -3059,9 +3059,21 @@ pub fn did_set_scrollback<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
     let value = args.os_newval.as_integer().expect("integer Object");
 
     if let Some(term) = buf.terminal_opt()
-        && value < old_value
+        && (args.os_flags & OPT_GLOBAL) == 0
     {
-        on_scrollback_option_changed(term);
+        let old_limit = if old_value < 1 {
+            SB_MAX as usize
+        } else {
+            old_value as usize
+        };
+        let limit = if value < 1 {
+            SB_MAX as usize
+        } else {
+            value as usize
+        };
+        buf.b_p_scbk.set(limit as OptInt);
+        // Force a terminal refresh when the value decreases.
+        on_scrollback_option_changed(term, limit, limit < old_limit);
     }
     None
 }
@@ -3125,6 +3137,13 @@ pub fn did_set_swapfile<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
     } else {
         mf_close_file(&buf, true);
     }
+    None
+}
+
+/// Process the updated 'termguicolors' option value.
+pub fn did_set_termguicolors<'a>(_args: &mut Optset<'a>) -> Option<&'a CStr> {
+    // Terminal default colors use the Normal highlight's GUI colors only with 'termguicolors'.
+    terminal_update_colors_all();
     None
 }
 
@@ -4064,7 +4083,7 @@ pub(crate) const fn init_options() -> [Vimoption; 379] {
     Vimoption { fullname: c"tagstack", shortname: Some(c"tgst"), init_flags: 0, opt_type: ObjectType::ObjectTypeBoolean, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_var!(p_tgst), flags_var: None, scope_idx: [215, -1, -1, -1], immutable: false, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: None, opt_expand_cb: None, init_def_val: OptDefVal::Boolean(true) },
     Vimoption { fullname: c"termbidi", shortname: Some(c"tbidi"), init_flags: 0, opt_type: ObjectType::ObjectTypeBoolean, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_var!(p_tbidi), flags_var: None, scope_idx: [216, -1, -1, -1], immutable: false, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: None, opt_expand_cb: None, init_def_val: OptDefVal::Boolean(false) },
     Vimoption { fullname: c"termencoding", shortname: Some(c"tenc"), init_flags: 0, opt_type: ObjectType::ObjectTypeString, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_def_var!(317), flags_var: None, scope_idx: [217, -1, -1, -1], immutable: true, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: None, opt_expand_cb: None, init_def_val: cstr_def_val!(c"") },
-    Vimoption { fullname: c"termguicolors", shortname: Some(c"tgc"), init_flags: K_OPT_FLAG_UIOPTION, opt_type: ObjectType::ObjectTypeBoolean, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_var!(p_tgc), flags_var: None, scope_idx: [218, -1, -1, -1], immutable: false, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: None, opt_expand_cb: None, init_def_val: OptDefVal::Boolean(false) },
+    Vimoption { fullname: c"termguicolors", shortname: Some(c"tgc"), init_flags: K_OPT_FLAG_UIOPTION, opt_type: ObjectType::ObjectTypeBoolean, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_var!(p_tgc), flags_var: None, scope_idx: [218, -1, -1, -1], immutable: false, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: opt_cb!(did_set_termguicolors), opt_expand_cb: None, init_def_val: OptDefVal::Boolean(false) },
     Vimoption { fullname: c"termpastefilter", shortname: Some(c"tpf"), init_flags: K_OPT_FLAG_ONE_COMMA|K_OPT_FLAG_NO_DUP, opt_type: ObjectType::ObjectTypeString, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_var!(p_tpf), flags_var: opt_flags!(tpf_flags), scope_idx: [219, -1, -1, -1], immutable: false, values: &OPT_TPF_VALUES, schema: &[], opt_validate_cb: opt_cb!(crate::optionstr::validate_str_generic), opt_did_set_cb: opt_cb!(crate::optionstr::did_set_str_generic), opt_expand_cb: opt_cb!(crate::optionstr::expand_set_str_generic), init_def_val: cstr_def_val!(c"BS,ESC,DEL") },
     Vimoption { fullname: c"termsync", shortname: None, init_flags: K_OPT_FLAG_UIOPTION, opt_type: ObjectType::ObjectTypeBoolean, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_var!(p_termsync), flags_var: None, scope_idx: [220, -1, -1, -1], immutable: false, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: None, opt_expand_cb: None, init_def_val: OptDefVal::Boolean(true) },
     Vimoption { fullname: c"terse", shortname: None, init_flags: 0, opt_type: ObjectType::ObjectTypeBoolean, scope_flags: (1 << K_OPT_SCOPE_GLOBAL) as u8, var: opt_def_var!(321), flags_var: None, scope_idx: [221, -1, -1, -1], immutable: true, values: &[], schema: &[], opt_validate_cb: None, opt_did_set_cb: None, opt_expand_cb: None, init_def_val: OptDefVal::Boolean(false) },

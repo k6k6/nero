@@ -65,7 +65,7 @@ pub enum Event {
     TermStateChange(crate::msgpack_rpc::packer::ObjHandle),
     TermSyncFlush(crate::msgpack_rpc::packer::ObjHandle),
     TermClipboardSet {
-        mask: i32,
+        regname: u8,
         data: CString,
     },
     TInputDone,
@@ -186,8 +186,8 @@ impl Event {
                 crate::terminal::terminal_state_change_event(buf_handle);
             }
             Self::TermSyncFlush(buf_handle) => crate::terminal::on_sync_flush(buf_handle),
-            Self::TermClipboardSet { mask, data } => {
-                crate::terminal::term_clipboard_set(mask, data);
+            Self::TermClipboardSet { regname, data } => {
+                crate::terminal::term_clipboard_set(regname, data);
             }
             Self::TInputDone => crate::tui::input::tinput_done_event(),
             Self::UiRefresh => crate::ui::ui_refresh_event(),

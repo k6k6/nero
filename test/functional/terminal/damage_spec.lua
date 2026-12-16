@@ -41,14 +41,17 @@ describe('terminal partial screen updates', function()
     send('\027[?2026h')
     send('\027[2;1HS')
     send('\027[4;1HF')
-    -- Text remains held while the cursor can already follow the terminal.
-    screen:expect([[
-      first       |
-      second      |
-      third       |
-      f^ourth      |
-      fifth       |
-    ]])
+    -- Both text and cursor remain held until mode 2026 ends.
+    screen:expect({
+      grid = [[
+        first       |
+        second      |
+        third       |
+        fourth      |
+        fifth^       |
+      ]],
+      unchanged = true,
+    })
     send('\027[?2026l')
     expect_lines({ 'first', 'Second', 'third', 'Fourth', 'fifth' })
     send('\027[3;1HT')

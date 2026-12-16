@@ -23,6 +23,11 @@ runs:
       run: ./.github/scripts/install_deps.sh ${INSTALL_FLAGS}
       shell: bash
 
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: 0.17.1
+        use-cache: false # .deps is cached instead.
+
     - run: echo "CACHE_KEY=${GITHUB_JOB}" >> $GITHUB_ENV # zizmor: ignore[github-env]
       shell: bash
 

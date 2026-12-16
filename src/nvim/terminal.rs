@@ -1,20 +1,19 @@
-//! VT220/xterm-like terminal emulator (`src/nvim/terminal.c`).
+//! VT220/xterm-like terminal emulator (`src/nvim/terminal.c`), powered by libghostty-vt.
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::ffi::CString;
+use std::rc::Rc;
 
 mod view;
-
-use crate::option::{K_OPT_BUFTYPE, OPT_LOCAL, OptInt, SB_MAX, set_option_value};
-use crate::vterm::keyboard::VTERM_KEY_KP_0;
-use crate::vterm::state::VTERM_SELECTION_CLIPBOARD;
-use crate::vterm::state::VTERM_SELECTION_PRIMARY;
 
 use crate::api::private::helpers::{
     api_free_object, dict_get_value, dict_set_var, integer_obj, string_obj,
 };
 use crate::api::private::validate::{Array, Dict, KeyValuePair, NvimString, Object};
 use crate::api::tabpage::Buffer;
+use crate::api::ui::MAX_SCHAR_SIZE;
+use crate::arglist::ML_EMPTY;
 use crate::autocmd::{
     AUGROUP_ALL, EVENT_TERMCLOSE, EVENT_TERMENTER, EVENT_TERMLEAVE, EVENT_TERMOPEN,
     EVENT_TERMREQUEST, EVENT_TEXTCHANGEDT, apply_autocmds, apply_autocmds_group, block_autocmds,
@@ -27,19 +26,25 @@ use crate::channel::{
     channel_term_resume, channel_term_write,
 };
 use crate::charset::is_special;
+use crate::cmdexpand::{CTRL_N, MB_MAXBYTES};
 use crate::context::{
     CtxSwitch, ctx_restore, ctx_switch, handle_get_buffer, handle_get_buffer_opt,
     handle_get_window_opt, is_ctx_win,
 };
-use crate::cursor::{CursorPos, Linenr, coladvance};
+use crate::cursor::{Colnr, CursorPos, Linenr, coladvance};
 use crate::cursor_shape::{
     CursorShape, SHAPE_CURSOR, SHAPE_IDX_TERM, parse_shape_opt, shape_table_entry,
     shape_table_with_mut,
 };
+use crate::drawline::{HL_OVERLINE, HL_STRIKETHROUGH, K_OPT_CULOPT_FLAG_NUMBER};
 use crate::drawscreen::{
     UPD_NOT_VALID, UPD_SOME_VALID, UPD_VALID, redraw_buf_line_later, redraw_later,
     redraw_statuslines, setcursor, show_cursor_info_later, showmode, status_redraw_buf, unshowmode,
     update_screen,
+};
+use crate::eval::funcs::{
+    HL_BLINK, HL_BOLD, HL_CONCEALED, HL_DIM, HL_INVERSE, HL_ITALIC, HL_UNDERCURL, HL_UNDERDASHED,
+    HL_UNDERDOTTED, HL_UNDERDOUBLE, HL_UNDERLINE,
 };
 use crate::eval::typval::{
     tv_dict_add_nr, tv_dict_set_keys_readonly, tv_list_alloc, tv_list_append_bytes,
@@ -57,140 +62,59 @@ use crate::event::time::{
     time_watcher_stop,
 };
 use crate::ex_docmd::do_cmdline;
+use crate::ex_getln::{CTRL_BSL, CTRL_O, K_EVENT, K_LUA};
+use crate::extmark::K_EXTMARK_UNDO;
 use crate::globals::*;
-use crate::grid::schar_get_bytes;
-use crate::highlight::HlAttrs;
 use crate::highlight::{
-    HL_BG_INDEXED, HL_FG_INDEXED, hl_add_url, hl_combine_attr, hl_get_term_attr,
+    HL_BG_INDEXED, HL_FG_INDEXED, HlAttrs, hl_add_url, hl_combine_attr, hl_get_term_attr,
+    syn_attr2entry,
 };
-use crate::highlight_group::name_to_color;
+use crate::highlight_group::{name_to_color, syn_id2attr};
 use crate::input::{K_PASTE_START, map_execute_lua, merge_modifiers, paste_repeat, requeue_key};
 use crate::input_cmdatom::{Cmdarg, atom_term_enter};
 use crate::keycodes::{
-    ESC, K_BS, K_COMMAND, K_DEL, K_DOWN, K_END, K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7, K_F8,
-    K_F9, K_F10, K_F11, K_F12, K_F13, K_F14, K_F15, K_F16, K_F17, K_F18, K_F19, K_F20, K_F21,
-    K_F22, K_F23, K_F24, K_F25, K_F26, K_F27, K_F28, K_F29, K_F30, K_F31, K_F32, K_F33, K_F34,
-    K_F35, K_F36, K_F37, K_F38, K_F39, K_F40, K_F41, K_F42, K_F43, K_F44, K_F45, K_F46, K_F47,
-    K_F48, K_F49, K_F50, K_F51, K_F52, K_F53, K_F54, K_F55, K_F56, K_F57, K_F58, K_F59, K_F60,
-    K_F61, K_F62, K_F63, K_HOME, K_IGNORE, K_INS, K_K0, K_K1, K_K2, K_K3, K_K4, K_K5, K_K6, K_K7,
-    K_K8, K_K9, K_KDEL, K_KDIVIDE, K_KDOWN, K_KEND, K_KENTER, K_KHOME, K_KINS, K_KLEFT, K_KMINUS,
-    K_KMULTIPLY, K_KORIGIN, K_KPAGEDOWN, K_KPAGEUP, K_KPLUS, K_KPOINT, K_KRIGHT, K_KUP, K_LEFT,
-    K_LEFTDRAG, K_LEFTMOUSE, K_LEFTRELEASE, K_MIDDLEDRAG, K_MIDDLEMOUSE, K_MIDDLERELEASE,
-    K_MOUSEDOWN, K_MOUSELEFT, K_MOUSEMOVE, K_MOUSERIGHT, K_MOUSEUP, K_NOP, K_PAGEDOWN, K_PAGEUP,
-    K_RIGHT, K_RIGHTDRAG, K_RIGHTMOUSE, K_RIGHTRELEASE, K_TAB, K_UP, K_X1DRAG, K_X1MOUSE,
-    K_X1RELEASE, K_X2DRAG, K_X2MOUSE, K_X2RELEASE, K_ZERO, MOD_MASK_ALT, MOD_MASK_CTRL,
-    MOD_MASK_SHIFT, TAB, unsimplify_key,
+    DEL, ESC, K_BS, K_COMMAND, K_DEL, K_DOWN, K_END, K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7,
+    K_F8, K_F9, K_F10, K_F11, K_F12, K_F13, K_F14, K_F15, K_F16, K_F17, K_F18, K_F19, K_F20, K_F21,
+    K_F22, K_F23, K_F24, K_F25, K_HOME, K_IGNORE, K_INS, K_K0, K_K1, K_K2, K_K3, K_K4, K_K5, K_K6,
+    K_K7, K_K8, K_K9, K_KCOMMA, K_KDEL, K_KDIVIDE, K_KDOWN, K_KEND, K_KENTER, K_KEQUAL, K_KHOME,
+    K_KINS, K_KLEFT, K_KMINUS, K_KMULTIPLY, K_KORIGIN, K_KPAGEDOWN, K_KPAGEUP, K_KPLUS, K_KPOINT,
+    K_KRIGHT, K_KUP, K_LEFT, K_LEFTDRAG, K_LEFTMOUSE, K_LEFTRELEASE, K_MIDDLEDRAG, K_MIDDLEMOUSE,
+    K_MIDDLERELEASE, K_MOUSEDOWN, K_MOUSELEFT, K_MOUSEMOVE, K_MOUSERIGHT, K_MOUSEUP, K_NOP,
+    K_PAGEDOWN, K_PAGEUP, K_RIGHT, K_RIGHTDRAG, K_RIGHTMOUSE, K_RIGHTRELEASE, K_TAB, K_UP,
+    K_X1DRAG, K_X1MOUSE, K_X1RELEASE, K_X2DRAG, K_X2MOUSE, K_X2RELEASE, K_ZERO, MOD_MASK_ALT,
+    MOD_MASK_CMD, MOD_MASK_CTRL, MOD_MASK_SHIFT, TAB, unsimplify_key,
 };
 use crate::mark::{K_MARK_ADJUST_TERM, mark_adjust_buf};
-use crate::mbyte::{mb_check_adjust_col, utf_slice2char, utf_slice2len};
+use crate::mbyte::{
+    mb_check_adjust_col, utf_char2bytes, utf_cluster_info_len, utf_cp_bounds,
+    utf_slice2_str_char_info_no_nul, utf_slice2char, utf_slice2len,
+};
 use crate::memline::{ml_append_buf, ml_delete_buf, ml_replace_buf};
 use crate::mouse::{
-    MSCR_DOWN, MSCR_LEFT, MSCR_RIGHT, MSCR_UP, do_mousescroll, mouse_find_win_inner,
+    MSCR_DOWN, MSCR_LEFT, MSCR_RIGHT, MSCR_UP, do_mousescroll, mouse_find_win_inner, vcol2col,
 };
 use crate::r#move::{curs_columns, set_topline, validate_cursor, win_col_off};
 use crate::msgpack_rpc::packer::ObjHandle;
+use crate::option::{K_OPT_BUFTYPE, OPT_LOCAL, OptInt, SB_MAX, set_option_value};
 use crate::option_vars::*;
-
+use crate::os::ghostty_vt::{
+    self, Color, GhosttyTerminal, GridRef, Point, PointCoordinate, RawCell, RenderRowCells, Rgb,
+    Style, TrackedGridRef, WriteStop, abi,
+};
+use crate::plines::getvcol;
+use crate::search::FORWARD;
 use crate::state::{
     EditorState, MODE_TERMINAL, SaveVEvent, may_trigger_modechanged, state_enter,
     state_handle_k_event,
 };
 use crate::strings::format_to_buf;
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::vterm_input_write;
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::{VTerm, vterm_mouse_button, vterm_mouse_move};
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::{
-    VTermStateFull, vterm_keyboard_end_paste, vterm_keyboard_key, vterm_keyboard_start_paste,
-    vterm_keyboard_unichar,
-};
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::{
-    vterm_get_size, vterm_new, vterm_output_set_callback, vterm_set_size, vterm_set_utf8,
-};
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::{
-    vterm_obtain_screen, vterm_screen_enable_altscreen, vterm_screen_enable_reflow,
-    vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_reset,
-    vterm_screen_set_callbacks, vterm_screen_set_damage_merge,
-    vterm_screen_set_unrecognised_fallbacks,
-};
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::{
-    vterm_obtain_state, vterm_state_focus_in, vterm_state_focus_out,
-    vterm_state_set_selection_callbacks, vterm_state_set_termprop,
-};
-#[cfg(feature = "ghostty-vt")]
-use crate::terminal_ghostty::{vterm_state_convert_color_to_rgb, vterm_state_set_palette_color};
 use crate::ui::{
     ui_busy_start, ui_busy_stop, ui_cursor_shape, ui_flush, ui_mode_info_set, vim_beep,
 };
-use crate::vterm::keyboard::{
-    VTERM_KEY_BACKSPACE, VTERM_KEY_ENTER, VTERM_KEY_FUNCTION_0, VTERM_KEY_NONE, VTERM_KEY_TAB,
-    VTERM_MOD_ALT, VTERM_MOD_CTRL, VTERM_MOD_NONE, VTERM_MOD_SHIFT, VTermColor, VTermKey,
-    VTermModifier,
-};
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::keyboard::{
-    VTermStateFull, vterm_keyboard_end_paste, vterm_keyboard_key, vterm_keyboard_start_paste,
-    vterm_keyboard_unichar,
-};
-use crate::vterm::mouse::VTermPos;
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::mouse::{VTerm, vterm_mouse_button, vterm_mouse_move};
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::parser::vterm_input_write;
-use crate::vterm::parser::{VTERM_TERMINATOR_BEL, VTermStringFragment, VTermTerminator};
-use crate::vterm::pen::{
-    VTERM_COLOR_DEFAULT_BG, VTERM_COLOR_DEFAULT_FG, VTERM_COLOR_INDEXED, VTERM_UNDERLINE_CURLY,
-    VTERM_UNDERLINE_DOUBLE, VTERM_UNDERLINE_SINGLE, VTermProp, VTermRect, VTermValue,
-};
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::pen::{vterm_state_convert_color_to_rgb, vterm_state_set_palette_color};
-use crate::vterm::screen::{
-    VTERM_DAMAGE_SCROLL, VTERM_PROP_ALTSCREEN, VTermScreenCallbacks, VTermScreenCell,
-    VTermScreenCellAttrs,
-};
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::screen::{
-    vterm_obtain_screen, vterm_screen_enable_altscreen, vterm_screen_enable_reflow,
-    vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_reset,
-    vterm_screen_set_callbacks, vterm_screen_set_damage_merge,
-    vterm_screen_set_unrecognised_fallbacks,
-};
-use crate::vterm::state::{
-    VTERM_PROP_CURSORBLINK, VTERM_PROP_CURSORSHAPE, VTERM_PROP_CURSORSHAPE_BAR_LEFT,
-    VTERM_PROP_CURSORSHAPE_BLOCK, VTERM_PROP_CURSORSHAPE_UNDERLINE, VTERM_PROP_CURSORVISIBLE,
-    VTERM_PROP_MOUSE, VTERM_PROP_SYNCOUTPUT, VTERM_PROP_THEMEUPDATES, VTERM_PROP_TITLE,
-    VTermSelectionCallbacks, VTermSelectionMask, VTermStateFallbacks,
-};
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::state::{
-    vterm_obtain_state, vterm_state_focus_in, vterm_state_focus_out,
-    vterm_state_set_selection_callbacks, vterm_state_set_termprop,
-};
-#[cfg(not(feature = "ghostty-vt"))]
-use crate::vterm::vterm::{
-    vterm_get_size, vterm_new, vterm_output_set_callback, vterm_set_size, vterm_set_utf8,
-};
 use crate::window::{Winopt, may_trigger_win_scrolled_resized, win_valid};
-use std::ffi::CStr;
-
-use crate::arglist::ML_EMPTY;
-use crate::cmdexpand::CTRL_N;
-use crate::drawline::{HL_OVERLINE, HL_STRIKETHROUGH, K_OPT_CULOPT_FLAG_NUMBER};
-use crate::eval::funcs::{
-    HL_BLINK, HL_BOLD, HL_CONCEALED, HL_DIM, HL_INVERSE, HL_ITALIC, HL_UNDERCURL, HL_UNDERDOUBLE,
-    HL_UNDERLINE,
-};
-use crate::ex_getln::{CTRL_BSL, CTRL_O, K_EVENT, K_LUA};
-use crate::extmark::K_EXTMARK_UNDO;
-use crate::search::FORWARD;
 
 const REFRESH_DELAY: u64 = 10;
 const TEXTBUF_SIZE: usize = 0x1fff;
-const SELECTIONBUF_SIZE: usize = 0x0400;
 
 const K_OPT_BO_FLAG_TERM: u32 = 0x40000;
 
@@ -201,35 +125,6 @@ const K_OPT_TPF_FLAG_ESC: u32 = 0x08;
 const K_OPT_TPF_FLAG_DEL: u32 = 0x10;
 const K_OPT_TPF_FLAG_C0: u32 = 0x20;
 const K_OPT_TPF_FLAG_C1: u32 = 0x40;
-
-const VTERM_UNDERLINE_OFF: u32 = 0;
-
-const VTERM_KEY_ESCAPE: VTermKey = 4;
-const VTERM_KEY_UP: VTermKey = 5;
-const VTERM_KEY_DOWN: VTermKey = 6;
-const VTERM_KEY_LEFT: VTermKey = 7;
-const VTERM_KEY_RIGHT: VTermKey = 8;
-const VTERM_KEY_INS: VTermKey = 9;
-const VTERM_KEY_DEL: VTermKey = 10;
-const VTERM_KEY_HOME: VTermKey = 11;
-const VTERM_KEY_END: VTermKey = 12;
-const VTERM_KEY_PAGEUP: VTermKey = 13;
-const VTERM_KEY_PAGEDOWN: VTermKey = 14;
-const VTERM_KEY_KP_1: VTermKey = 513;
-const VTERM_KEY_KP_2: VTermKey = 514;
-const VTERM_KEY_KP_3: VTermKey = 515;
-const VTERM_KEY_KP_4: VTermKey = 516;
-const VTERM_KEY_KP_5: VTermKey = 517;
-const VTERM_KEY_KP_6: VTermKey = 518;
-const VTERM_KEY_KP_7: VTermKey = 519;
-const VTERM_KEY_KP_8: VTermKey = 520;
-const VTERM_KEY_KP_9: VTermKey = 521;
-const VTERM_KEY_KP_MULT: VTermKey = 522;
-const VTERM_KEY_KP_PLUS: VTermKey = 523;
-const VTERM_KEY_KP_MINUS: VTermKey = 525;
-const VTERM_KEY_KP_PERIOD: VTermKey = 526;
-const VTERM_KEY_KP_DIVIDE: VTermKey = 527;
-const VTERM_KEY_KP_ENTER: VTermKey = 528;
 
 const CTRL_AT: i32 = 0;
 const CTRL_M: i32 = 13;
@@ -258,6 +153,33 @@ impl TermId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TermRequestTerminator {
+    Bel,
+    St,
+}
+
+#[derive(Clone, Copy)]
+struct TerminalColorAttrs {
+    /// Palette index + 1, or 0 if the color isn't indexed.
+    idx: i16,
+    /// RGB value, or -1 for the default color.
+    rgb: i32,
+}
+
+/// The Ghostty cells at the start of a window's top line and under its cursor.
+struct TerminalViewAnchor {
+    win: ObjHandle,
+    topline: TrackedGridRef,
+    cursor: TrackedGridRef,
+}
+
+struct ScrollbackAnchor {
+    ref_: TrackedGridRef,
+    /// Screen row when the anchor was set.
+    row: usize,
+}
+
 struct TerminalState {
     term: TermId,
     save_rd: i32,
@@ -267,7 +189,7 @@ struct TerminalState {
     cursor_visible: bool,
     save_curwin_handle: ObjHandle,
     save_w_p_cul: bool,
-    save_w_p_culopt: Option<std::ffi::CString>,
+    save_w_p_culopt: Option<CString>,
     save_w_p_culopt_flags: u8,
     save_w_p_cuc: bool,
     save_w_p_so: OptInt,
@@ -310,11 +232,11 @@ impl Default for TerminalState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
 struct TermCursor {
     row: i32,
     col: i32,
-    shape: i32,
+    shape: u32,
     visible: bool,
     blink: bool,
 }
@@ -324,7 +246,7 @@ impl TermCursor {
         Self {
             row: 0,
             col: 0,
-            shape: 0,
+            shape: abi::CURSOR_STYLE_BLOCK,
             visible: false,
             blink: false,
         }
@@ -333,8 +255,10 @@ impl TermCursor {
 
 struct TermPending {
     resize: bool,
+    width: u16,
+    height: u16,
     cursor: bool,
-    send: Option<std::rc::Rc<std::cell::RefCell<Vec<u8>>>>,
+    send: Option<Rc<RefCell<Vec<u8>>>>,
     events: MultiQueue,
 }
 
@@ -342,6 +266,8 @@ impl TermPending {
     const fn new() -> Self {
         Self {
             resize: false,
+            width: 0,
+            height: 0,
             cursor: false,
             send: None,
             events: MultiQueue::NULL,
@@ -349,50 +275,38 @@ impl TermPending {
     }
 }
 
-impl Default for TermPending {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub struct Terminal {
     opts: TerminalOptions,
-    textbuf: [u8; TEXTBUF_SIZE],
-    // Newest rows are at the front; evict and reuse the oldest row at the back.
-    sb_buffer: VecDeque<Vec<VTermScreenCell>>,
-    sb_allocated: bool,
-    sb_size: usize,
-    sb_pending: i32,
-    sb_deleted: usize,
-    old_sb_deleted: usize,
-    old_height: i32,
-    title: Vec<u8>,
+    width: i32,
+    height: i32,
+    /// Held buttons, with bit N set for `abi::MOUSE_BUTTON_*` N.
+    mouse_buttons: u32,
+    /// First active row and cursor row at the previous refresh.
+    scrollback_anchors: [ScrollbackAnchor; 2],
+    /// Ghostty history rows mirrored in the nvim buffer.
+    scrollback_rows: usize,
     buf_handle: ObjHandle,
     in_altscreen: bool,
     suspended: bool,
     closed: bool,
     destroy: bool,
-    forward_mouse: bool,
     invalid_start: i32,
     invalid_end: i32,
     cursor: TermCursor,
     pending: TermPending,
     streamed_paste: bool,
-    theme_updates: bool,
     synchronized_output: bool,
     sync_flush_pending: bool,
-    sync_scrollback_cleared: bool,
+    sync_scrollback_redraw: bool,
     color_set: [bool; 16],
-    selection: Vec<u8>,
     termrequest_buffer: Vec<u8>,
-    termrequest_terminator: VTermTerminator,
-    pending_uri_attr: Option<i32>,
+    termrequest_active: bool,
     refcount: usize,
 }
 
 impl Terminal {
     #[inline]
-    fn channel_mut(&self) -> std::rc::Rc<crate::channel::Channel> {
+    fn channel(&self) -> Rc<crate::channel::Channel> {
         crate::msgpack_rpc::channel::find_channel_opt(self.opts.chan_id).unwrap()
     }
 
@@ -413,22 +327,11 @@ impl Drop for Terminal {
 
 thread_local! {
     static REFRESH_TIMER: TimeWatcher = TimeWatcher::new();
-    static REFRESH_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INVALIDATED_TERMINALS: std::cell::RefCell<Vec<TermId>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static TERMINALS: std::cell::RefCell<Vec<Option<Terminal>>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static VTERMS: std::cell::RefCell<Vec<Option<VTerm>>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static FREE_TERM_IDS: std::cell::RefCell<Vec<usize>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static PENDING_TERM_OUTPUT: std::cell::RefCell< std::collections::VecDeque<(TermId, Vec<u8>)>> = const {
-        std::cell::RefCell::new(std::collections::VecDeque::new())
-    };
+    static REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
+    static INVALIDATED_TERMINALS: RefCell<Vec<TermId>> = const { RefCell::new(Vec::new()) };
+    static TERMINALS: RefCell<Vec<Option<Terminal>>> = const { RefCell::new(Vec::new()) };
+    static GHOSTTYS: RefCell<Vec<Option<GhosttyTerminal>>> = const { RefCell::new(Vec::new()) };
+    static FREE_TERM_IDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -442,60 +345,14 @@ fn with_term_mut<R>(id: TermId, f: impl FnOnce(&mut Terminal) -> R) -> R {
 }
 
 #[inline]
-fn with_vterm<R>(id: TermId, f: impl FnOnce(&VTerm) -> R) -> R {
-    VTERMS.with(|cell| f(cell.borrow()[(id.0 - 1) as usize].as_ref().unwrap()))
+fn with_ghostty<R>(id: TermId, f: impl FnOnce(&GhosttyTerminal) -> R) -> R {
+    GHOSTTYS.with(|cell| f(cell.borrow()[(id.0 - 1) as usize].as_ref().unwrap()))
 }
 
 #[inline]
-fn with_vterm_mut<R>(id: TermId, f: impl FnOnce(&mut VTerm) -> R) -> R {
-    let rv = VTERMS.with(|cell| f(cell.borrow_mut()[(id.0 - 1) as usize].as_mut().unwrap()));
-    while let Some((tid, bytes)) = PENDING_TERM_OUTPUT.with(|q| q.borrow_mut().pop_front()) {
-        let chan = with_term(tid, |term| {
-            if term.closed {
-                None
-            } else {
-                Some(term.channel_mut())
-            }
-        });
-        if let Some(chan) = chan {
-            channel_term_write(&bytes, &chan);
-        }
-    }
-    rv
+fn with_ghostty_mut<R>(id: TermId, f: impl FnOnce(&mut GhosttyTerminal) -> R) -> R {
+    GHOSTTYS.with(|cell| f(cell.borrow_mut()[(id.0 - 1) as usize].as_mut().unwrap()))
 }
-
-#[inline]
-pub(crate) fn take_pending_uri_attr(id: TermId) -> Option<i32> {
-    with_term_mut(id, |t| t.pending_uri_attr.take())
-}
-
-static VTERM_SCREEN_CALLBACKS: VTermScreenCallbacks = VTermScreenCallbacks {
-    damage: Some(term_damage),
-    moverect: Some(term_moverect),
-    movecursor: Some(term_movecursor),
-    settermprop: Some(term_settermprop),
-    bell: Some(term_bell),
-    resize: None,
-    theme: Some(term_theme),
-    sb_pushline: Some(term_sb_push),
-    sb_popline: Some(term_sb_pop),
-    sb_clear: Some(term_sb_clear),
-};
-
-static VTERM_SELECTION_CALLBACKS: VTermSelectionCallbacks = VTermSelectionCallbacks {
-    set: Some(term_selection_set),
-    query: None,
-};
-
-static VTERM_FALLBACKS: VTermStateFallbacks = VTermStateFallbacks {
-    control: None,
-    csi: None,
-    osc: Some(on_osc),
-    dcs: Some(on_dcs),
-    apc: Some(on_apc),
-    pm: None,
-    sos: None,
-};
 
 #[inline]
 fn invalidate_terminal_add(term_id: TermId) {
@@ -505,11 +362,6 @@ fn invalidate_terminal_add(term_id: TermId) {
             list.push(term_id);
         }
     });
-}
-
-#[inline]
-const fn vterm_key_function(n: i32) -> VTermKey {
-    VTERM_KEY_FUNCTION_0 + n
 }
 
 #[inline]
@@ -527,14 +379,17 @@ const fn cstr_slice_as_string(bytes: &'static [u8]) -> NvimString {
     NvimString::from_static_bytes_len(bytes, bytes.len() - 1)
 }
 
+fn color_scheme_is_dark() -> bool {
+    opt_vars().p_bg.first_byte() == b'd'
+}
+
 pub struct TermRequestEvent {
-    pub buf_handle: ObjHandle,
-    pub sequence: Vec<u8>,
-    pub pending_send: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
-    pub row: i32,
-    pub col: i32,
-    pub sb_deleted: usize,
-    pub terminator: VTermTerminator,
+    buf_handle: ObjHandle,
+    sequence: Vec<u8>,
+    pending_send: Rc<RefCell<Vec<u8>>>,
+    cursor_ref: TrackedGridRef,
+    altscreen: bool,
+    terminator: TermRequestTerminator,
 }
 
 pub fn emit_termrequest(req: Box<TermRequestEvent>) {
@@ -548,28 +403,41 @@ pub fn emit_termrequest(req: Box<TermRequestEvent>) {
         return;
     }
 
-    let (sb_pending, cur_sb_deleted) = with_term(term_id, |t| (t.sb_pending, t.sb_deleted));
-    if sb_pending > 0 {
-        let events = with_term(term_id, |t| t.pending_events());
-        multiqueue_put_event(events, Event::TermRequest(req));
+    refresh_terminal(term_id);
+
+    // Re-check buffer/terminal after refresh in case a callback closed it.
+    let Some(buf) = handle_get_buffer_opt(buf_handle) else {
+        return;
+    };
+    let term_id = buf.terminal.get();
+    if term_id.is_null() {
         return;
     }
 
-    let row = req.row;
-    let col = req.col;
-    let sb_deleted = req.sb_deleted;
-    let terminator = req.terminator;
+    let (in_altscreen, scrollback_rows) =
+        with_term(term_id, |t| (t.in_altscreen, t.scrollback_rows));
+    let mut row: i64 = 0;
+    let mut pos = PointCoordinate::default();
+    if req.altscreen == in_altscreen
+        && let Ok(Some(coord)) = req.cursor_ref.point(abi::POINT_TAG_SCREEN)
+    {
+        pos = coord;
+        row = i64::from(pos.y)
+            + 1
+            + if req.altscreen {
+                scrollback_rows as i64
+            } else {
+                0
+            };
+    }
 
     set_vim_var_bytes(VV_TERMREQUEST, &req.sequence);
 
-    let mut cursor_items = [
-        integer_obj(i64::from(row) - (cur_sb_deleted.wrapping_sub(sb_deleted) as i64)),
-        integer_obj(i64::from(col)),
-    ];
+    let mut cursor_items = [integer_obj(row), integer_obj(i64::from(pos.x))];
     let cursor = Array::from_slice(&mut cursor_items[..2]);
 
     let termrequest = NvimString::from_bytes(&req.sequence);
-    let term_obj = if terminator == VTERM_TERMINATOR_BEL {
+    let term_obj = if req.terminator == TermRequestTerminator::Bel {
         string_obj(cstr_slice_as_string(b"\x07\0"))
     } else {
         string_obj(cstr_slice_as_string(b"\x1b\\\0"))
@@ -615,7 +483,7 @@ pub fn emit_termrequest(req: Box<TermRequestEvent>) {
         }
     }
     if let Some(ref cur_send) = term_pending_send
-        && !std::rc::Rc::ptr_eq(cur_send, &pending_send)
+        && !Rc::ptr_eq(cur_send, &pending_send)
     {
         with_term_mut(term_id, |t| t.pending.send = term_pending_send);
     }
@@ -623,7 +491,7 @@ pub fn emit_termrequest(req: Box<TermRequestEvent>) {
     let should_close = with_term_mut(term_id, |t| {
         if t.buf_handle == 0 && t.refcount == 0 {
             t.destroy = true;
-            Some(t.channel_mut())
+            Some(t.channel())
         } else {
             None
         }
@@ -633,123 +501,87 @@ pub fn emit_termrequest(req: Box<TermRequestEvent>) {
     }
 }
 
-fn schedule_termrequest(term: &mut Terminal) {
-    let pending_send = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    term.pending.send = Some(pending_send.clone());
-
-    let line = row_to_linenr(term, term.cursor.row);
-    let req = Box::new(TermRequestEvent {
-        buf_handle: term.buf_handle,
-        sequence: term.termrequest_buffer.clone(),
-        pending_send,
-        row: line,
-        col: term.cursor.col,
-        sb_deleted: term.sb_deleted,
-        terminator: term.termrequest_terminator,
+fn schedule_termrequest(term_id: TermId, terminator: TermRequestTerminator) {
+    let pending_send = Rc::new(RefCell::new(Vec::new()));
+    let (buf_handle, sequence) = with_term_mut(term_id, |term| {
+        term.pending.send = Some(pending_send.clone());
+        (term.buf_handle, term.termrequest_buffer.clone())
     });
 
+    let (cursor_ref, altscreen) = with_ghostty(term_id, |gt| {
+        let (row, col) = gt.cursor_pos().expect("cursor_pos");
+        let point = Point::active(col, u32::from(row));
+        let cursor_ref = gt
+            .track_point(point)
+            .expect("track_point")
+            .expect("active cursor track_point");
+        let altscreen = gt.in_altscreen().expect("in_altscreen");
+        (cursor_ref, altscreen)
+    });
+
+    let req = Box::new(TermRequestEvent {
+        buf_handle,
+        sequence,
+        pending_send,
+        cursor_ref,
+        altscreen,
+        terminator,
+    });
     multiqueue_put_event(main_loop_events(), Event::TermRequest(req));
 }
 
-fn parse_osc8(str_: &[u8]) -> Option<i32> {
-    let str_len = str_.iter().position(|&b| b == 0).unwrap_or(str_.len());
-    let slice = &str_[..str_len];
-    let semi_idx = slice.iter().position(|&b| b == b';')?;
-
-    let url_start = semi_idx + 1;
-    if url_start >= slice.len() {
-        return Some(0);
+fn termrequest_append(term: &mut Terminal, data: &[u8]) {
+    if term.termrequest_active && !data.is_empty() {
+        term.termrequest_buffer.extend_from_slice(data);
     }
-
-    let url_cstr = CStr::from_bytes_until_nul(&str_[url_start..]).ok()?;
-    Some(hl_add_url(0, url_cstr))
 }
 
-fn on_osc(command: i32, frag: VTermStringFragment, term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
+fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
+    let finished_terminator = with_term_mut(term_id, |term| {
+        if (stop.reached & abi::TERMREQUEST_END) != 0 && term.termrequest_active {
+            // The byte that ended the string isn't part of it.
+            let payload_len = stop.consumed.saturating_sub(1).min(data.len());
+            termrequest_append(term, &data[..payload_len]);
+            term.termrequest_active = false;
+            if stop.end != abi::STRING_END_CANCELLED
+                && stop.end != abi::STRING_END_ABORTED
+                && has_event(EVENT_TERMREQUEST)
+            {
+                return Some(if stop.end == abi::STRING_END_BEL {
+                    TermRequestTerminator::Bel
+                } else {
+                    TermRequestTerminator::St
+                });
+            }
+        }
+        None
+    });
 
-    if command != 8 && !has_event(EVENT_TERMREQUEST) {
-        return 1;
+    if let Some(terminator) = finished_terminator {
+        schedule_termrequest(term_id, terminator);
     }
 
-    with_term_mut(term_id, |term| {
-        if frag.initial() {
+    // An 8-bit introducer can end one string and start another, so check for a start too.
+    let introducer = if (stop.reached & abi::BOUNDARY_OSC_START) != 0 {
+        b']'
+    } else if (stop.reached & abi::BOUNDARY_DCS_START) != 0 {
+        b'P'
+    } else if (stop.reached & abi::BOUNDARY_APC_START) != 0
+        && (stop.byte == b'_' || stop.byte == 0x9f)
+    {
+        // SOS and PM strings also reach this boundary, but aren't requests.
+        b'_'
+    } else {
+        0
+    };
+    if introducer != 0 {
+        with_term_mut(term_id, |term| {
+            term.termrequest_active = true;
             term.termrequest_buffer.clear();
-            let mut prefix = [0u8; 32];
-            let n = format_to_buf!(&mut prefix[..], c"\x1b]%d;", command);
-            if n > 0 {
-                term.termrequest_buffer
-                    .extend_from_slice(&prefix[..n as usize]);
-            }
-        }
-        if !frag.is_empty() {
-            term.termrequest_buffer.extend_from_slice(frag.as_bytes());
-        }
-        if frag.final_() {
-            term.termrequest_terminator = frag.terminator;
-            if has_event(EVENT_TERMREQUEST) {
-                schedule_termrequest(term);
-            }
-            if command == 8 {
-                term.termrequest_buffer.push(0);
-                let off = b"\x1b]8;".len();
-                if let Some(osc_tail) = term.termrequest_buffer.get(off..)
-                    && let Some(attr) = parse_osc8(osc_tail)
-                {
-                    term.pending_uri_attr = Some(attr);
-                }
-            }
-        }
-    });
-    1
-}
-
-fn on_dcs(command: &[u8], frag: VTermStringFragment, term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    if !has_event(EVENT_TERMREQUEST) {
-        return 1;
+            term.termrequest_buffer.push(ESC as u8);
+            term.termrequest_buffer.push(introducer);
+        });
     }
-
-    with_term_mut(term_id, |term| {
-        if frag.initial() {
-            term.termrequest_buffer.clear();
-            term.termrequest_buffer.extend_from_slice(b"\x1bP");
-            if !command.is_empty() {
-                term.termrequest_buffer.extend_from_slice(command);
-            }
-        }
-        if !frag.is_empty() {
-            term.termrequest_buffer.extend_from_slice(frag.as_bytes());
-        }
-        if frag.final_() {
-            term.termrequest_terminator = frag.terminator;
-            schedule_termrequest(term);
-        }
-    });
-    1
-}
-
-fn on_apc(frag: VTermStringFragment, term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-
-    if !has_event(EVENT_TERMREQUEST) {
-        return 1;
-    }
-
-    with_term_mut(term_id, |term| {
-        if frag.initial() {
-            term.termrequest_buffer.clear();
-            term.termrequest_buffer.extend_from_slice(b"\x1b_");
-        }
-        if !frag.is_empty() {
-            term.termrequest_buffer.extend_from_slice(frag.as_bytes());
-        }
-        if frag.final_() {
-            term.termrequest_terminator = frag.terminator;
-            schedule_termrequest(term);
-        }
-    });
-    1
 }
 
 pub fn terminal_init() {
@@ -776,53 +608,56 @@ pub fn terminal_teardown() {
     INVALIDATED_TERMINALS.with(|cell| cell.borrow_mut().clear());
 }
 
-fn term_output_callback(s: &[u8], term_id: Option<&mut TermId>) {
-    let tid = *term_id.unwrap();
-    let handled_pending = with_term(tid, |term| {
-        if term.closed {
-            return true;
-        }
-        if let Some(ref send_buf) = term.pending.send {
-            if !s.is_empty() {
-                send_buf.borrow_mut().extend_from_slice(s);
-            }
-            return true;
-        }
-        false
-    });
-    if handled_pending {
-        return;
-    }
-    let is_vterm_borrowed = VTERMS.with(|cell| cell.try_borrow_mut().is_err());
-    if is_vterm_borrowed {
-        PENDING_TERM_OUTPUT.with(|q| q.borrow_mut().push_back((tid, s.to_vec())));
-    } else {
-        terminal_send(tid, s);
+fn default_cursor_style() -> u32 {
+    match shape_table_entry(SHAPE_IDX_TERM).shape {
+        CursorShape::ShapeBlock => abi::CURSOR_STYLE_BLOCK,
+        CursorShape::ShapeHor => abi::CURSOR_STYLE_UNDERLINE,
+        CursorShape::ShapeVer => abi::CURSOR_STYLE_BAR,
     }
 }
 
-fn term_may_alloc_scrollback(term: &mut Terminal, buf: Option<&FileBuf>) -> bool {
-    if term.sb_allocated {
-        return true;
-    }
-    let found_buf;
-    let Some(buf) = (match buf {
-        Some(b) => Some(b),
-        None => {
-            found_buf = handle_get_buffer_opt(term.buf_handle);
-            found_buf.as_deref()
-        }
-    }) else {
-        return false;
-    };
+/// Sets the cursor Ghostty falls back to when the child resets it (DECSCUSR 0) from 'guicursor'.
+fn update_default_cursor(term_id: TermId) {
+    let style = default_cursor_style();
+    let entry = shape_table_entry(SHAPE_IDX_TERM);
+    let blink = entry.blinkon != 0 && entry.blinkoff != 0;
+    with_ghostty_mut(term_id, |gt| {
+        gt.set_default_cursor(style, blink)
+            .expect("set_default_cursor");
+    });
+}
 
-    if buf.b_p_scbk.get() < 1 {
-        buf.b_p_scbk.set(SB_MAX);
+/// Applies a 'guicursor' change to all terminals.
+pub fn terminal_update_default_cursor_all() {
+    for buf in for_all_buffers_ptr() {
+        if let Some(term_id) = buf.terminal.get().opt() {
+            update_default_cursor(term_id);
+            with_term_mut(term_id, |term| invalidate_terminal(term_id, term, -1, -1));
+        }
     }
-    term.sb_size = buf.b_p_scbk.get() as usize;
-    term.sb_buffer.reserve(term.sb_size);
-    term.sb_allocated = true;
-    true
+}
+
+fn get_history_rows(term_id: TermId) -> usize {
+    with_ghostty(term_id, |gt| gt.scrollback_rows().expect("scrollback_rows"))
+}
+
+/// Returns the held button to report in motion events, or `MOUSE_BUTTON_UNKNOWN` if none is.
+fn held_mouse_button(term: &Terminal) -> u32 {
+    const BUTTONS: [u32; 7] = [
+        abi::MOUSE_BUTTON_LEFT,
+        abi::MOUSE_BUTTON_MIDDLE,
+        abi::MOUSE_BUTTON_RIGHT,
+        abi::MOUSE_BUTTON_EIGHT,
+        abi::MOUSE_BUTTON_NINE,
+        abi::MOUSE_BUTTON_TEN,
+        abi::MOUSE_BUTTON_ELEVEN,
+    ];
+    for button in BUTTONS {
+        if (term.mouse_buttons & (1u32 << button)) != 0 {
+            return button;
+        }
+    }
+    abi::MOUSE_BUTTON_UNKNOWN
 }
 
 pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
@@ -833,38 +668,50 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         opts.height = 24;
     }
 
-    let mut vt = vterm_new(i32::from(opts.height), i32::from(opts.width));
+    let ghostty = GhosttyTerminal::new(opts.width, opts.height).expect("GhosttyTerminal::new");
+    ghostty.set_color_scheme_query(color_scheme_is_dark);
+
+    let anchor0 = ghostty
+        .track_point(Point::active(0, 0))
+        .expect("track_point")
+        .expect("initial anchor 0");
+    let anchor1 = ghostty
+        .track_point(Point::active(0, 0))
+        .expect("track_point")
+        .expect("initial anchor 1");
+
     let mut term = Terminal {
         opts,
-        textbuf: [0; TEXTBUF_SIZE],
-        sb_buffer: VecDeque::new(),
-        sb_allocated: false,
-        sb_size: 0,
-        sb_pending: 0,
-        sb_deleted: 0,
-        old_sb_deleted: 0,
-        old_height: 1,
-        title: Vec::new(),
+        width: i32::from(opts.width),
+        height: i32::from(opts.height),
+        mouse_buttons: 0,
+        scrollback_anchors: [
+            ScrollbackAnchor {
+                ref_: anchor0,
+                row: 0,
+            },
+            ScrollbackAnchor {
+                ref_: anchor1,
+                row: 0,
+            },
+        ],
+        scrollback_rows: 0,
         buf_handle: buf.b_fnum.get(),
         in_altscreen: false,
         suspended: false,
         closed: false,
         destroy: false,
-        forward_mouse: false,
         invalid_start: 0,
         invalid_end: i32::from(opts.height),
         cursor: TermCursor::new(),
         pending: TermPending::new(),
         streamed_paste: false,
-        theme_updates: false,
         synchronized_output: false,
         sync_flush_pending: false,
-        sync_scrollback_cleared: false,
+        sync_scrollback_redraw: false,
         color_set: [false; 16],
-        selection: Vec::new(),
         termrequest_buffer: Vec::new(),
-        termrequest_terminator: 0,
-        pending_uri_attr: None,
+        termrequest_active: false,
         refcount: 0,
     };
     term.pending.events = multiqueue_new(None);
@@ -876,52 +723,28 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
                 let mut terms = terms.borrow_mut();
                 let idx = terms.len();
                 terms.push(None);
-                VTERMS.with(|vts| vts.borrow_mut().push(None));
+                GHOSTTYS.with(|gts| gts.borrow_mut().push(None));
                 idx
             })
         });
     let term_id = TermId((idx + 1) as u32);
     TERMINALS.with(|terms| terms.borrow_mut()[idx] = Some(term));
+    GHOSTTYS.with(|gts| gts.borrow_mut()[idx] = Some(ghostty));
 
     buf.terminal.set(term_id);
-    vterm_set_utf8(&mut vt, 1);
 
-    let _ = vterm_obtain_state(&mut vt);
-    {
-        let vts = vterm_obtain_screen(&mut vt);
-        vterm_screen_enable_altscreen(vts, 1);
-        vterm_screen_enable_reflow(vts, true);
-        vterm_screen_set_callbacks(vts, Some(&VTERM_SCREEN_CALLBACKS), Some(term_id));
-        vterm_screen_set_damage_merge(vts, VTERM_DAMAGE_SCROLL);
-    }
-    vterm_screen_set_unrecognised_fallbacks(&mut vt, Some(&VTERM_FALLBACKS), Some(term_id));
-    vterm_screen_reset(&mut vt, 1);
-    vterm_output_set_callback(&mut vt, Some(term_output_callback), Some(term_id));
+    // The real limit is set after TermOpen, which may change 'scrollback'.
+    set_scrollback_limit(term_id, SB_MAX as usize, false);
+    set_scrollback_anchors(term_id);
+    terminal_update_colors(term_id);
+    update_default_cursor(term_id);
+    update_render_state(term_id);
 
-    {
-        let state = vterm_obtain_state(&mut vt);
-        vterm_state_set_selection_callbacks(
-            state,
-            Some(&VTERM_SELECTION_CALLBACKS),
-            Some(term_id),
-            SELECTIONBUF_SIZE,
-        );
-
-        let term_shape = shape_table_entry(SHAPE_IDX_TERM);
-        let shape_num = match term_shape.shape {
-            CursorShape::ShapeBlock => VTERM_PROP_CURSORSHAPE_BLOCK,
-            CursorShape::ShapeHor => VTERM_PROP_CURSORSHAPE_UNDERLINE,
-            CursorShape::ShapeVer => VTERM_PROP_CURSORSHAPE_BAR_LEFT,
-        };
-        let mut cursor_shape = VTermValue::Number(shape_num);
-        vterm_state_set_termprop(state, VTERM_PROP_CURSORSHAPE, &mut cursor_shape);
-
-        let mut cursor_blink = VTermValue::Boolean(i32::from(
-            term_shape.blinkon != 0 && term_shape.blinkoff != 0,
-        ));
-        vterm_state_set_termprop(state, VTERM_PROP_CURSORBLINK, &mut cursor_blink);
-    }
-    VTERMS.with(|vts| vts.borrow_mut()[idx] = Some(vt));
+    // Force an initial refresh so the buffer starts with one line per screen row.
+    with_term_mut(term_id, |t| {
+        t.invalid_start = 0;
+        t.invalid_end = i32::from(opts.height);
+    });
 
     if (buf.b_ml.ml_flags.get() & ML_EMPTY) == 0 {
         let line_count = buf.b_ml.ml_line_count.get();
@@ -940,16 +763,12 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
 pub fn terminal_open(term_id: TermId, buf: &FileBuf) {
     let buf_handle = with_term(term_id, |t| t.buf_handle);
 
-    let mut aco: CtxSwitch = CtxSwitch::new();
+    let mut aco = CtxSwitch::new();
     ctx_switch(&mut aco, None, None, Some(buf), 0);
 
-    if with_term(term_id, |t| t.sb_allocated) {
-        refresh_scrollback(term_id, buf);
-    } else {
-        debug_assert!(with_term(term_id, |t| t.invalid_start >= 0));
-    }
+    debug_assert!(with_term(term_id, |t| t.invalid_start >= 0));
     refresh_screen(term_id, buf);
-    buf.b_locked.set(buf.b_locked.get() + (1));
+    buf.b_locked.set(buf.b_locked.get() + 1);
     set_option_value(
         K_OPT_BUFTYPE,
         string_obj(cstr_slice_as_string(b"terminal\0")),
@@ -957,7 +776,7 @@ pub fn terminal_open(term_id: TermId, buf: &FileBuf) {
         true,
         None,
     );
-    buf.b_locked.set(buf.b_locked.get() - (1));
+    buf.b_locked.set(buf.b_locked.get() - 1);
 
     if buf.b_ffname.get().is_some() {
         let ffname_bytes = buf.ffname_bytes().to_vec();
@@ -985,33 +804,29 @@ pub fn terminal_open(term_id: TermId, buf: &FileBuf) {
         return;
     }
 
-    if !with_term_mut(term_id, |t| term_may_alloc_scrollback(t, Some(&buf))) {
-        std::process::abort();
+    if buf.b_p_scbk.get() < 1 {
+        buf.b_p_scbk.set(SB_MAX);
     }
+    set_scrollback_limit(term_id, buf.b_p_scbk.get() as usize, false);
 
-    for i in 0..16 {
+    let mut palette = with_ghostty(term_id, |gt| gt.default_palette().expect("default_palette"));
+    for (i, slot) in palette.iter_mut().take(16).enumerate() {
         let mut var = [0u8; 64];
         let n = format_to_buf!(&mut var[..], c"terminal_color_%d", i as i32) as usize;
         if let Some(name) = get_config_string(&buf, &var[..n]) {
             let mut dummy: i32 = 0;
             let color_val = name_to_color(&name, &mut dummy);
             if color_val != -1 {
-                let color = VTermColor {
-                    bytes: [
-                        0,
-                        ((color_val >> 16) & 0xFF) as u8,
-                        ((color_val >> 8) & 0xFF) as u8,
-                        (color_val & 0xFF) as u8,
-                    ],
-                };
-                with_vterm_mut(term_id, |vt| {
-                    let state = vterm_obtain_state(vt);
-                    vterm_state_set_palette_color(state, i as i32, &color);
-                });
+                *slot = Rgb::from_rgb_i32(color_val);
                 with_term_mut(term_id, |t| t.color_set[i] = true);
             }
         }
     }
+    with_ghostty_mut(term_id, |gt| {
+        gt.set_palette_rgb(&palette).expect("set_palette_rgb");
+    });
+
+    terminal_update_colors(term_id);
 }
 
 pub fn terminal_close(term_id: TermId, status: i32) {
@@ -1026,14 +841,17 @@ pub fn terminal_close(term_id: TermId, status: i32) {
         only_destroy = true;
     } else {
         if !exc_state().exiting.get() {
-            let mut height: i32 = 0;
-            let mut width: i32 = 0;
-            with_vterm(term_id, |vt| vterm_get_size(vt, &mut height, &mut width));
-            let cursor_row = with_term(term_id, |t| t.cursor.row);
+            update_render_state(term_id);
+            let (cursor_row, height, width) =
+                with_term(term_id, |t| (t.cursor.row, t.height, t.width));
             if status != -1 && cursor_row == height - 1 {
-                let has_text = with_term_mut(term_id, |term| {
-                    fetch_row(term_id, term, cursor_row, width);
-                    term.textbuf[0] != 0
+                let has_text = with_ghostty(term_id, |gt| {
+                    let mut textbuf = [0u8; TEXTBUF_SIZE];
+                    gt.with_render_row_cells(cursor_row as u16, |cells| {
+                        fetch_row_cells(cells, width, &mut textbuf) > 0
+                    })
+                    .expect("with_render_row_cells")
+                    .unwrap_or(false)
                 });
                 if has_text {
                     terminal_receive(term_id, b"\r\n");
@@ -1056,7 +874,7 @@ pub fn terminal_close(term_id: TermId, status: i32) {
         let should_close = with_term_mut(term_id, |t| {
             if t.refcount == 0 {
                 t.destroy = true;
-                Some(t.channel_mut())
+                Some(t.channel())
             } else {
                 None
             }
@@ -1070,8 +888,8 @@ pub fn terminal_close(term_id: TermId, status: i32) {
                 wp.w_redr_status.set(true);
             }
         }
-        pos = with_term_mut(term_id, |term| {
-            row_to_linenr(term, term.cursor.row).min(pos)
+        pos = with_term(term_id, |term| {
+            row_to_linenr(term.scrollback_rows, term.cursor.row).min(pos)
         });
     }
 
@@ -1085,7 +903,7 @@ pub fn terminal_close(term_id: TermId, status: i32) {
     }
 
     if handle_get_buffer_opt(buf_handle).is_some() && !is_autocmd_blocked() {
-        let mut save_v_event: SaveVEvent = SaveVEvent::new();
+        let mut save_v_event = SaveVEvent::new();
         let dict = get_v_event(&mut save_v_event);
         tv_dict_add_nr(&dict, c"status", i64::from(status));
         tv_dict_set_keys_readonly(&dict);
@@ -1138,11 +956,6 @@ pub fn terminal_check_size(term_id: TermId) {
         return;
     }
 
-    let mut curwidth: i32 = 0;
-    let mut curheight: i32 = 0;
-    with_vterm(term_id, |vt| {
-        vterm_get_size(vt, &mut curheight, &mut curwidth)
-    });
     let mut width: u16 = 0;
     let mut height: u16 = 0;
 
@@ -1154,29 +967,33 @@ pub fn terminal_check_size(term_id: TermId) {
             {
                 let win_width = (wp.w_view_width.get() - win_col_off(&wp)).max(0) as u16;
                 width = width.max(win_width);
-                height = height.max(wp.w_view_height.get() as u16);
+                height = height.max(wp.w_view_height.get().max(0) as u16);
             }
         }
     }
 
-    if (curheight == i32::from(height) && curwidth == i32::from(width)) || height == 0 || width == 0
-    {
-        return;
-    }
-
-    with_vterm_mut(term_id, |vt| {
-        vterm_set_size(vt, i32::from(height), i32::from(width));
-        vterm_screen_flush_damage(vt.screen_mut());
-    });
     with_term_mut(term_id, |term| {
+        let old_width = if term.pending.resize {
+            term.pending.width
+        } else {
+            term.width as u16
+        };
+        let old_height = if term.pending.resize {
+            term.pending.height
+        } else {
+            term.height as u16
+        };
+        if (old_height == height && old_width == width) || height == 0 || width == 0 {
+            return;
+        }
+
+        // The Ghostty terminal is resized when refreshing the buffer, after all windows got
+        // their new sizes.
+        term.pending.width = width;
+        term.pending.height = height;
         term.pending.resize = true;
         invalidate_terminal(term_id, term, -1, -1);
     });
-}
-
-#[cfg(feature = "ghostty-vt")]
-pub(crate) fn terminal_scrollback_len(term_id: TermId) -> usize {
-    with_term(term_id, |term| term.sb_buffer.len())
 }
 
 fn set_terminal_winopts(s: &mut TerminalState) {
@@ -1207,7 +1024,7 @@ fn set_terminal_winopts(s: &mut TerminalState) {
 
     if curwin().w_onebuf_opt.wo_cuc.get() != s.save_w_p_cuc {
         redraw_later(Some(&crate::globals::curwin()), UPD_SOME_VALID);
-    } else if (curwin().w_onebuf_opt.wo_cul.get()) != s.save_w_p_cul
+    } else if curwin().w_onebuf_opt.wo_cul.get() != s.save_w_p_cul
         || (curwin().w_onebuf_opt.wo_cul.get()
             && curwin().w_p_culopt_flags.get() != s.save_w_p_culopt_flags)
     {
@@ -1247,7 +1064,7 @@ fn unset_terminal_winopts(s: &mut TerminalState) {
             if win_valid(Some(&wp)) {
                 if s.save_w_p_cuc != wp.w_onebuf_opt.wo_cuc.get() {
                     redraw_later(Some(&wp), UPD_SOME_VALID);
-                } else if s.save_w_p_cul != (wp.w_onebuf_opt.wo_cul.get())
+                } else if s.save_w_p_cul != wp.w_onebuf_opt.wo_cul.get()
                     || (s.save_w_p_cul && s.save_w_p_culopt_flags != wp.w_p_culopt_flags.get())
                 {
                     redraw_later(Some(&wp), UPD_VALID);
@@ -1268,9 +1085,7 @@ pub fn terminal_enter() -> bool {
     debug_assert!(!buf.terminal.get().is_null());
 
     let mut s = TerminalState::new();
-
     s.term = buf.terminal.get();
-
     s.cursor_visible = true;
     edit_state().ins_global.stop_insert_mode.set(false);
 
@@ -1285,9 +1100,7 @@ pub fn terminal_enter() -> bool {
     set_terminal_winopts(&mut s);
 
     with_term_mut(s.term, |t| t.pending.cursor = true);
-
     adjust_topline_cursor(s.term, buf.borrow(), 0);
-
     showmode();
     ui_cursor_shape();
 
@@ -1328,6 +1141,7 @@ pub fn terminal_enter() -> bool {
         .set(buf_get_changedtick(&curbuf()));
 
     if s.term == curbuf().terminal.get() && !s.close {
+        flush_refresh(s.term);
         terminal_check_cursor();
     }
     if edit_state().restart_edit.get() != 0 {
@@ -1345,7 +1159,7 @@ pub fn terminal_enter() -> bool {
         let (buf_handle, chan) = with_term_mut(s.term, |t| {
             t.refcount -= 1;
             t.destroy = true;
-            (t.buf_handle, t.channel_mut())
+            (t.buf_handle, t.channel())
         });
 
         channel_term_close(&chan);
@@ -1360,11 +1174,10 @@ pub fn terminal_enter() -> bool {
 
 fn terminal_check_cursor() {
     let term_id = curbuf().terminal.get();
-    let (lnum_target, suspended, cursor_col) = with_term_mut(term_id, |term| {
+    let (lnum_target, suspended) = with_term(term_id, |term| {
         (
-            row_to_linenr(term, term.cursor.row),
+            row_to_linenr(term.scrollback_rows, term.cursor.row),
             term.suspended,
-            term.cursor.col,
         )
     });
     curwin()
@@ -1388,7 +1201,8 @@ fn terminal_check_cursor() {
         } else {
             -1
         };
-        coladvance(&curwin(), (cursor_col + off).max(0));
+        let vcol = cursor_virtcol(term_id);
+        coladvance(&curwin(), (vcol + off).max(0));
     }
 }
 
@@ -1407,7 +1221,7 @@ fn terminal_check_focus(s: &mut TerminalState) -> bool {
         if s.close {
             let chan = with_term_mut(s.term, |t| {
                 t.destroy = true;
-                t.channel_mut()
+                t.channel()
             });
             channel_term_close(&chan);
             s.close = false;
@@ -1428,7 +1242,7 @@ fn terminal_check(s: &mut TerminalState) -> i32 {
         !s.close || (with_term(s.term, |t| t.buf_handle == 0) && s.term != curbuf().terminal.get())
     );
 
-    if edit_state().ins_global.stop_insert_mode.get() || !terminal_check_focus(&mut *s) {
+    if edit_state().ins_global.stop_insert_mode.get() || !terminal_check_focus(s) {
         return 0;
     }
 
@@ -1461,7 +1275,7 @@ fn terminal_check(s: &mut TerminalState) -> i32 {
         s.close = true;
     }
 
-    if !terminal_check_focus(&mut *s) {
+    if !terminal_check_focus(s) {
         return 0;
     }
     terminal_check_cursor();
@@ -1487,7 +1301,8 @@ fn terminal_check(s: &mut TerminalState) -> i32 {
 }
 
 fn terminal_execute(s: &mut TerminalState, key: i32) -> i32 {
-    let mut tmp_mod_mask = input_state().mod_mask.get();
+    let key_modifiers = input_state().mod_mask.get();
+    let mut tmp_mod_mask = key_modifiers;
     let mod_key = merge_modifiers(key, &mut tmp_mod_mask);
 
     match mod_key {
@@ -1495,7 +1310,7 @@ fn terminal_execute(s: &mut TerminalState, key: i32) -> i32 {
         | K_MIDDLERELEASE | K_RIGHTMOUSE | K_RIGHTDRAG | K_RIGHTRELEASE | K_X1MOUSE | K_X1DRAG
         | K_X1RELEASE | K_X2MOUSE | K_X2DRAG | K_X2RELEASE | K_MOUSEDOWN | K_MOUSEUP
         | K_MOUSELEFT | K_MOUSERIGHT | K_MOUSEMOVE => {
-            if send_mouse_event(s.term, key) {
+            if send_mouse_event(s.term, mod_key, tmp_mod_mask) {
                 return 0;
             }
         }
@@ -1534,7 +1349,7 @@ fn terminal_execute(s: &mut TerminalState, key: i32) -> i32 {
                 return 1;
             }
             if with_term(s.term, |t| t.suspended) {
-                let chan = with_term(s.term, |t| t.channel_mut());
+                let chan = with_term(s.term, |t| t.channel());
                 channel_term_resume(&chan);
                 terminal_set_state(s.term, false);
                 return 1;
@@ -1545,7 +1360,7 @@ fn terminal_execute(s: &mut TerminalState, key: i32) -> i32 {
             }
 
             s.got_bsl = false;
-            terminal_send_key(s.term, key);
+            terminal_send_key(s.term, key, key_modifiers);
         }
     }
 
@@ -1567,29 +1382,19 @@ pub fn terminal_destroy(chan: &crate::channel::Channel) {
     }
 
     if with_term(term_id, |t| t.refcount == 0) {
-        let removed = INVALIDATED_TERMINALS.with(|cell| {
-            let mut list = cell.borrow_mut();
-            if let Some(pos) = list.iter().position(|&t| t == term_id) {
-                list.swap_remove(pos);
-                true
-            } else {
-                false
-            }
-        });
-        if removed {
-            block_autocmds();
-            refresh_terminal(term_id);
-            unblock_autocmds();
-        }
+        flush_refresh(term_id);
+        let pending_events = with_term(term_id, |t| t.pending_events());
+        multiqueue_move_events(main_loop_events(), pending_events);
 
         chan.term.set(TermId::NULL);
 
         let idx = (term_id.0 - 1) as usize;
         let removed_term = TERMINALS.with(|terms| terms.borrow_mut()[idx].take());
-        let removed_vt = VTERMS.with(|vts| vts.borrow_mut()[idx].take());
+        let removed_gt = GHOSTTYS.with(|gts| gts.borrow_mut()[idx].take());
         FREE_TERM_IDS.with(|free| free.borrow_mut().push(idx));
-        drop(removed_vt);
+        // Free tracked grid refs (in `removed_term`) before freeing the Ghostty terminal.
         drop(removed_term);
+        drop(removed_gt);
     }
 }
 
@@ -1604,7 +1409,7 @@ fn terminal_send(term_id: TermId, data: &[u8]) {
             }
             return None;
         }
-        Some(term.channel_mut())
+        Some(term.channel())
     });
     if let Some(chan) = chan {
         channel_term_write(data, &chan);
@@ -1632,6 +1437,16 @@ fn is_filter_char(c: i32) -> bool {
     (opt_vars().tpf_flags.get() & flag) != 0
 }
 
+fn send_paste_bracket(term_id: TermId, start: bool) {
+    let enabled = with_ghostty(term_id, |gt| {
+        gt.mode_enabled(abi::MODE_BRACKETED_PASTE)
+            .expect("mode_enabled")
+    });
+    if enabled {
+        terminal_send(term_id, if start { b"\x1b[200~" } else { b"\x1b[201~" });
+    }
+}
+
 pub fn terminal_set_streamed_paste(term_id: TermId, streamed: bool) {
     let changed = with_term_mut(term_id, |term| {
         let changed = term.streamed_paste != streamed;
@@ -1639,14 +1454,7 @@ pub fn terminal_set_streamed_paste(term_id: TermId, streamed: bool) {
         changed
     });
     if changed {
-        let cur_term = curbuf().terminal.get();
-        with_vterm_mut(cur_term, |vt| {
-            if streamed {
-                vterm_keyboard_start_paste(vt);
-            } else {
-                vterm_keyboard_end_paste(vt);
-            }
-        });
+        send_paste_bracket(term_id, streamed);
     }
 }
 
@@ -1656,7 +1464,7 @@ pub fn terminal_paste(count: i32, y_slice: &[NvimString]) {
     }
     let cur_term = curbuf().terminal.get();
     if !with_term(cur_term, |t| t.streamed_paste) {
-        with_vterm_mut(cur_term, vterm_keyboard_start_paste);
+        send_paste_bracket(cur_term, true);
     }
     let mut buff: Vec<u8> = Vec::with_capacity(y_slice[0].size);
     for _ in 0..count {
@@ -1687,24 +1495,99 @@ pub fn terminal_paste(count: i32, y_slice: &[NvimString]) {
     }
     let term_end = curbuf().terminal.get();
     if !with_term(term_end, |t| t.streamed_paste) {
-        with_vterm_mut(term_end, vterm_keyboard_end_paste);
+        send_paste_bracket(term_end, false);
     }
 }
 
-fn terminal_send_key(term_id: TermId, mut c: i32) {
-    let mut mod_: VTermModifier = VTERM_MOD_NONE;
+fn get_unshifted_codepoint(utf8: &[u8]) -> u32 {
+    if utf8.len() != 1 {
+        return 0;
+    }
+    let c = utf8[0];
+    if c.is_ascii_uppercase() {
+        u32::from(c + (b'a' - b'A'))
+    } else if c.is_ascii_lowercase()
+        || c.is_ascii_digit()
+        || matches!(c, b'[' | b']' | b'\\' | b'/')
+    {
+        u32::from(c)
+    } else {
+        0
+    }
+}
+
+fn numpad_text(key: u32) -> Option<&'static str> {
+    match key {
+        abi::KEY_NUMPAD_DECIMAL => Some("."),
+        abi::KEY_NUMPAD_ADD => Some("+"),
+        abi::KEY_NUMPAD_SUBTRACT => Some("-"),
+        abi::KEY_NUMPAD_MULTIPLY => Some("*"),
+        abi::KEY_NUMPAD_DIVIDE => Some("/"),
+        abi::KEY_NUMPAD_COMMA => Some(","),
+        abi::KEY_NUMPAD_EQUAL => Some("="),
+        abi::KEY_NUMPAD_0 => Some("0"),
+        abi::KEY_NUMPAD_1 => Some("1"),
+        abi::KEY_NUMPAD_2 => Some("2"),
+        abi::KEY_NUMPAD_3 => Some("3"),
+        abi::KEY_NUMPAD_4 => Some("4"),
+        abi::KEY_NUMPAD_5 => Some("5"),
+        abi::KEY_NUMPAD_6 => Some("6"),
+        abi::KEY_NUMPAD_7 => Some("7"),
+        abi::KEY_NUMPAD_8 => Some("8"),
+        abi::KEY_NUMPAD_9 => Some("9"),
+        _ => None,
+    }
+}
+
+fn send_key_event(term_id: TermId, key: u32, mods: u16, utf8: &str) {
+    let unshifted = get_unshifted_codepoint(utf8.as_bytes());
+    let bytes = with_ghostty_mut(term_id, |gt| {
+        gt.encode_key(key, mods, utf8, unshifted)
+            .expect("encode_key")
+    });
+    if !bytes.is_empty() {
+        terminal_send(term_id, &bytes);
+    }
+}
+
+fn terminal_send_key(term_id: TermId, mut c: i32, mut modifiers: i32) {
     if c == K_ZERO {
         c = CTRL_AT;
     }
 
-    let key = convert_key(&mut c, input_state().mod_mask.get(), &mut mod_);
-    with_vterm_mut(term_id, |vt| {
-        if key != VTERM_KEY_NONE {
-            vterm_keyboard_key(vt, key, mod_);
-        } else if !is_special(c) {
-            vterm_keyboard_unichar(vt, c as u32, mod_);
-        }
-    });
+    c = unsimplify_key(c, &mut modifiers);
+    let mods = convert_modifiers(modifiers);
+    if (mods & abi::MODS_CTRL) != 0
+        && (mods & abi::MODS_SHIFT) == 0
+        && (b'A' as i32..=b'Z' as i32).contains(&c)
+    {
+        c += (b'a' - b'A') as i32;
+    }
+
+    let key = convert_key(c);
+    if key != abi::KEY_UNIDENTIFIED {
+        let utf8 = numpad_text(key).unwrap_or("");
+        send_key_event(term_id, key, mods, utf8);
+        return;
+    }
+
+    if is_special(c) {
+        return;
+    }
+
+    if c < 0x20 || c == DEL {
+        // Simplified control key: Alt is an ESC prefix, e.g. <M-C-a> => "\x1b\x01".
+        let seq = [ESC as u8, c as u8];
+        let alt = (mods & abi::MODS_ALT) != 0;
+        terminal_send(term_id, if alt { &seq[..] } else { &seq[1..] });
+        return;
+    }
+
+    let mut utf8 = [0u8; MB_MAXBYTES];
+    let utf8_len = utf_char2bytes(c, &mut utf8).max(0) as usize;
+    if let Ok(text) = std::str::from_utf8(&utf8[..utf8_len]) {
+        send_key_event(term_id, abi::KEY_UNIDENTIFIED, mods, text);
+    }
 }
 
 pub fn on_sync_flush(buf_handle: ObjHandle) {
@@ -1715,8 +1598,6 @@ pub fn on_sync_flush(buf_handle: ObjHandle) {
         return;
     };
     let term_id = buf.terminal.get();
-    // An earlier frame may have queued this event before the next frame began.
-    // Do not expose a partial replay or consume its saved reading position.
     if term_id.is_null() || with_term(term_id, |term| term.synchronized_output) {
         return;
     }
@@ -1725,7 +1606,80 @@ pub fn on_sync_flush(buf_handle: ObjHandle) {
     unblock_autocmds();
 }
 
+fn drain_ghostty_events(term_id: TermId) {
+    let events = with_ghostty_mut(term_id, GhosttyTerminal::take_events);
+    for event in events {
+        match event {
+            ghostty_vt::Event::Output(bytes) => {
+                terminal_send(term_id, &bytes);
+            }
+            ghostty_vt::Event::Bell => {
+                vim_beep(K_OPT_BO_FLAG_TERM);
+            }
+            ghostty_vt::Event::Title(title) => {
+                let buf_handle = with_term(term_id, |t| t.buf_handle);
+                buf_set_term_title(handle_get_buffer_opt(buf_handle).as_deref(), &title);
+            }
+            ghostty_vt::Event::Clipboard { selection, data } => {
+                let regname = if selection == abi::CLIPBOARD_LOCATION_PRIMARY {
+                    b'*'
+                } else {
+                    b'+'
+                };
+                let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                let cstr = CString::new(&data[..end]).unwrap();
+                multiqueue_put_event(
+                    main_loop_events(),
+                    Event::TermClipboardSet {
+                        regname,
+                        data: cstr,
+                    },
+                );
+            }
+            ghostty_vt::Event::RenderHold(held) => {
+                with_term_mut(term_id, |term| {
+                    if term.synchronized_output && !held {
+                        term.sync_flush_pending = true;
+                        term.sync_scrollback_redraw = true;
+                    }
+                    term.synchronized_output = held;
+                });
+            }
+        }
+    }
+}
+
+fn vt_write(term_id: TermId, data: &[u8]) {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let stop = with_ghostty_mut(term_id, |gt| {
+            gt.write_until(rest, abi::TERMREQUEST_START | abi::TERMREQUEST_END)
+                .expect("write_until")
+        });
+        // Drain events produced up to this boundary BEFORE termrequest_handle_stop()
+        // sets `term.pending.send`, so replies generated before/by this sequence are
+        // dispatched in order while subsequent replies queue behind the TermRequest.
+        drain_ghostty_events(term_id);
+        match stop {
+            None => {
+                with_term_mut(term_id, |term| termrequest_append(term, rest));
+                break;
+            }
+            Some(stop) => {
+                let consumed = stop.consumed;
+                termrequest_handle_stop(term_id, &rest[..consumed], &stop);
+                rest = &rest[consumed..];
+            }
+        }
+    }
+    with_term_mut(term_id, |term| invalidate_terminal(term_id, term, -1, -1));
+}
+
 pub fn terminal_receive(term_id: TermId, data_bytes: &[u8]) {
+    if data_bytes.is_empty() {
+        return;
+    }
+
     let force_crlf = with_term(term_id, |t| t.opts.force_crlf);
     if force_crlf {
         let mut crlf_data: Vec<u8> = Vec::with_capacity(data_bytes.len());
@@ -1735,165 +1689,316 @@ pub fn terminal_receive(term_id: TermId, data_bytes: &[u8]) {
             }
             crlf_data.push(b);
         }
-        with_vterm_mut(term_id, |vt| {
-            vterm_input_write(vt, &crlf_data);
-            vterm_screen_flush_damage(vt.screen_mut());
-        });
+        vt_write(term_id, &crlf_data);
     } else {
-        with_vterm_mut(term_id, |vt| {
-            vterm_input_write(vt, data_bytes);
-            vterm_screen_flush_damage(vt.screen_mut());
-        });
+        vt_write(term_id, data_bytes);
     }
 
     if with_term(term_id, |t| t.sync_flush_pending) {
-        let mut height: i32 = 0;
-        let mut width: i32 = 0;
-        with_vterm(term_id, |vt| vterm_get_size(vt, &mut height, &mut width));
         let buf_handle = with_term_mut(term_id, |term| {
             term.sync_flush_pending = false;
             term.invalid_start = 0;
-            term.invalid_end = height;
+            term.invalid_end = term.height;
             term.buf_handle
         });
         multiqueue_put_event(main_loop_events(), Event::TermSyncFlush(buf_handle));
     }
 }
 
-fn get_rgb(state: &VTermStateFull, mut color: VTermColor) -> i32 {
-    vterm_state_convert_color_to_rgb(state, &mut color);
-    let r = i32::from(color.bytes[1]);
-    let g = i32::from(color.bytes[2]);
-    let b = i32::from(color.bytes[3]);
-    (r << 16) | (g << 8) | b
-}
-
-const fn get_underline_hl_flag(attrs: VTermScreenCellAttrs) -> i32 {
-    match attrs.underline() {
-        VTERM_UNDERLINE_OFF => 0,
-        VTERM_UNDERLINE_SINGLE => HL_UNDERLINE,
-        VTERM_UNDERLINE_DOUBLE => HL_UNDERDOUBLE,
-        VTERM_UNDERLINE_CURLY => HL_UNDERCURL,
+const fn get_underline_hl_flag(underline: u16) -> i32 {
+    match underline {
+        abi::SGR_UNDERLINE_NONE => 0,
+        abi::SGR_UNDERLINE_SINGLE => HL_UNDERLINE,
+        abi::SGR_UNDERLINE_DOUBLE => HL_UNDERDOUBLE,
+        abi::SGR_UNDERLINE_CURLY => HL_UNDERCURL,
+        abi::SGR_UNDERLINE_DOTTED => HL_UNDERDOTTED,
+        abi::SGR_UNDERLINE_DASHED => HL_UNDERDASHED,
         _ => HL_UNDERLINE,
     }
 }
 
+fn convert_color(palette: &[Rgb; 256], color: Color) -> TerminalColorAttrs {
+    match color {
+        Color::Indexed(idx) => TerminalColorAttrs {
+            idx: i16::from(idx) + 1,
+            rgb: palette[usize::from(idx)].to_rgb_i32(),
+        },
+        Color::Rgb([r, g, b]) => TerminalColorAttrs {
+            idx: 0,
+            rgb: Rgb { r, g, b }.to_rgb_i32(),
+        },
+        Color::Default => TerminalColorAttrs { idx: 0, rgb: -1 },
+    }
+}
+
+fn cell_url_attr(grid_ref: &GridRef<'_>) -> i32 {
+    let Ok(Some(uri)) = grid_ref.hyperlink_uri() else {
+        return 0;
+    };
+    let end = uri.iter().position(|&b| b == 0).unwrap_or(uri.len());
+    let Ok(cstr) = CString::new(&uri[..end]) else {
+        return 0;
+    };
+    hl_add_url(0, &cstr)
+}
+
+fn cell_attr(
+    color_set: &[bool; 16],
+    cell: RawCell,
+    style: Style,
+    palette: &[Rgb; 256],
+    default_palette: &[Rgb; 256],
+    url_attr: i32,
+) -> i32 {
+    let fg = convert_color(palette, style.fg);
+    let bg_color = cell.resolve_bg_color(style.bg).expect("resolve_bg_color");
+    let bg = convert_color(palette, bg_color);
+    let underline = get_underline_hl_flag(style.underline_style());
+    let sp = if underline != 0 {
+        convert_color(palette, style.underline).rgb
+    } else {
+        -1
+    };
+
+    let mut hl_attrs = (if (style.flags & abi::STYLE_FLAG_BOLD) != 0 {
+        HL_BOLD
+    } else {
+        0
+    }) | (if (style.flags & abi::STYLE_FLAG_FAINT) != 0 {
+        HL_DIM
+    } else {
+        0
+    }) | (if (style.flags & abi::STYLE_FLAG_BLINK) != 0 {
+        HL_BLINK
+    } else {
+        0
+    }) | (if (style.flags & abi::STYLE_FLAG_INVISIBLE) != 0 {
+        HL_CONCEALED
+    } else {
+        0
+    }) | (if (style.flags & abi::STYLE_FLAG_OVERLINE) != 0 {
+        HL_OVERLINE
+    } else {
+        0
+    }) | (if (style.flags & abi::STYLE_FLAG_ITALIC) != 0 {
+        HL_ITALIC
+    } else {
+        0
+    }) | (if (style.flags & abi::STYLE_FLAG_INVERSE) != 0 {
+        HL_INVERSE
+    } else {
+        0
+    }) | underline
+        | (if (style.flags & abi::STYLE_FLAG_STRIKETHROUGH) != 0 {
+            HL_STRIKETHROUGH
+        } else {
+            0
+        });
+
+    let fg_set = fg.idx != 0
+        && ((fg.idx <= 16 && color_set[(fg.idx - 1) as usize])
+            || palette[(fg.idx - 1) as usize] != default_palette[(fg.idx - 1) as usize]);
+    let bg_set = bg.idx != 0
+        && ((bg.idx <= 16 && color_set[(bg.idx - 1) as usize])
+            || palette[(bg.idx - 1) as usize] != default_palette[(bg.idx - 1) as usize]);
+
+    if fg.idx != 0 && !fg_set {
+        hl_attrs |= HL_FG_INDEXED;
+    }
+    if bg.idx != 0 && !bg_set {
+        hl_attrs |= HL_BG_INDEXED;
+    }
+
+    let mut attr_id = 0;
+    if hl_attrs != 0 || fg.rgb != -1 || bg.rgb != -1 {
+        let mut attrs = HlAttrs {
+            cterm_ae_attr: hl_attrs,
+            cterm_fg_color: fg.idx,
+            cterm_bg_color: bg.idx,
+            rgb_ae_attr: hl_attrs,
+            rgb_fg_color: fg.rgb,
+            rgb_bg_color: bg.rgb,
+            rgb_sp_color: sp,
+            hl_blend: -1,
+            font: 0,
+            url: -1,
+        };
+        attr_id = hl_get_term_attr(&mut attrs);
+    }
+
+    if url_attr > 0 {
+        hl_combine_attr(attr_id, url_attr)
+    } else {
+        attr_id
+    }
+}
+
+fn grid_ref_cell_attr(
+    color_set: &[bool; 16],
+    grid_ref: &GridRef<'_>,
+    palette: &[Rgb; 256],
+    default_palette: &[Rgb; 256],
+) -> i32 {
+    let cell = grid_ref.raw_cell().expect("grid_ref.raw_cell");
+    let style = grid_ref.style().expect("grid_ref.style");
+    let url_attr = if cell.has_hyperlink().expect("has_hyperlink") {
+        cell_url_attr(grid_ref)
+    } else {
+        0
+    };
+    cell_attr(color_set, cell, style, palette, default_palette, url_attr)
+}
+
+/// Copies the UTF-8 text of the current cell into `dst` (up to `MAX_SCHAR_SIZE - 1` bytes)
+/// and returns its length, truncating overlong grapheme clusters at a codepoint boundary.
+fn cell_text(cells: &RenderRowCells<'_>, dst: &mut [u8]) -> usize {
+    let cap = (MAX_SCHAR_SIZE - 1).min(dst.len());
+    match cells
+        .graphemes_utf8(&mut dst[..cap])
+        .expect("graphemes_utf8")
+    {
+        Ok(len) => len,
+        Err(full_len) => {
+            let mut full = vec![0u8; full_len];
+            let written = cells
+                .graphemes_utf8(&mut full)
+                .expect("graphemes_utf8 full")
+                .expect("graphemes_utf8 full fit");
+            full.truncate(written);
+            let mut max_len = cap.min(full.len());
+            if max_len < full.len() {
+                max_len -= utf_cp_bounds(&full, max_len).begin_off as usize;
+            }
+            dst[..max_len].copy_from_slice(&full[..max_len]);
+            max_len
+        }
+    }
+}
+
+fn cell_display_width(cells: &RenderRowCells<'_>) -> i32 {
+    let mut text = [0u8; MAX_SCHAR_SIZE];
+    let len = cell_text(cells, &mut text);
+    if len == 0 {
+        return 1;
+    }
+    let ci = utf_slice2_str_char_info_no_nul(&text[..len]);
+    let mut size = len as i32;
+    utf_cluster_info_len(ci, &mut size).cells
+}
+
+/// Converts Ghostty's cursor column on the active row to the virtual column in the buffer.
+fn cursor_virtcol(term_id: TermId) -> i32 {
+    let (cursor_row, cursor_col, width) =
+        with_term(term_id, |t| (t.cursor.row, t.cursor.col, t.width));
+    if cursor_col <= 0 || cursor_row < 0 {
+        return cursor_col.max(0);
+    }
+
+    with_ghostty(term_id, |gt| {
+        gt.with_render_row_cells(cursor_row as u16, |cells| {
+            let mut vcol = 0i32;
+            let mut col = 0i32;
+            while col < cursor_col && col < width {
+                cells.select(col as u16).expect("row_cells_select");
+                let cell = cells.raw_cell().expect("raw_cell");
+                let wide = cell.wide().expect("cell.wide");
+                let cell_width = if wide == abi::CELL_WIDE_WIDE { 2 } else { 1 };
+                let next_col = col + cell_width;
+                let display_width = cell_display_width(cells);
+                if next_col > cursor_col {
+                    vcol += display_width.min(cursor_col - col);
+                    return vcol;
+                }
+                vcol += display_width;
+                col = next_col;
+            }
+            vcol + cursor_col - col
+        })
+        .expect("with_render_row_cells")
+        .unwrap_or(cursor_col)
+    })
+}
+
 pub fn terminal_get_line_attributes(term_id: TermId, linenr: i32, term_attrs: &mut [i32]) {
-    let mut height: i32 = 0;
-    let mut width: i32 = 0;
-    with_vterm_mut(term_id, |vt| {
-        vterm_get_size(vt, &mut height, &mut width);
-        let _ = vterm_obtain_state(vt);
-    });
     debug_assert!(linenr != 0);
-    with_term(term_id, |term| {
-        let row = linenr_to_row(term, linenr);
-        if row >= height {
+    if linenr < 1 {
+        return;
+    }
+
+    let (scrollback_rows, height, term_width, color_set) = with_term(term_id, |t| {
+        (t.scrollback_rows, t.height, t.width, t.color_set)
+    });
+
+    let screen_row = (linenr - 1) as usize;
+    if screen_row >= scrollback_rows + height.max(0) as usize {
+        return;
+    }
+
+    let width = term_width.min(TERM_ATTRS_MAX).min(term_attrs.len() as i32);
+    if width <= 0 {
+        return;
+    }
+
+    with_ghostty(term_id, |gt| {
+        let colors = gt.render_colors().expect("render_colors");
+        let default_palette = gt.default_palette().expect("default_palette");
+
+        if screen_row < scrollback_rows {
+            // Grid refs walk scrollback pages; look up the row once at `width - 1` and slide `x`
+            // along it unless an incomplete reflow left its page narrower.
+            let mut full_ref = gt
+                .grid_ref(Point::screen((width - 1) as u16, screen_row as u32))
+                .expect("grid_ref");
+            for col in 0..width {
+                if let Some(ref mut grid_ref) = full_ref {
+                    grid_ref.set_x(col as u16);
+                    term_attrs[col as usize] =
+                        grid_ref_cell_attr(&color_set, grid_ref, &colors.palette, &default_palette);
+                } else {
+                    let Some(grid_ref) = gt
+                        .grid_ref(Point::screen(col as u16, screen_row as u32))
+                        .expect("grid_ref")
+                    else {
+                        break;
+                    };
+                    term_attrs[col as usize] = grid_ref_cell_attr(
+                        &color_set,
+                        &grid_ref,
+                        &colors.palette,
+                        &default_palette,
+                    );
+                }
+            }
             return;
         }
 
-        width = width.min(TERM_ATTRS_MAX);
-        for col in 0..width {
-            let mut cell = VTermScreenCell::default();
-            let color_valid = fetch_cell(term_id, term, row, col, &mut cell);
-            let fg_type = cell.fg.bytes[0];
-            let bg_type = cell.bg.bytes[0];
-            let fg_default = !color_valid || (fg_type & VTERM_COLOR_DEFAULT_FG) != 0;
-            let bg_default = !color_valid || (bg_type & VTERM_COLOR_DEFAULT_BG) != 0;
-
-            let vt_fg = if fg_default {
-                -1
-            } else {
-                with_vterm(term_id, |vt| get_rgb(vt.state_ref(), cell.fg))
-            };
-            let vt_bg = if bg_default {
-                -1
-            } else {
-                with_vterm(term_id, |vt| get_rgb(vt.state_ref(), cell.bg))
-            };
-
-            let fg_indexed = (fg_type & VTERM_COLOR_INDEXED) != 0;
-            let bg_indexed = (bg_type & VTERM_COLOR_INDEXED) != 0;
-
-            let vt_fg_idx: i16 = if !fg_default && fg_indexed {
-                i16::from(cell.fg.bytes[1]) + 1
-            } else {
-                0
-            };
-            let vt_bg_idx: i16 = if !bg_default && bg_indexed {
-                i16::from(cell.bg.bytes[1]) + 1
-            } else {
-                0
-            };
-
-            let fg_set =
-                vt_fg_idx != 0 && vt_fg_idx <= 16 && term.color_set[(vt_fg_idx - 1) as usize];
-            let bg_set =
-                vt_bg_idx != 0 && vt_bg_idx <= 16 && term.color_set[(vt_bg_idx - 1) as usize];
-
-            let hl_attrs = (if cell.attrs.bold() != 0 { HL_BOLD } else { 0 })
-                | (if cell.attrs.dim() != 0 { HL_DIM } else { 0 })
-                | (if cell.attrs.blink() != 0 { HL_BLINK } else { 0 })
-                | (if cell.attrs.conceal() != 0 {
-                    HL_CONCEALED
-                } else {
-                    0
-                })
-                | (if cell.attrs.overline() != 0 {
-                    HL_OVERLINE
-                } else {
-                    0
-                })
-                | (if cell.attrs.italic() != 0 {
-                    HL_ITALIC
-                } else {
-                    0
-                })
-                | (if cell.attrs.reverse() != 0 {
-                    HL_INVERSE
-                } else {
-                    0
-                })
-                | get_underline_hl_flag(cell.attrs)
-                | (if cell.attrs.strike() != 0 {
-                    HL_STRIKETHROUGH
-                } else {
-                    0
-                })
-                | (if fg_indexed && !fg_set {
-                    HL_FG_INDEXED
-                } else {
-                    0
-                })
-                | (if bg_indexed && !bg_set {
-                    HL_BG_INDEXED
-                } else {
-                    0
-                });
-
-            let mut attr_id: i32 = 0;
-            if hl_attrs != 0 || !fg_default || !bg_default {
-                let mut attrs = HlAttrs {
-                    cterm_ae_attr: hl_attrs,
-                    cterm_fg_color: vt_fg_idx,
-                    cterm_bg_color: vt_bg_idx,
-                    rgb_ae_attr: hl_attrs,
-                    rgb_fg_color: vt_fg,
-                    rgb_bg_color: vt_bg,
-                    rgb_sp_color: -1,
-                    hl_blend: -1,
-                    font: 0,
-                    url: -1,
-                };
-                attr_id = hl_get_term_attr(&mut attrs);
-            }
-
-            if cell.uri > 0 {
-                attr_id = hl_combine_attr(attr_id, cell.uri);
-            }
-
-            term_attrs[col as usize] = attr_id;
-        }
+        let row = (screen_row - scrollback_rows) as u16;
+        let _ = gt
+            .with_render_row_cells(row, |cells| {
+                for (col, slot) in term_attrs.iter_mut().take(width as usize).enumerate() {
+                    if !cells.next_cell() {
+                        break;
+                    }
+                    let cell = cells.raw_cell().expect("raw_cell");
+                    let style = cells.style().expect("style");
+                    let url_attr = if cell.has_hyperlink().expect("has_hyperlink") {
+                        gt.grid_ref(Point::active(col as u16, u32::from(row)))
+                            .expect("grid_ref")
+                            .map_or(0, |r| cell_url_attr(&r))
+                    } else {
+                        0
+                    };
+                    *slot = cell_attr(
+                        &color_set,
+                        cell,
+                        style,
+                        &colors.palette,
+                        &default_palette,
+                        url_attr,
+                    );
+                }
+            })
+            .expect("with_render_row_cells");
     });
 }
 
@@ -1910,7 +2015,11 @@ pub fn terminal_suspended(term_id: TermId) -> bool {
 }
 
 pub fn terminal_notify_theme(term_id: TermId, dark: bool) {
-    if !with_term(term_id, |t| t.theme_updates) {
+    let enabled = with_ghostty(term_id, |gt| {
+        gt.mode_enabled(abi::MODE_REPORT_COLOR_SCHEME)
+            .expect("mode_enabled")
+    });
+    if !enabled {
         return;
     }
     let seq: &[u8; 9] = if dark {
@@ -1921,51 +2030,63 @@ pub fn terminal_notify_theme(term_id: TermId, dark: bool) {
     terminal_send(term_id, seq);
 }
 
-fn terminal_focus(term_id: TermId, focus: bool) {
-    with_vterm_mut(term_id, |vt| {
-        let state = vterm_obtain_state(vt);
-        if focus {
-            vterm_state_focus_in(state);
-        } else {
-            vterm_state_focus_out(state);
+/// Updates the terminal's default foreground, background, and cursor colors.
+pub fn terminal_update_colors(term_id: TermId) {
+    let dark = opt_vars().p_bg.first_byte() == b'd';
+    let tgc = opt_vars().p_tgc.get();
+    let normal_fg = screen_state().normal_fg.get();
+    let normal_bg = screen_state().normal_bg.get();
+
+    let fg = if tgc && normal_fg >= 0 {
+        normal_fg
+    } else if dark {
+        0xffffff
+    } else {
+        0x000000
+    };
+    let bg = if tgc && normal_bg >= 0 {
+        normal_bg
+    } else if dark {
+        0x000000
+    } else {
+        0xffffff
+    };
+
+    let mut cursor = None;
+    let term_shape = shape_table_entry(SHAPE_IDX_TERM);
+    if opt_vars().p_guicursor.first_byte() != 0 && term_shape.id != 0 {
+        let attrs = syn_attr2entry(syn_id2attr(term_shape.id));
+        if attrs.hl_blend != 100 && (attrs.rgb_ae_attr & HL_INVERSE) == 0 && attrs.rgb_bg_color >= 0
+        {
+            cursor = Some(Rgb::from_rgb_i32(attrs.rgb_bg_color));
         }
+    }
+
+    with_ghostty_mut(term_id, |gt| {
+        gt.set_default_colors(Rgb::from_rgb_i32(fg), Rgb::from_rgb_i32(bg), cursor)
+            .expect("set_default_colors");
     });
 }
 
-fn term_damage(rect: VTermRect, term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        invalidate_terminal(term_id, term, rect.start_row, rect.end_row);
-    });
-    1
+/// Updates the default colors for every open terminal buffer.
+pub fn terminal_update_colors_all() {
+    for buf in for_all_buffers_ptr() {
+        if let Some(term_id) = buf.terminal.get().opt() {
+            terminal_update_colors(term_id);
+        }
+    }
 }
 
-fn term_moverect(dest: VTermRect, src: VTermRect, term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        invalidate_terminal(
-            term_id,
-            term,
-            dest.start_row.min(src.start_row),
-            dest.end_row.max(src.end_row),
-        );
+fn terminal_focus(term_id: TermId, focus: bool) {
+    let enabled = with_ghostty(term_id, |gt| {
+        gt.mode_enabled(abi::MODE_FOCUS_EVENT)
+            .expect("mode_enabled")
     });
-    1
-}
-
-fn term_movecursor(
-    new_pos: VTermPos,
-    _old_pos: VTermPos,
-    _visible: i32,
-    term_id: Option<&mut TermId>,
-) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        term.cursor.row = new_pos.row;
-        term.cursor.col = new_pos.col;
-        invalidate_terminal(term_id, term, -1, -1);
-    });
-    1
+    if !enabled {
+        return;
+    }
+    let (buf, len) = ghostty_vt::encode_focus(focus).expect("encode_focus");
+    terminal_send(term_id, &buf[..len]);
 }
 
 fn buf_set_term_title(buf: Option<&FileBuf>, title: &[u8]) {
@@ -1973,7 +2094,7 @@ fn buf_set_term_title(buf: Option<&FileBuf>, title: &[u8]) {
         return;
     };
 
-    buf_ref.b_locked.set(buf_ref.b_locked.get() + (1));
+    buf_ref.b_locked.set(buf_ref.b_locked.get() + 1);
     let _ = dict_set_var(
         &buf_ref.b_vars(),
         cstr_slice_as_string(b"term_title\0"),
@@ -1981,189 +2102,11 @@ fn buf_set_term_title(buf: Option<&FileBuf>, title: &[u8]) {
         false,
         false,
     );
-    buf_ref.b_locked.set(buf_ref.b_locked.get() - (1));
+    buf_ref.b_locked.set(buf_ref.b_locked.get() - 1);
     status_redraw_buf(buf_ref);
 }
 
-fn term_settermprop(prop: VTermProp, val: &mut VTermValue, term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| match prop {
-        VTERM_PROP_ALTSCREEN => {
-            term.in_altscreen = val.boolean();
-            1
-        }
-        VTERM_PROP_CURSORVISIBLE => {
-            term.cursor.visible = val.boolean();
-            invalidate_terminal(term_id, term, -1, -1);
-            1
-        }
-        VTERM_PROP_TITLE => {
-            let frag = val.string();
-            let flen = frag.len();
-
-            if frag.initial() && frag.final_() {
-                buf_set_term_title(
-                    handle_get_buffer(term.buf_handle).as_deref(),
-                    frag.as_bytes(),
-                );
-                return 1;
-            }
-
-            if frag.initial() {
-                term.title.clear();
-                term.title.reserve(flen.max(1024));
-            }
-
-            term.title.extend_from_slice(frag.as_bytes());
-
-            if frag.final_() {
-                buf_set_term_title(handle_get_buffer(term.buf_handle).as_deref(), &term.title);
-                term.title = Vec::new();
-            }
-            1
-        }
-        VTERM_PROP_MOUSE => {
-            term.forward_mouse = val.number() != 0;
-            1
-        }
-        VTERM_PROP_CURSORBLINK => {
-            term.cursor.blink = val.boolean();
-            term.pending.cursor = true;
-            invalidate_terminal(term_id, term, -1, -1);
-            1
-        }
-        VTERM_PROP_CURSORSHAPE => {
-            term.cursor.shape = val.number();
-            term.pending.cursor = true;
-            invalidate_terminal(term_id, term, -1, -1);
-            1
-        }
-        VTERM_PROP_THEMEUPDATES => {
-            term.theme_updates = val.boolean();
-            1
-        }
-        VTERM_PROP_SYNCOUTPUT => {
-            term.synchronized_output = val.boolean();
-            if !val.boolean() {
-                term.sync_flush_pending = true;
-            }
-            1
-        }
-        _ => 0,
-    })
-}
-
-fn term_bell(_data: Option<&mut TermId>) -> i32 {
-    vim_beep(K_OPT_BO_FLAG_TERM);
-    1
-}
-
-fn term_theme(dark: &mut bool, _data: Option<&mut TermId>) -> i32 {
-    {
-        *dark = opt_vars().p_bg.first_byte() == b'd';
-    }
-    1
-}
-
-fn term_sb_push(cells: &[VTermScreenCell], term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        if !term_may_alloc_scrollback(term, None) {
-            return 0;
-        }
-        debug_assert!(term.sb_size > 0);
-
-        let c = cells.len();
-        let mut sbrow = if term.sb_buffer.len() == term.sb_size {
-            term.sb_deleted += 1;
-            term.sb_buffer.pop_back().expect("full nonempty scrollback")
-        } else {
-            Vec::with_capacity(c)
-        };
-
-        sbrow.clear();
-        sbrow.extend_from_slice(cells);
-        term.sb_buffer.push_front(sbrow);
-
-        if term.sb_pending < term.sb_size as i32 {
-            term.sb_pending += 1;
-        }
-
-        if !term.synchronized_output {
-            invalidate_terminal_add(term_id);
-        }
-
-        1
-    })
-}
-
-fn term_sb_pop(cells: &mut [VTermScreenCell], term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        let Some(sbrow) = term.sb_buffer.pop_front() else {
-            return 0;
-        };
-
-        if term.sb_pending > 0 {
-            term.sb_pending -= 1;
-        } else {
-            term.old_height += 1;
-        }
-
-        let cols_usize = cells.len();
-        let cols_to_copy = cols_usize.min(sbrow.len());
-
-        cells[..cols_to_copy].copy_from_slice(&sbrow[..cols_to_copy]);
-        for cell in &mut cells[cols_to_copy..cols_usize] {
-            cell.schar = 0;
-            cell.width = 1;
-        }
-
-        if !term.synchronized_output {
-            invalidate_terminal_add(term_id);
-        }
-
-        1
-    })
-}
-
-fn term_sb_clear(term_id: Option<&mut TermId>) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        if term.in_altscreen {
-            return 1;
-        }
-        clear_primary_scrollback(term_id, term);
-        1
-    })
-}
-
-fn clear_primary_scrollback(term_id: TermId, term: &mut Terminal) {
-    if term.sb_size == 0 || term.sb_buffer.is_empty() {
-        return;
-    }
-    let deleted_len = term.sb_buffer.len();
-    term.sync_scrollback_cleared = term.synchronized_output;
-    term.sb_buffer.clear();
-    term.sb_deleted += deleted_len;
-    term.sb_pending = 0;
-    invalidate_terminal(term_id, term, -1, -1);
-}
-
-/// Replace a native primary-history mirror after its tracked row is lost.
-/// Unlike an ED 3 request on alternate, this explicitly targets primary.
-#[cfg(feature = "ghostty-vt")]
-pub(crate) fn terminal_clear_primary_scrollback(term_id: TermId) {
-    with_term_mut(term_id, |term| clear_primary_scrollback(term_id, term));
-}
-
-pub fn term_clipboard_set(mask: VTermSelectionMask, data: std::ffi::CString) {
-    let regname: &[u8] = match mask as u16 {
-        VTERM_SELECTION_CLIPBOARD => b"+",
-        VTERM_SELECTION_PRIMARY => b"*",
-        _ => b"+",
-    };
-
+pub fn term_clipboard_set(regname: u8, data: CString) {
     let lines = tv_list_alloc(K_LIST_LEN_MAY_KNOW_CONST);
     for line in data.as_bytes().split(|&b| b == b'\n') {
         tv_list_append_bytes(&lines, line);
@@ -2172,188 +2115,154 @@ pub fn term_clipboard_set(mask: VTermSelectionMask, data: std::ffi::CString) {
 
     let args = tv_list_alloc(3);
     tv_list_append_list(&args, Some(&lines));
-
     tv_list_append_bytes(&args, b"v");
-    tv_list_append_bytes(&args, regname);
+    tv_list_append_bytes(&args, &[regname]);
     eval_call_provider(c"clipboard", c"set", &args, true);
 }
 
-fn term_selection_set(
-    mask: VTermSelectionMask,
-    frag: VTermStringFragment,
-    term_id: Option<&mut TermId>,
-) -> i32 {
-    let term_id = *term_id.unwrap();
-    with_term_mut(term_id, |term| {
-        if frag.initial() {
-            term.selection.clear();
-        }
-
-        if !frag.is_empty() {
-            term.selection.extend_from_slice(frag.as_bytes());
-        }
-
-        if frag.final_() {
-            let bytes = &term.selection;
-            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            let data = std::ffi::CString::new(&bytes[..end]).unwrap();
-            multiqueue_put_event(main_loop_events(), Event::TermClipboardSet { mask, data });
-        }
-    });
-
-    1
-}
-
-fn convert_modifiers(key: &mut i32, modifiers: i32, statep: &mut VTermModifier) {
+fn convert_modifiers(modifiers: i32) -> u16 {
+    let mut mods = 0u16;
     if (modifiers & i32::from(MOD_MASK_SHIFT)) != 0 {
-        *statep |= VTERM_MOD_SHIFT;
+        mods |= abi::MODS_SHIFT;
     }
     if (modifiers & i32::from(MOD_MASK_CTRL)) != 0 {
-        *statep |= VTERM_MOD_CTRL;
-        if (modifiers & i32::from(MOD_MASK_SHIFT)) == 0
-            && *key >= b'A' as i32
-            && *key <= b'Z' as i32
-        {
-            *key += (b'a' - b'A') as i32;
-        }
+        mods |= abi::MODS_CTRL;
     }
     if (modifiers & i32::from(MOD_MASK_ALT)) != 0 {
-        *statep |= VTERM_MOD_ALT;
+        mods |= abi::MODS_ALT;
+    }
+    if (modifiers & i32::from(MOD_MASK_CMD)) != 0 {
+        mods |= abi::MODS_SUPER;
+    }
+    mods
+}
+
+fn convert_key(key: i32) -> u32 {
+    match key {
+        K_BS => abi::KEY_BACKSPACE,
+        K_TAB | TAB => abi::KEY_TAB,
+        CTRL_M => abi::KEY_ENTER,
+        ESC => abi::KEY_ESCAPE,
+        K_UP => abi::KEY_ARROW_UP,
+        K_DOWN => abi::KEY_ARROW_DOWN,
+        K_LEFT => abi::KEY_ARROW_LEFT,
+        K_RIGHT => abi::KEY_ARROW_RIGHT,
+        K_INS => abi::KEY_INSERT,
+        K_DEL => abi::KEY_DELETE,
+        K_HOME => abi::KEY_HOME,
+        K_END => abi::KEY_END,
+        K_PAGEUP => abi::KEY_PAGE_UP,
+        K_PAGEDOWN => abi::KEY_PAGE_DOWN,
+        K_K0 | K_KINS => abi::KEY_NUMPAD_0,
+        K_K1 | K_KEND => abi::KEY_NUMPAD_1,
+        K_K2 | K_KDOWN => abi::KEY_NUMPAD_2,
+        K_K3 | K_KPAGEDOWN => abi::KEY_NUMPAD_3,
+        K_K4 | K_KLEFT => abi::KEY_NUMPAD_4,
+        K_K5 | K_KORIGIN => abi::KEY_NUMPAD_5,
+        K_K6 | K_KRIGHT => abi::KEY_NUMPAD_6,
+        K_K7 | K_KHOME => abi::KEY_NUMPAD_7,
+        K_K8 | K_KUP => abi::KEY_NUMPAD_8,
+        K_K9 | K_KPAGEUP => abi::KEY_NUMPAD_9,
+        K_KDEL | K_KPOINT => abi::KEY_NUMPAD_DECIMAL,
+        K_KENTER => abi::KEY_NUMPAD_ENTER,
+        K_KPLUS => abi::KEY_NUMPAD_ADD,
+        K_KMINUS => abi::KEY_NUMPAD_SUBTRACT,
+        K_KMULTIPLY => abi::KEY_NUMPAD_MULTIPLY,
+        K_KDIVIDE => abi::KEY_NUMPAD_DIVIDE,
+        K_KCOMMA => abi::KEY_NUMPAD_COMMA,
+        K_KEQUAL => abi::KEY_NUMPAD_EQUAL,
+        K_F1 => abi::KEY_F1,
+        K_F2 => abi::KEY_F2,
+        K_F3 => abi::KEY_F3,
+        K_F4 => abi::KEY_F4,
+        K_F5 => abi::KEY_F5,
+        K_F6 => abi::KEY_F6,
+        K_F7 => abi::KEY_F7,
+        K_F8 => abi::KEY_F8,
+        K_F9 => abi::KEY_F9,
+        K_F10 => abi::KEY_F10,
+        K_F11 => abi::KEY_F11,
+        K_F12 => abi::KEY_F12,
+        K_F13 => abi::KEY_F13,
+        K_F14 => abi::KEY_F14,
+        K_F15 => abi::KEY_F15,
+        K_F16 => abi::KEY_F16,
+        K_F17 => abi::KEY_F17,
+        K_F18 => abi::KEY_F18,
+        K_F19 => abi::KEY_F19,
+        K_F20 => abi::KEY_F20,
+        K_F21 => abi::KEY_F21,
+        K_F22 => abi::KEY_F22,
+        K_F23 => abi::KEY_F23,
+        K_F24 => abi::KEY_F24,
+        K_F25 => abi::KEY_F25,
+        _ => abi::KEY_UNIDENTIFIED,
     }
 }
 
-fn convert_key(key: &mut i32, mut modifiers: i32, statep: &mut VTermModifier) -> VTermKey {
-    *key = unsimplify_key(*key, &mut modifiers);
-    convert_modifiers(key, modifiers, statep);
-
-    match *key {
-        K_BS => VTERM_KEY_BACKSPACE,
-        K_TAB | TAB => VTERM_KEY_TAB,
-        CTRL_M => VTERM_KEY_ENTER,
-        ESC => VTERM_KEY_ESCAPE,
-        K_UP => VTERM_KEY_UP,
-        K_DOWN => VTERM_KEY_DOWN,
-        K_LEFT => VTERM_KEY_LEFT,
-        K_RIGHT => VTERM_KEY_RIGHT,
-        K_INS => VTERM_KEY_INS,
-        K_DEL => VTERM_KEY_DEL,
-        K_HOME => VTERM_KEY_HOME,
-        K_END => VTERM_KEY_END,
-        K_PAGEUP => VTERM_KEY_PAGEUP,
-        K_PAGEDOWN => VTERM_KEY_PAGEDOWN,
-        K_K0 | K_KINS => VTERM_KEY_KP_0,
-        K_K1 | K_KEND => VTERM_KEY_KP_1,
-        K_K2 | K_KDOWN => VTERM_KEY_KP_2,
-        K_K3 | K_KPAGEDOWN => VTERM_KEY_KP_3,
-        K_K4 | K_KLEFT => VTERM_KEY_KP_4,
-        K_K5 | K_KORIGIN => VTERM_KEY_KP_5,
-        K_K6 | K_KRIGHT => VTERM_KEY_KP_6,
-        K_K7 | K_KHOME => VTERM_KEY_KP_7,
-        K_K8 | K_KUP => VTERM_KEY_KP_8,
-        K_K9 | K_KPAGEUP => VTERM_KEY_KP_9,
-        K_KDEL | K_KPOINT => VTERM_KEY_KP_PERIOD,
-        K_KENTER => VTERM_KEY_KP_ENTER,
-        K_KPLUS => VTERM_KEY_KP_PLUS,
-        K_KMINUS => VTERM_KEY_KP_MINUS,
-        K_KMULTIPLY => VTERM_KEY_KP_MULT,
-        K_KDIVIDE => VTERM_KEY_KP_DIVIDE,
-        K_F1 => vterm_key_function(1),
-        K_F2 => vterm_key_function(2),
-        K_F3 => vterm_key_function(3),
-        K_F4 => vterm_key_function(4),
-        K_F5 => vterm_key_function(5),
-        K_F6 => vterm_key_function(6),
-        K_F7 => vterm_key_function(7),
-        K_F8 => vterm_key_function(8),
-        K_F9 => vterm_key_function(9),
-        K_F10 => vterm_key_function(10),
-        K_F11 => vterm_key_function(11),
-        K_F12 => vterm_key_function(12),
-        K_F13 => vterm_key_function(13),
-        K_F14 => vterm_key_function(14),
-        K_F15 => vterm_key_function(15),
-        K_F16 => vterm_key_function(16),
-        K_F17 => vterm_key_function(17),
-        K_F18 => vterm_key_function(18),
-        K_F19 => vterm_key_function(19),
-        K_F20 => vterm_key_function(20),
-        K_F21 => vterm_key_function(21),
-        K_F22 => vterm_key_function(22),
-        K_F23 => vterm_key_function(23),
-        K_F24 => vterm_key_function(24),
-        K_F25 => vterm_key_function(25),
-        K_F26 => vterm_key_function(26),
-        K_F27 => vterm_key_function(27),
-        K_F28 => vterm_key_function(28),
-        K_F29 => vterm_key_function(29),
-        K_F30 => vterm_key_function(30),
-        K_F31 => vterm_key_function(31),
-        K_F32 => vterm_key_function(32),
-        K_F33 => vterm_key_function(33),
-        K_F34 => vterm_key_function(34),
-        K_F35 => vterm_key_function(35),
-        K_F36 => vterm_key_function(36),
-        K_F37 => vterm_key_function(37),
-        K_F38 => vterm_key_function(38),
-        K_F39 => vterm_key_function(39),
-        K_F40 => vterm_key_function(40),
-        K_F41 => vterm_key_function(41),
-        K_F42 => vterm_key_function(42),
-        K_F43 => vterm_key_function(43),
-        K_F44 => vterm_key_function(44),
-        K_F45 => vterm_key_function(45),
-        K_F46 => vterm_key_function(46),
-        K_F47 => vterm_key_function(47),
-        K_F48 => vterm_key_function(48),
-        K_F49 => vterm_key_function(49),
-        K_F50 => vterm_key_function(50),
-        K_F51 => vterm_key_function(51),
-        K_F52 => vterm_key_function(52),
-        K_F53 => vterm_key_function(53),
-        K_F54 => vterm_key_function(54),
-        K_F55 => vterm_key_function(55),
-        K_F56 => vterm_key_function(56),
-        K_F57 => vterm_key_function(57),
-        K_F58 => vterm_key_function(58),
-        K_F59 => vterm_key_function(59),
-        K_F60 => vterm_key_function(60),
-        K_F61 => vterm_key_function(61),
-        K_F62 => vterm_key_function(62),
-        K_F63 => vterm_key_function(63),
-        _ => VTERM_KEY_NONE,
-    }
-}
-
-fn mouse_action(
-    term_id: TermId,
-    button: i32,
-    row: i32,
-    col: i32,
-    pressed: bool,
-    mod_: VTermModifier,
-) {
-    with_vterm_mut(term_id, |vt| {
-        vterm_mouse_move(vt, row, col, mod_);
-        if button != 0 {
-            vterm_mouse_button(vt, button, pressed, mod_);
-        }
+fn send_mouse_report(term_id: TermId, action: u32, button: u32, row: i32, col: i32, mods: u16) {
+    let any_pressed =
+        with_term(term_id, |t| t.mouse_buttons != 0) || action == abi::MOUSE_ACTION_PRESS;
+    let bytes = with_ghostty_mut(term_id, |gt| {
+        gt.encode_mouse(
+            action,
+            (button != abi::MOUSE_BUTTON_UNKNOWN).then_some(button),
+            row.max(0) as u16,
+            col.max(0) as u16,
+            mods,
+            any_pressed,
+        )
+        .expect("encode_mouse")
     });
+    if !bytes.is_empty() {
+        terminal_send(term_id, &bytes);
+    }
 }
 
-fn send_mouse_event(term_id: TermId, mut c: i32) -> bool {
+fn mouse_action(term_id: TermId, button: u32, row: i32, col: i32, pressed: bool, mods: u16) {
+    let held = with_term(term_id, held_mouse_button);
+    send_mouse_report(term_id, abi::MOUSE_ACTION_MOTION, held, row, col, mods);
+
+    if button == abi::MOUSE_BUTTON_UNKNOWN {
+        return;
+    }
+
+    // Wheel buttons (4-7) are only pressed; other buttons are held until released.
+    if !(abi::MOUSE_BUTTON_FOUR..=abi::MOUSE_BUTTON_SEVEN).contains(&button) {
+        let changed = with_term_mut(term_id, |term| {
+            let old = term.mouse_buttons;
+            let mask = 1u32 << button;
+            term.mouse_buttons = if pressed { old | mask } else { old & !mask };
+            term.mouse_buttons != old
+        });
+        if !changed {
+            return;
+        }
+    }
+
+    let action = if pressed {
+        abi::MOUSE_ACTION_PRESS
+    } else {
+        abi::MOUSE_ACTION_RELEASE
+    };
+    send_mouse_report(term_id, action, button, row, col, mods);
+}
+
+fn send_mouse_event(term_id: TermId, c: i32, modifiers: i32) -> bool {
     let mut row = input_state().mouse_row.get();
     let mut col = input_state().mouse_col.get();
     let mut grid = input_state().mouse_grid.get();
     let mut is_term_mouse_win = false;
+
     if let Some(mouse_win) = mouse_find_win_inner(&mut grid, &mut row, &mut col) {
         is_term_mouse_win = (*mouse_win).buf().terminal.get() == term_id;
+        let tracking = with_ghostty(term_id, |gt| gt.mouse_tracking().expect("mouse_tracking"));
+        let (suspended, closed) = with_term(term_id, |t| (t.suspended, t.closed));
         let offset: i32;
-        let (suspended, closed, forward_mouse) =
-            with_term(term_id, |t| (t.suspended, t.closed, t.forward_mouse));
         if !suspended
             && !closed
-            && forward_mouse
-            && (*mouse_win).buf().terminal.get() == term_id
+            && tracking
+            && is_term_mouse_win
             && row >= 0
             && (grid > 1 || row + mouse_win.w_winbar_height.get() < mouse_win.w_height.get())
             && {
@@ -2363,27 +2272,26 @@ fn send_mouse_event(term_id: TermId, mut c: i32) -> bool {
             && (grid > 1 || col < mouse_win.w_width.get())
         {
             let (button, pressed) = match c {
-                K_LEFTDRAG | K_LEFTMOUSE => (1, true),
-                K_LEFTRELEASE => (1, false),
-                K_MIDDLEDRAG | K_MIDDLEMOUSE => (2, true),
-                K_MIDDLERELEASE => (2, false),
-                K_RIGHTDRAG | K_RIGHTMOUSE => (3, true),
-                K_RIGHTRELEASE => (3, false),
-                K_X1DRAG | K_X1MOUSE => (8, true),
-                K_X1RELEASE => (8, false),
-                K_X2DRAG | K_X2MOUSE => (9, true),
-                K_X2RELEASE => (9, false),
-                K_MOUSEDOWN => (4, true),
-                K_MOUSEUP => (5, true),
-                K_MOUSELEFT => (7, true),
-                K_MOUSERIGHT => (6, true),
-                K_MOUSEMOVE => (0, false),
+                K_LEFTDRAG | K_LEFTMOUSE => (abi::MOUSE_BUTTON_LEFT, true),
+                K_LEFTRELEASE => (abi::MOUSE_BUTTON_LEFT, false),
+                K_MIDDLEDRAG | K_MIDDLEMOUSE => (abi::MOUSE_BUTTON_MIDDLE, true),
+                K_MIDDLERELEASE => (abi::MOUSE_BUTTON_MIDDLE, false),
+                K_RIGHTDRAG | K_RIGHTMOUSE => (abi::MOUSE_BUTTON_RIGHT, true),
+                K_RIGHTRELEASE => (abi::MOUSE_BUTTON_RIGHT, false),
+                K_X1DRAG | K_X1MOUSE => (abi::MOUSE_BUTTON_EIGHT, true),
+                K_X1RELEASE => (abi::MOUSE_BUTTON_EIGHT, false),
+                K_X2DRAG | K_X2MOUSE => (abi::MOUSE_BUTTON_NINE, true),
+                K_X2RELEASE => (abi::MOUSE_BUTTON_NINE, false),
+                K_MOUSEDOWN => (abi::MOUSE_BUTTON_FOUR, true),
+                K_MOUSEUP => (abi::MOUSE_BUTTON_FIVE, true),
+                K_MOUSERIGHT => (abi::MOUSE_BUTTON_SIX, true),
+                K_MOUSELEFT => (abi::MOUSE_BUTTON_SEVEN, true),
+                K_MOUSEMOVE => (abi::MOUSE_BUTTON_UNKNOWN, false),
                 _ => return false,
             };
 
-            let mut mod_: VTermModifier = VTERM_MOD_NONE;
-            convert_modifiers(&mut c, input_state().mod_mask.get(), &mut mod_);
-            mouse_action(term_id, button, row, col - offset, pressed, mod_);
+            let mods = convert_modifiers(modifiers);
+            mouse_action(term_id, button, row, col - offset, pressed, mods);
             return false;
         }
 
@@ -2399,7 +2307,7 @@ fn send_mouse_event(term_id: TermId, mut c: i32) -> bool {
                 K_MOUSEDOWN => MSCR_DOWN,
                 K_MOUSELEFT => MSCR_LEFT,
                 K_MOUSERIGHT => MSCR_RIGHT,
-                _ => std::process::abort(),
+                _ => unreachable!(),
             };
 
             do_mousescroll(&mut cap);
@@ -2426,52 +2334,91 @@ fn send_mouse_event(term_id: TermId, mut c: i32) -> bool {
     true
 }
 
-fn fetch_row(term_id: TermId, term: &mut Terminal, row: i32, end_col: i32) {
-    let mut col: i32 = 0;
-    let mut pos: usize = 0;
-    let mut line_len: usize = 0;
+/// Copies the text of `cells` into `textbuf` and returns its byte length.
+/// Trims trailing blank cells unless they are styled.
+fn fetch_row_cells(cells: &mut RenderRowCells<'_>, end_col: i32, textbuf: &mut [u8]) -> usize {
+    let mut col = 0i32;
+    let mut pos = 0usize;
+    let mut line_len = 0usize;
+    let limit = textbuf.len().saturating_sub(MAX_SCHAR_SIZE);
 
-    while col < end_col {
-        let mut cell = VTermScreenCell::default();
-        fetch_cell(term_id, term, row, col, &mut cell);
-        if cell.schar != 0 {
-            pos += schar_get_bytes(&mut term.textbuf[pos..], cell.schar);
-            line_len = pos;
-        } else {
-            term.textbuf[pos] = b' ';
-            pos += 1;
+    while col < end_col && pos < limit && cells.next_cell() {
+        let cell = cells.raw_cell().expect("raw_cell");
+        let wide = cell.wide().expect("cell.wide");
+        if wide != abi::CELL_WIDE_SPACER_TAIL {
+            let len = cell_text(cells, &mut textbuf[pos..]);
+            if len > 0 {
+                pos += len;
+                line_len = pos;
+            } else {
+                textbuf[pos] = b' ';
+                pos += 1;
+                if cells.has_styling().expect("has_styling") {
+                    line_len = pos;
+                }
+            }
         }
-        col += i32::from(cell.width);
+        col += 1;
     }
 
-    term.textbuf[line_len] = 0;
+    line_len
 }
 
-fn fetch_cell(
+/// Mirrors Ghostty scrollback rows `[row, end)` into `buf`.
+fn mirror_scrollback_rows(
     term_id: TermId,
-    term: &Terminal,
-    row: i32,
-    col: i32,
-    cell: &mut VTermScreenCell,
-) -> bool {
-    if row < 0 {
-        let sbrow = &term.sb_buffer[(-row - 1) as usize];
-        if (col as usize) < sbrow.len() {
-            *cell = sbrow[col as usize];
-        } else {
-            *cell = VTermScreenCell {
-                schar: 0,
-                width: 1,
-                ..Default::default()
-            };
-            return false;
-        }
-    } else {
-        with_vterm(term_id, |vt| {
-            vterm_screen_get_cell(vt.screen_ref(), VTermPos { row, col }, cell);
+    buf: &FileBuf,
+    mut row: usize,
+    end: usize,
+    insert: bool,
+) {
+    let (width, height) = with_term(term_id, |t| (t.width, t.height.max(1) as usize));
+    let mut textbuf = [0u8; TEXTBUF_SIZE];
+    let mut chunk_lines: Vec<Vec<u8>> = Vec::with_capacity(height);
+
+    while row < end {
+        let chunk_end = (row + height).min(end);
+        let chunk_count = (chunk_end - row) as u16;
+        chunk_lines.clear();
+
+        with_ghostty_mut(term_id, |gt| {
+            gt.scroll_viewport_row(row).expect("scroll_viewport_row");
+            gt.refresh_render_state_only(false)
+                .expect("refresh_render_state_only");
+            gt.for_each_render_row(0, chunk_count, |_, cells| {
+                if let Some(cells) = cells {
+                    let len = fetch_row_cells(cells, width, &mut textbuf);
+                    chunk_lines.push(textbuf[..len].to_vec());
+                }
+            })
+            .expect("for_each_render_row");
         });
+
+        let fetched = chunk_lines.len();
+        for line in &chunk_lines {
+            let linenr = row as Linenr + 1;
+            if insert {
+                ml_append_buf(buf, row as Linenr, line, 0, false);
+                appended_lines_buf(buf, row as Linenr, 1);
+            } else if linenr <= buf.b_ml.ml_line_count.get() {
+                ml_replace_buf(buf, linenr, line, true, false);
+            } else {
+                let count = buf.b_ml.ml_line_count.get();
+                ml_append_buf(buf, count, line, 0, false);
+                appended_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
+            }
+            row += 1;
+        }
+        if fetched < chunk_count as usize {
+            break;
+        }
     }
-    true
+
+    with_ghostty_mut(term_id, |gt| {
+        gt.scroll_viewport_bottom().expect("scroll_viewport_bottom");
+        gt.refresh_render_state_only(true)
+            .expect("refresh_render_state_only");
+    });
 }
 
 fn invalidate_terminal(term_id: TermId, term: &mut Terminal, start_row: i32, end_row: i32) {
@@ -2480,7 +2427,9 @@ fn invalidate_terminal(term_id: TermId, term: &mut Terminal, start_row: i32, end
         term.invalid_end = term.invalid_end.max(end_row);
     }
 
-    if term.synchronized_output {
+    // During synchronized output (mode 2026), accumulate damage but defer
+    // the actual refresh until the synchronized update ends. A resize ends it.
+    if term.synchronized_output && !term.pending.resize {
         return;
     }
 
@@ -2490,6 +2439,59 @@ fn invalidate_terminal(term_id: TermId, term: &mut Terminal, start_row: i32, end
             time_watcher_start(timer, REFRESH_DELAY, 0);
         });
         REFRESH_PENDING.set(true);
+    }
+}
+
+fn update_render_state(term_id: TermId) {
+    let (update, fallback_cursor) = with_ghostty_mut(term_id, |gt| {
+        let update = gt.update_render_state().expect("update_render_state");
+        let fallback = if update.cursor.viewport_has_value {
+            None
+        } else {
+            Some(gt.cursor_pos().expect("cursor_pos"))
+        };
+        (update, fallback)
+    });
+
+    with_term_mut(term_id, |term| {
+        if update.cursor.viewport_has_value {
+            term.cursor.col = i32::from(update.cursor.viewport_x);
+            term.cursor.row = i32::from(update.cursor.viewport_y);
+        } else if let Some((row, col)) = fallback_cursor {
+            term.cursor.row = i32::from(row);
+            term.cursor.col = i32::from(col);
+        }
+        if term.cursor.blink != update.cursor.blinking
+            || term.cursor.shape != update.cursor.visual_style
+        {
+            term.pending.cursor = true;
+        }
+        term.cursor.visible = update.cursor.visible;
+        term.cursor.blink = update.cursor.blinking;
+        term.cursor.shape = update.cursor.visual_style;
+        term.in_altscreen = update.in_altscreen;
+
+        if let Some(dirty) = update.dirty_rows {
+            term.invalid_start = term.invalid_start.min(i32::from(dirty.start));
+            term.invalid_end = term.invalid_end.max(i32::from(dirty.end));
+        }
+    });
+}
+
+fn flush_refresh(term_id: TermId) {
+    let was_invalidated = INVALIDATED_TERMINALS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|&t| t == term_id) {
+            list.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    });
+    if was_invalidated {
+        block_autocmds();
+        refresh_terminal(term_id);
+        unblock_autocmds();
     }
 }
 
@@ -2504,15 +2506,22 @@ fn refresh_terminal(term_id: TermId) {
     };
     let ml_before = buf.b_ml.ml_line_count.get();
 
-    let resized = refresh_size(term_id);
-    // Snapshot at refresh time, so a user can keep browsing while a synchronized
-    // redraw is arriving in separate writes.
-    let reading = with_term_mut(term_id, |term| {
-        std::mem::take(&mut term.sync_scrollback_cleared)
-            .then_some((term.sb_deleted - term.old_sb_deleted).min(ml_before as usize) as Linenr)
-    })
-    .map(|deleted| view::ReadingViews::capture(term_id, &buf, deleted));
-    refresh_scrollback(term_id, &buf);
+    let mut anchors = Vec::new();
+    let resized = refresh_size(term_id, &buf, &mut anchors);
+    update_render_state(term_id);
+
+    let (in_altscreen, sync_redraw) = with_term_mut(term_id, |term| {
+        let sr = std::mem::take(&mut term.sync_scrollback_redraw);
+        (term.in_altscreen, sr)
+    });
+    let reading = if sync_redraw && !resized && !in_altscreen {
+        let deleted = count_dropped_rows(term_id).min((ml_before - 1).max(0) as usize) as Linenr;
+        (deleted > 0).then(|| view::ReadingViews::capture(term_id, &buf, deleted))
+    } else {
+        None
+    };
+
+    refresh_scrollback(term_id, &buf, resized);
     refresh_screen(term_id, &buf);
 
     let reading = reading.map(|views| views.unmoved(term_id, &buf));
@@ -2521,6 +2530,7 @@ fn refresh_terminal(term_id: TermId) {
     if let Some(reading) = reading {
         reading.restore(&buf);
     }
+    restore_window_views(&buf, anchors);
 
     if resized {
         for tp in for_all_tabpages_ptr() {
@@ -2572,18 +2582,18 @@ fn refresh_cursor(term_id: TermId, cursor_visible: &mut bool) {
         }
 
         match shape {
-            VTERM_PROP_CURSORSHAPE_BLOCK => {
+            abi::CURSOR_STYLE_BLOCK | abi::CURSOR_STYLE_BLOCK_HOLLOW => {
                 tbl[SHAPE_IDX_TERM].shape = CursorShape::ShapeBlock;
             }
-            VTERM_PROP_CURSORSHAPE_UNDERLINE => {
+            abi::CURSOR_STYLE_UNDERLINE => {
                 tbl[SHAPE_IDX_TERM].shape = CursorShape::ShapeHor;
                 tbl[SHAPE_IDX_TERM].percentage = 20;
             }
-            VTERM_PROP_CURSORSHAPE_BAR_LEFT => {
+            abi::CURSOR_STYLE_BAR => {
                 tbl[SHAPE_IDX_TERM].shape = CursorShape::ShapeVer;
                 tbl[SHAPE_IDX_TERM].percentage = 25;
             }
-            _ => {}
+            _ => unreachable!("invalid GhosttyCursorStyle"),
         }
     });
 
@@ -2600,7 +2610,7 @@ pub(crate) fn refresh_timer_cb() {
     let to_refresh = INVALIDATED_TERMINALS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
 
     for term_id in to_refresh {
-        if !with_term(term_id, |t| t.synchronized_output) {
+        if with_term(term_id, |t| !t.synchronized_output || t.pending.resize) {
             refresh_terminal(term_id);
         }
     }
@@ -2608,161 +2618,260 @@ pub(crate) fn refresh_timer_cb() {
     unblock_autocmds();
 }
 
-fn refresh_size(term_id: TermId) -> bool {
-    if with_term(term_id, |t| !t.pending.resize || t.closed) {
-        return false;
-    }
-
-    let mut width: i32 = 0;
-    let mut height: i32 = 0;
-    with_vterm(term_id, |vt| vterm_get_size(vt, &mut height, &mut width));
-    let chan = with_term_mut(term_id, |term| {
+fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAnchor>) -> bool {
+    let target = with_term_mut(term_id, |term| {
+        if !term.pending.resize || term.closed {
+            return None;
+        }
         term.pending.resize = false;
-        term.invalid_start = 0;
-        term.invalid_end = height;
-        term.channel_mut()
+        let width = term.pending.width;
+        let height = term.pending.height;
+        if i32::from(width) == term.width && i32::from(height) == term.height {
+            return None;
+        }
+        Some((width, height))
     });
-    channel_term_resize(width as u16, height as u16, &chan);
+    let Some((width, height)) = target else {
+        return false;
+    };
+
+    anchor_window_views(term_id, buf, anchors);
+
+    with_ghostty_mut(term_id, |gt| {
+        // Reflow changes the "size" of each row; don't prune until the new size is in place.
+        gt.set_scrollback_max_bytes(usize::MAX)
+            .expect("set_scrollback_max_bytes");
+        gt.resize(width, height).expect("ghostty resize");
+        gt.set_mouse_encoder_size(width, height)
+            .expect("set_mouse_encoder_size");
+    });
+    // Flush any DEC 2048 in-band resize report generated synchronously by `gt.resize()`.
+    drain_ghostty_events(term_id);
+
+    let chan = with_term_mut(term_id, |term| {
+        term.width = i32::from(width);
+        term.height = i32::from(height);
+        term.invalid_start = 0;
+        term.invalid_end = term.height;
+        term.channel()
+    });
+    set_scrollback_limit(term_id, buf.b_p_scbk.get() as usize, true);
+    channel_term_resize(width, height, &chan);
     true
 }
 
-pub fn on_scrollback_option_changed(term_id: TermId) {
-    if with_term(term_id, |t| t.sb_allocated) {
+/// Sets Ghostty's scrollback byte limit to fit `lines` rows of history plus the screen,
+/// at the widest possible window width (`'columns'`, minimum 80).
+fn set_scrollback_limit(term_id: TermId, lines: usize, keep_history: bool) {
+    let lines = lines.min(SB_MAX as usize);
+    let height = with_term(term_id, |t| t.height);
+    with_ghostty_mut(term_id, |gt| {
+        let mem = gt.memory_usage().expect("memory_usage");
+        debug_assert!(mem.primary_pages > 0);
+        let page_bytes = mem.primary_resident_bytes / mem.primary_pages.max(1);
+        let cols = u64::from(screen_state().columns_global.get().max(80) as u32);
+        let row_bytes = (8 + 8 * cols) * 9 / 8;
+        let mut max_bytes = (lines as u64 + height.max(0) as u64) * row_bytes + 2 * page_bytes;
+        if keep_history {
+            max_bytes = max_bytes.max(mem.primary_resident_bytes);
+        }
+        gt.set_scrollback_max_bytes(max_bytes.min(usize::MAX as u64) as usize)
+            .expect("set_scrollback_max_bytes");
+    });
+}
+
+pub fn on_scrollback_option_changed(term_id: TermId, limit: usize, force_refresh: bool) {
+    set_scrollback_limit(term_id, limit, false);
+    if force_refresh {
         refresh_terminal(term_id);
     }
 }
 
-fn adjust_scrollback(term: &mut Terminal, buf: &FileBuf) {
-    if buf.b_p_scbk.get() < 1 {
-        buf.b_p_scbk.set(SB_MAX);
+fn delete_scrollback_lines(buf: &FileBuf, count: usize) {
+    let max_delete = (buf.b_ml.ml_line_count.get() - 1).max(0) as usize;
+    let count = count.min(max_delete);
+    if count == 0 {
+        return;
     }
-    let scbk = buf.b_p_scbk.get() as usize;
-    debug_assert!(term.sb_buffer.len() < usize::MAX);
-    if term.sb_pending > 0 {
-        std::process::abort();
+    mark_adjust_buf(
+        buf,
+        1,
+        count as Linenr,
+        MAXLNUM,
+        -(count as Linenr),
+        true,
+        K_MARK_ADJUST_TERM,
+        K_EXTMARK_UNDO,
+    );
+    for _ in 0..count {
+        ml_delete_buf(buf, 1, false);
     }
-
-    if scbk < term.sb_buffer.len() {
-        let diff = term.sb_buffer.len() - scbk;
-        for _ in 0..diff {
-            ml_delete_buf(buf, 1, false);
-            term.sb_buffer.pop_back();
-        }
-        mark_adjust_buf(
-            buf,
-            1,
-            diff as Linenr,
-            MAXLNUM,
-            -(diff as Linenr),
-            true,
-            K_MARK_ADJUST_TERM,
-            K_EXTMARK_UNDO,
-        );
-        deleted_lines_buf(buf, 1, diff as Linenr);
-    }
-
-    term.sb_size = scbk;
+    deleted_lines_buf(buf, 1, count as Linenr);
 }
 
-fn refresh_scrollback(term_id: TermId, buf: &FileBuf) {
-    let chan = with_term(term_id, |t| t.channel_mut());
+fn refresh_scrollback(term_id: TermId, buf: &FileBuf, resized: bool) {
+    let chan = with_term(term_id, |t| t.channel());
     channel_term_read_pause(true, &chan);
 
-    let mut width: i32 = 0;
-    let mut height: i32 = 0;
-    with_vterm(term_id, |vt| vterm_get_size(vt, &mut height, &mut width));
+    let (in_altscreen, height, prev_scrollback_rows) =
+        with_term(term_id, |t| (t.in_altscreen, t.height, t.scrollback_rows));
 
-    with_term_mut(term_id, |term| {
-        let mut deleted = (term.sb_deleted - term.old_sb_deleted) as Linenr;
-        deleted = deleted.min(buf.b_ml.ml_line_count.get());
-        mark_adjust_buf(
-            buf,
-            1,
-            deleted,
-            MAXLNUM,
-            -deleted,
-            true,
-            K_MARK_ADJUST_TERM,
-            K_EXTMARK_UNDO,
-        );
-        term.old_sb_deleted = term.sb_deleted;
-
-        let mut old_height = term.old_height;
-
-        while deleted > 0 && buf.b_ml.ml_line_count.get() > old_height {
-            ml_delete_buf(buf, 1, false);
-            deleted_lines_buf(buf, 1, 1);
-            deleted -= 1;
-        }
-
-        old_height = old_height.min(buf.b_ml.ml_line_count.get());
-        while term.sb_pending > 0 {
-            fetch_row(term_id, term, -term.sb_pending, width);
-            let buf_index = buf.b_ml.ml_line_count.get() - old_height;
-            let line_bytes = crate::memory::bytes_until_nul(&term.textbuf);
-            ml_append_buf(buf, buf_index, line_bytes, 0, false);
-            appended_lines_buf(buf, buf_index, 1);
-            term.sb_pending -= 1;
-        }
-
-        let max_line_count = term.sb_buffer.len() as i32 + height;
-        loop {
-            if buf.b_ml.ml_line_count.get() <= max_line_count {
-                break;
+    if in_altscreen {
+        let mut target_line_count = (prev_scrollback_rows + height as usize) as Linenr;
+        for tp in for_all_tabpages_ptr() {
+            for wp in for_all_windows_in_tab_ptr(&tp) {
+                if !is_ctx_win(&wp) && wp.w_buffer.get() == buf {
+                    target_line_count = target_line_count.max(
+                        (prev_scrollback_rows + wp.w_view_height.get().max(0) as usize) as Linenr,
+                    );
+                }
             }
-            ml_delete_buf(buf, buf.b_ml.ml_line_count.get(), false);
+        }
+        while buf.b_ml.ml_line_count.get() > target_line_count && buf.b_ml.ml_line_count.get() > 1 {
+            let last = buf.b_ml.ml_line_count.get();
+            ml_delete_buf(buf, last, false);
             deleted_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
         }
+        while buf.b_ml.ml_line_count.get() < target_line_count {
+            let last = buf.b_ml.ml_line_count.get();
+            ml_append_buf(buf, last, b"", 0, false);
+            appended_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
+        }
+        channel_term_read_pause(false, &chan);
+        return;
+    }
 
-        adjust_scrollback(term, buf);
-    });
+    let scrollback_rows = get_history_rows(term_id);
+    let mut old_scrollback_rows = prev_scrollback_rows;
+    with_term_mut(term_id, |t| t.scrollback_rows = scrollback_rows);
 
-    let chan = with_term(term_id, |t| t.channel_mut());
+    if !resized {
+        let dropped = count_dropped_rows(term_id);
+        delete_scrollback_lines(buf, dropped);
+        old_scrollback_rows -= dropped.min(old_scrollback_rows);
+
+        if old_scrollback_rows < scrollback_rows {
+            mirror_scrollback_rows(term_id, buf, old_scrollback_rows, scrollback_rows, true);
+        } else {
+            delete_scrollback_lines(buf, old_scrollback_rows - scrollback_rows);
+        }
+    }
+
+    let target_line_count = (scrollback_rows + height as usize) as Linenr;
+    while buf.b_ml.ml_line_count.get() < target_line_count {
+        let last = buf.b_ml.ml_line_count.get();
+        ml_append_buf(buf, last, b"", 0, false);
+        appended_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
+    }
+    if resized && scrollback_rows >= old_scrollback_rows {
+        while buf.b_ml.ml_line_count.get() > target_line_count {
+            let last = buf.b_ml.ml_line_count.get();
+            ml_delete_buf(buf, last, false);
+            deleted_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
+        }
+    } else if buf.b_ml.ml_line_count.get() > target_line_count {
+        delete_scrollback_lines(
+            buf,
+            (buf.b_ml.ml_line_count.get() - target_line_count) as usize,
+        );
+    }
+
+    if resized {
+        mirror_scrollback_rows(term_id, buf, 0, scrollback_rows, false);
+        if scrollback_rows > 0 {
+            changed_lines(buf, 1, 0, scrollback_rows as Linenr + 1, 0, true);
+        }
+    }
+
+    set_scrollback_anchors(term_id);
     channel_term_read_pause(false, &chan);
 }
 
+fn set_scrollback_anchors(term_id: TermId) {
+    let cursor_row = with_term(term_id, |t| t.cursor.row.max(0) as u32);
+    with_ghostty(term_id, |gt| {
+        with_term_mut(term_id, |term| {
+            for (i, anchor) in term.scrollback_anchors.iter_mut().enumerate() {
+                let point = Point::active(0, if i == 0 { 0 } else { cursor_row });
+                anchor.ref_.set(gt, point).expect("tracked_grid_ref_set");
+                let coord = anchor
+                    .ref_
+                    .point(abi::POINT_TAG_SCREEN)
+                    .expect("tracked_grid_ref_point")
+                    .expect("anchor screen point");
+                anchor.row = coord.y as usize;
+            }
+        });
+    });
+}
+
+fn count_dropped_rows(term_id: TermId) -> usize {
+    with_term(term_id, |term| {
+        for anchor in &term.scrollback_anchors {
+            if let Some(coord) = anchor
+                .ref_
+                .point(abi::POINT_TAG_SCREEN)
+                .expect("tracked_grid_ref_point")
+            {
+                let cur = coord.y as usize;
+                return anchor.row.saturating_sub(cur);
+            }
+        }
+        usize::MAX
+    })
+}
+
 fn refresh_screen(term_id: TermId, buf: &FileBuf) {
-    let mut changed: i32 = 0;
-    let mut added: i32 = 0;
-    let mut height: i32 = 0;
-    let mut width: i32 = 0;
-    with_vterm(term_id, |vt| vterm_get_size(vt, &mut height, &mut width));
-
-    let Some((change_start, change_end)) = with_term_mut(term_id, |term| {
-        term.invalid_end = term.invalid_end.min(height);
-
+    let Some((start, end, width, scrollback_rows)) = with_term_mut(term_id, |term| {
+        term.invalid_end = term.invalid_end.min(term.height);
         if term.invalid_start >= term.invalid_end {
             term.invalid_start = i32::MAX;
             term.invalid_end = -1;
             return None;
         }
-
-        let mut r = term.invalid_start;
-        let mut linenr = row_to_linenr(term, r);
-        while r < term.invalid_end {
-            fetch_row(term_id, term, r, width);
-            let line_bytes = crate::memory::bytes_until_nul(&term.textbuf);
-
-            if linenr <= buf.b_ml.ml_line_count.get() {
-                ml_replace_buf(buf, linenr, line_bytes, true, false);
-                changed += 1;
-            } else {
-                ml_append_buf(buf, linenr - 1, line_bytes, 0, false);
-                added += 1;
-            }
-            r += 1;
-            linenr += 1;
-        }
-        term.old_height = height;
-
-        let change_start = row_to_linenr(term, term.invalid_start);
-        let change_end = change_start + changed;
+        let start = term.invalid_start.max(0);
+        let end = term.invalid_end;
         term.invalid_start = i32::MAX;
         term.invalid_end = -1;
-        Some((change_start, change_end))
+        Some((start, end, term.width, term.scrollback_rows))
     }) else {
         return;
     };
+
+    let mut textbuf = [0u8; TEXTBUF_SIZE];
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity((end - start) as usize);
+    with_ghostty(term_id, |gt| {
+        gt.for_each_render_row(start as u16, end as u16, |_, cells| {
+            if let Some(cells) = cells {
+                let len = fetch_row_cells(cells, width, &mut textbuf);
+                rows.push(textbuf[..len].to_vec());
+            } else {
+                rows.push(Vec::new());
+            }
+        })
+        .expect("for_each_render_row");
+    });
+
+    let mut changed = 0i32;
+    let mut added = 0i32;
+    for (offset, line) in rows.iter().enumerate() {
+        let r = start + offset as i32;
+        let linenr = row_to_linenr(scrollback_rows, r);
+        while buf.b_ml.ml_line_count.get() < linenr - 1 {
+            ml_append_buf(buf, buf.b_ml.ml_line_count.get(), b"", 0, false);
+            added += 1;
+        }
+        if linenr <= buf.b_ml.ml_line_count.get() {
+            ml_replace_buf(buf, linenr, line, true, false);
+            changed += 1;
+        } else {
+            ml_append_buf(buf, linenr - 1, line, 0, false);
+            added += 1;
+        }
+    }
+
+    let change_start = row_to_linenr(scrollback_rows, start);
+    let change_end = change_start + changed;
     changed_lines(buf, change_start, 0, change_end, added, true);
 }
 
@@ -2805,18 +2914,85 @@ fn adjust_topline_cursor(term_id: TermId, buf: &FileBuf, added: i32) {
     });
 }
 
-#[inline]
-fn row_to_linenr(term: &Terminal, row: i32) -> i32 {
-    if row != i32::MAX {
-        row + term.sb_buffer.len() as i32 + 1
-    } else {
-        i32::MAX
+fn track_buffer_cell(
+    term_id: TermId,
+    width: i32,
+    lnum: Linenr,
+    vcol: Colnr,
+    dropped: usize,
+) -> Option<TrackedGridRef> {
+    if dropped == usize::MAX || lnum <= 0 || (lnum as usize) <= dropped {
+        return None;
+    }
+    let x = vcol.clamp(0, (width - 1).max(0)) as u16;
+    let y = (lnum as usize - 1 - dropped) as u32;
+    with_ghostty(term_id, |gt| {
+        gt.track_point(Point::screen(x, y)).ok().flatten()
+    })
+}
+
+fn anchor_window_views(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAnchor>) {
+    let (in_altscreen, width) = with_term(term_id, |t| (t.in_altscreen, t.width));
+    if in_altscreen {
+        return;
+    }
+
+    let dropped = count_dropped_rows(term_id);
+    for tp in for_all_tabpages_ptr() {
+        for wp in for_all_windows_in_tab_ptr(&tp) {
+            if wp.w_buffer.get() != buf
+                || is_ctx_win(&wp)
+                || (wp == curwin() && is_focused(term_id))
+                || wp.w_cursor.get().lnum == buf.b_ml.ml_line_count.get()
+            {
+                continue;
+            }
+            let mut cursor_pos = wp.w_cursor.get();
+            let mut cursor_vcol: Colnr = 0;
+            getvcol(&wp, &mut cursor_pos, Some(&mut cursor_vcol), None, None, 0);
+            if let Some(topline) = track_buffer_cell(term_id, width, wp.w_topline.get(), 0, dropped)
+                && let Some(cursor) =
+                    track_buffer_cell(term_id, width, cursor_pos.lnum, cursor_vcol, dropped)
+            {
+                anchors.push(TerminalViewAnchor {
+                    win: wp.handle,
+                    topline,
+                    cursor,
+                });
+            }
+        }
+    }
+}
+
+fn restore_window_views(buf: &FileBuf, anchors: Vec<TerminalViewAnchor>) {
+    for anchor in anchors {
+        if let Some(wp) = handle_get_window_opt(anchor.win)
+            && wp.w_buffer.get() == buf
+            && let Ok(Some(top)) = anchor.topline.point(abi::POINT_TAG_SCREEN)
+            && let Ok(Some(cursor)) = anchor.cursor.point(abi::POINT_TAG_SCREEN)
+        {
+            let line_count = buf.b_ml.ml_line_count.get();
+            set_topline(&wp, (top.y as Linenr + 1).min(line_count));
+            let lnum = (cursor.y as Linenr + 1).min(line_count);
+            let col = vcol2col(&wp, lnum, Colnr::from(cursor.x), None);
+            wp.w_cursor.set(CursorPos {
+                lnum,
+                col,
+                coladd: 0,
+            });
+            wp.w_set_curswant.set(true);
+            mb_check_adjust_col(&wp);
+        }
     }
 }
 
 #[inline]
-fn linenr_to_row(term: &Terminal, linenr: i32) -> i32 {
-    linenr - term.sb_buffer.len() as i32 - 1
+fn row_to_linenr(scrollback_rows: usize, row: i32) -> i32 {
+    if row != i32::MAX {
+        row + scrollback_rows as i32 + 1
+    } else {
+        i32::MAX
+    }
 }
 
 #[inline]
@@ -2824,13 +3000,15 @@ fn is_focused(term_id: TermId) -> bool {
     (edit_state().state_global.get() & MODE_TERMINAL) != 0 && curbuf().terminal.get() == term_id
 }
 
-fn get_config_string(buf: &FileBuf, key: &[u8]) -> Option<std::ffi::CString> {
+fn get_config_string(buf: &FileBuf, key: &[u8]) -> Option<CString> {
     let key_str = NvimString::from_bytes(key);
-    let mut obj =
+    let obj =
         dict_get_value(Some(&*buf.b_vars()), key_str.clone()).unwrap_or_else(|_| Object::new());
-    if matches!(obj, Object::Nil) {
-        obj = dict_get_value(Some(&*get_globvar_dict()), key_str).unwrap_or_else(|_| Object::new());
-    }
+    let obj = if matches!(obj, Object::Nil) {
+        dict_get_value(Some(&*get_globvar_dict()), key_str).unwrap_or_else(|_| Object::new())
+    } else {
+        obj
+    };
     if let Object::String(value) = &obj {
         return Some(crate::memory::bytes_to_cstring(value.cstr_bytes()));
     }

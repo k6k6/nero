@@ -63,7 +63,10 @@ use crate::spell::{
 use crate::spellfile::spell_check_msm;
 use crate::spellsuggest::{spell_apply_sps, spell_check_sps};
 use crate::strings::{format_to_buf, gettext, vim_strchr};
-use crate::terminal::terminal_notify_theme;
+use crate::terminal::{
+    terminal_notify_theme, terminal_update_colors, terminal_update_colors_all,
+    terminal_update_default_cursor_all,
+};
 use crate::ui::ui_has;
 use crate::window::{FcsChars, LcsChars, WinInfoInfo, check_colorcolumn, global_stl_height};
 use crate::winfloat::{win_config_float, win_previewpopup_config};
@@ -1431,6 +1434,7 @@ pub fn did_set_background<'a>(args: &mut Optset<'a>) -> Option<&'a CStr> {
     for buf in for_all_buffers_ptr() {
         if let Some(term) = buf.terminal_opt() {
             terminal_notify_theme(term, dark);
+            terminal_update_colors(term);
         }
     }
 
@@ -2306,6 +2310,8 @@ pub fn did_set_guicursor<'a>(_args: &mut Optset<'a>) -> Option<&'a CStr> {
     if let Some(errmsg) = parse_shape_opt(SHAPE_CURSOR) {
         return Some(errmsg);
     }
+    terminal_update_colors_all();
+    terminal_update_default_cursor_all();
     if edit_state().visual_global.active.get() {
         redraw_winline(&crate::globals::curwin(), curwin().w_cursor.get().lnum);
     }

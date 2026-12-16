@@ -5,12 +5,11 @@ local Screen = require('test.functional.ui.screen')
 local describe, it, before_each = t.describe, t.it, t.before_each
 local api, eq, exec_lua = n.api, t.eq, n.exec_lua
 
-describe(':terminal experimental libghostty-vt backend', function()
+describe(':terminal libghostty-vt backend', function()
   local screen
 
   before_each(function()
     n.clear()
-    t.skip(n.fn.has('ghostty-vt') == 0, 'requires a build with --features ghostty-vt')
     n.command('set laststatus=0 cmdheight=0')
     screen = Screen.new(30, 6)
   end)
@@ -55,7 +54,7 @@ describe(':terminal experimental libghostty-vt backend', function()
     local chan = api.nvim_open_term(0, {})
     local combining = ('a̳'):sub(2)
     api.nvim_chan_send(chan, 'a' .. combining:rep(20) .. '!')
-    expect_lines({ 'a' .. combining:rep(14) .. '!' })
+    expect_lines({ 'a' .. combining:rep(15) .. '!' })
   end)
 
   it('restores the primary screen after leaving the alternate screen', function()
@@ -78,12 +77,12 @@ describe(':terminal experimental libghostty-vt backend', function()
     eq('x color', api.nvim_buf_get_lines(0, 0, 1, true)[1])
   end)
 
-  it('uses the existing ANSI, color cube, and grayscale palette', function()
+  it('uses Ghostty default ANSI, color cube, and grayscale palette', function()
     screen:set_default_attr_ids({
-      [1] = { foreground = 0xe00000, fg_indexed = true },
-      [2] = { foreground = 0xffff40, fg_indexed = true },
-      [3] = { foreground = 0x333333, fg_indexed = true },
-      [4] = { foreground = 0x0b0b0b, fg_indexed = true },
+      [1] = { foreground = 0xcc6666, fg_indexed = true },
+      [2] = { foreground = 0xe7c547, fg_indexed = true },
+      [3] = { foreground = 0x5f5f5f, fg_indexed = true },
+      [4] = { foreground = 0x121212, fg_indexed = true },
     })
     local chan = api.nvim_open_term(0, {})
     api.nvim_chan_send(
@@ -194,5 +193,20 @@ describe(':terminal experimental libghostty-vt backend', function()
     }, exec_lua('return _G.ghostty_requests'))
     eq('title', api.nvim_buf_get_var(0, 'term_title'))
     expect_lines({ 'abcRR' })
+  end)
+
+  it('reports editor XTVERSION instead of libghostty default', function()
+    local chan = exec_lua(function()
+      _G.ghostty_reply = ''
+      return vim.api.nvim_open_term(0, {
+        on_input = function(_, _, _, data)
+          _G.ghostty_reply = _G.ghostty_reply .. data
+        end,
+      })
+    end)
+    api.nvim_chan_send(chan, '\027[>q')
+    local reply = exec_lua('return _G.ghostty_reply')
+    t.matches('^\027P>|Neovim %d+%.%d+%.%d+.*\027\\$', reply)
+    eq(nil, reply:lower():find('ghostty', 1, true))
   end)
 end)

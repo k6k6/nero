@@ -96,78 +96,49 @@ Run `:checkhealth nero` in the installed editor. For machine-readable details:
 ```
 
 This reports the executable, build commit/profile/target/compiler, Neovim sync
-baseline, selected runtime, terminal backend, actual loaded Ghostty library,
-and each Nero compatibility extension. Library Kitty graphics support is
-reported separately: Nero currently does not render images.
+baseline, selected runtime, terminal backend (`ghostty-vt`), and actual loaded
+`libghostty-vt` library. Library Kitty graphics support is reported separately:
+Nero currently does not render images.
 
 ## Reproducible Ghostty build
 
-You can continue reusing a system library:
+Nero links directly against official, unpatched `libghostty-vt` 1.1+ (`deps.txt`).
+By default, `cargo xtask deps` (and normal `cargo` builds when Zig **0.17.x** is
+installed) builds `libghostty-vt` into `.deps/usr` and statically links it into
+the `nero` executable with zero extra runtime library dependencies. If Zig is
+absent or `USE_BUNDLED=0` is set, Nero falls back to a system-installed shared
+library discovered via `pkg-config`, or you can point `GHOSTTY_VT_LIB_DIR` at a
+custom build:
 
 ```sh
-cargo xtask install --ghostty-vt
-# Or select a specific external library:
-GHOSTTY_VT_LIB_DIR="$HOME/.local/opt/libghostty-vt-nero/lib" \
-  cargo xtask install --ghostty-vt
+cargo xtask install
+# Or select a specific external library (set NERO_GHOSTTY_LINK_KIND=static|dynamic to override):
+GHOSTTY_VT_LIB_DIR="$PWD/target/ghostty-vt/stock/lib" \
+  cargo xtask install
 ```
 
-To reproduce the patched library, use Zig **0.17.0**, `curl`, `tar`, and `patch`.
-The [lock file](src/nvim/vterm/patches/ghostty.lock.json) records the source
-commit and archive SHA256, every dependency archive, patch SHA256, and the
-tested Linux x86_64 Zig distribution. Download that toolchain from the locked
-URL and verify its SHA256, or supply an existing Zig 0.17.0 executable:
+To build a standalone copy of the pinned official `libghostty-vt` release from
+`deps.txt`, use Zig **0.17.x**, `curl`, and `tar`:
 
 ```sh
 git clone git@github.com:k6k6/nero.git
 cd nero
 # Check out the desired Nero commit; Cargo.lock pins Rust dependencies.
 cargo xtask ghostty-deps --zig /absolute/path/to/zig
-GHOSTTY_VT_LIB_DIR="$PWD/target/ghostty-vt/patched/lib" \
-  cargo xtask install --ghostty-vt
+GHOSTTY_VT_LIB_DIR="$PWD/target/ghostty-vt/stock/lib" \
+  cargo xtask install
 cargo xtask install-check
 ```
 
-`ghostty-deps --stock` builds the same fixed source without Nero's patch, into
-`target/ghostty-vt/stock`. Add `--prefix <empty directory>` for a custom native
-library location, or `--source-archive <file>` to supply the exact immutable
-commit archive in the lock file. The older retained `tip` release archive has
-different packaging and is used only by the documented manual procedure.
-Cached downloads are verified on every build. A mismatch stops the build.
+`ghostty-deps` builds into `target/ghostty-vt/stock` using `-Doptimize=fast`,
+`-Dcpu=baseline` (pass `--cpu native` or a specific Zig CPU model for local
+tuning), `-Dsimd=true`, and `-Dstrip=true`, and emits `ghostty-build.json`.
+Add `--prefix <empty directory>` for a custom native library location or
+`--source-archive <file>` to supply the pinned release tarball offline.
+Cached downloads are verified against `GHOSTTY_SHA256` in `deps.txt`.
 An existing nonempty native prefix is never overwritten: choose a new prefix.
-The build emits `ghostty-build.json`; managed installation copies this record
-when present beside the library's `lib` directory.
-
-Both patched and stock builds use `-Doptimize=fast`, `-Dcpu=native`,
-`-Dsimd=true`, and `-Dstrip=true`: ReleaseFast optimization, the build machine's
-CPU features, SIMD paths, and stripped debug information. The exact options
-are recorded in `ghostty-build.json`. ReleaseFast was already enabled; stripping reduces file
-size and does not establish a runtime speedup. This pinned Ghostty source does
-not expose an LTO build option. The manifest's `host_target_zon` field records
-the build host's CPU model and features as detected by Zig, alongside the
-requested build options. Managed installation copies the manifest to `share/nero/`.
-See the [build-option measurements](test/benchmark/terminal.md#ghostty-native-cpu-build-options)
-for the tested performance and file-size changes.
-
-Native CPU builds target this machine. For a library to distribute to other
-CPUs, or a CPU target independent of the build host, use `--cpu baseline`.
-You can also pass a Zig CPU model, for example `--cpu znver4` on x86_64. On
-macOS the pinned upstream build applies its own generic target workaround and
-does not honor this CPU selection. To rebuild without replacing an existing
-library, select a new prefix:
-
-```sh
-cargo xtask ghostty-deps --zig /absolute/path/to/zig \
-  --prefix "$HOME/.local/opt/libghostty-vt-nero-optimized"
-GHOSTTY_VT_LIB_DIR="$HOME/.local/opt/libghostty-vt-nero-optimized/lib" \
-  cargo xtask install --ghostty-vt
-```
-
-No clean is required when switching backends. Omitting `--ghostty-vt` selects
-the Rust vterm backend. Rust compiler version, target and profile are recorded;
-use the recorded compiler and identical source/native compiler inputs when
-reproducing a build. A dirty checkout needs its local changes retained as well
-as its Git commit. These manifests record inputs and output hashes; they do
-not promise bit-identical binaries across different hosts or toolchains.
+Managed installation copies `ghostty-build.json` and the library license when
+present beside the library's `lib` directory.
 
 ## Checked installation and rollback
 

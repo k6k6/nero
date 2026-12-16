@@ -267,6 +267,8 @@ describe('terminal reading position across synchronized history redraws', functi
     redraw(lines)
     read_at(100, 4, 97)
     screen:try_resize(65, 10)
+    api.nvim_chan_send(chan, CSI .. '?2026h' .. CSI .. '?2026l')
+    n.poke_eventloop()
     for row = 1, #lines do
       lines[row] = ('%-65s'):format(lines[row])
     end

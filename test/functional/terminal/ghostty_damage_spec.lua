@@ -5,12 +5,11 @@ local Screen = require('test.functional.ui.screen')
 t.describe('terminal Ghostty palette invalidation', function()
   t.it('redraws existing indexed cells after a palette-only update', function()
     n.clear()
-    t.skip(n.fn.has('ghostty-vt') == 0, 'requires a build with --features ghostty-vt')
     n.command('set laststatus=0 cmdheight=0 noshowmode')
     local screen = Screen.new(12, 5)
     screen:set_default_attr_ids({
-      [1] = { foreground = 0xe00000, fg_indexed = true },
-      [2] = { foreground = 0x123456, fg_indexed = true },
+      [1] = { foreground = 0xcc6666, fg_indexed = true },
+      [2] = { foreground = 0x123456 },
     })
     local chan = n.api.nvim_open_term(0, { force_crlf = false })
     n.feed('i')

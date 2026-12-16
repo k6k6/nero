@@ -1,19 +1,305 @@
-//! Owned, main-thread-only binding to the libghostty-vt 1.0 C ABI.
+//! Owned, main-thread-only binding to the official libghostty-vt 1.1+ C ABI.
 //!
-//! Native callbacks only copy effects into an owned queue. No callback enters
-//! the editor, and no native grid pointer or borrowed string leaves this module.
+//! Native callbacks only copy effects into an owned queue or answer pure
+//! read-only queries. No callback re-enters the editor, and no native grid
+//! pointer or borrowed string escapes this module's lifetime bounds.
 
 use std::cell::{Cell as ScalarCell, RefCell};
 use std::ffi::{CStr, c_char, c_void};
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
-const NO_VALUE: i32 = -4;
-const OUT_OF_SPACE: i32 = -3;
-const UNSUPPORTED: i32 = -8;
+/// Whether to include OSC 52/clipboard support in Ghostty's DA1 response.
+/// Functional tests toggle this via LuaJIT `ffi.C.terminal_da_clipboard` to
+/// force the runtime OSC 52 detection path to fall back to XTGETTCAP.
+#[unsafe(no_mangle)]
+pub static terminal_da_clipboard: AtomicI32 = AtomicI32::new(1);
+
+/// Official libghostty-vt 1.1 C ABI constants (matching `<ghostty/vt/*.h>`).
+#[allow(dead_code)]
+pub mod abi {
+    // GhosttyResult
+    pub const RESULT_SUCCESS: i32 = 0;
+    pub const RESULT_OUT_OF_MEMORY: i32 = -1;
+    pub const RESULT_INVALID_VALUE: i32 = -2;
+    pub const RESULT_OUT_OF_SPACE: i32 = -3;
+    pub const RESULT_NO_VALUE: i32 = -4;
+    pub const RESULT_IO_ERROR: i32 = -5;
+    pub const RESULT_LIMIT_EXCEEDED: i32 = -6;
+    pub const RESULT_REJECTED: i32 = -7;
+    pub const RESULT_UNSUPPORTED: i32 = -8;
+
+    // GhosttyTerminalOption
+    pub const TERMINAL_OPT_USERDATA: u32 = 1;
+    pub const TERMINAL_OPT_WRITE_PTY: u32 = 2;
+    pub const TERMINAL_OPT_BELL: u32 = 3;
+    pub const TERMINAL_OPT_XTVERSION: u32 = 5;
+    pub const TERMINAL_OPT_TITLE_CHANGED: u32 = 6;
+    pub const TERMINAL_OPT_COLOR_SCHEME: u32 = 8;
+    pub const TERMINAL_OPT_DEVICE_ATTRIBUTES: u32 = 9;
+    pub const TERMINAL_OPT_COLOR_FOREGROUND: u32 = 12;
+    pub const TERMINAL_OPT_COLOR_BACKGROUND: u32 = 13;
+    pub const TERMINAL_OPT_COLOR_CURSOR: u32 = 14;
+    pub const TERMINAL_OPT_COLOR_PALETTE: u32 = 15;
+    pub const TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT: u32 = 16;
+    pub const TERMINAL_OPT_DEFAULT_CURSOR_STYLE: u32 = 23;
+    pub const TERMINAL_OPT_DEFAULT_CURSOR_BLINK: u32 = 24;
+    pub const TERMINAL_OPT_CLIPBOARD_WRITE: u32 = 27;
+    pub const TERMINAL_OPT_SCROLLBACK_MAX_BYTES: u32 = 28;
+    pub const TERMINAL_OPT_SCROLLBACK_MAX_LINES: u32 = 29;
+    pub const TERMINAL_OPT_MODE_DEFAULT: u32 = 34;
+    pub const TERMINAL_OPT_CLIPBOARD_READ: u32 = 39;
+    pub const TERMINAL_OPT_RENDER_HOLD: u32 = 42;
+
+    // GhosttyTerminalData
+    pub const TERMINAL_DATA_COLS: u32 = 1;
+    pub const TERMINAL_DATA_ROWS: u32 = 2;
+    pub const TERMINAL_DATA_CURSOR_X: u32 = 3;
+    pub const TERMINAL_DATA_CURSOR_Y: u32 = 4;
+    pub const TERMINAL_DATA_ACTIVE_SCREEN: u32 = 6;
+    pub const TERMINAL_DATA_MOUSE_TRACKING: u32 = 11;
+    pub const TERMINAL_DATA_TITLE: u32 = 12;
+    pub const TERMINAL_DATA_SCROLLBACK_ROWS: u32 = 15;
+    pub const TERMINAL_DATA_COLOR_PALETTE_DEFAULT: u32 = 25;
+    pub const TERMINAL_DATA_MODE: u32 = 37;
+    pub const TERMINAL_DATA_MEMORY_USAGE: u32 = 42;
+
+    // GhosttyTerminalScreen
+    pub const TERMINAL_SCREEN_PRIMARY: u32 = 0;
+    pub const TERMINAL_SCREEN_ALTERNATE: u32 = 1;
+
+    // GhosttyTerminalBoundary
+    pub const BOUNDARY_APC_START: u32 = 1 << 1;
+    pub const BOUNDARY_APC_END: u32 = 1 << 2;
+    pub const BOUNDARY_DCS_START: u32 = 1 << 3;
+    pub const BOUNDARY_DCS_END: u32 = 1 << 4;
+    pub const BOUNDARY_OSC_START: u32 = 1 << 5;
+    pub const BOUNDARY_OSC_END: u32 = 1 << 6;
+    pub const TERMREQUEST_START: u32 = BOUNDARY_OSC_START | BOUNDARY_DCS_START | BOUNDARY_APC_START;
+    pub const TERMREQUEST_END: u32 = BOUNDARY_OSC_END | BOUNDARY_DCS_END | BOUNDARY_APC_END;
+
+    // GhosttyTerminalStringEnd
+    pub const STRING_END_CANCELLED: u32 = 2;
+    pub const STRING_END_ABORTED: u32 = 3;
+    pub const STRING_END_BEL: u32 = 4;
+
+    // GhosttyTerminalScrollViewportTag
+    pub const SCROLL_VIEWPORT_BOTTOM: u32 = 1;
+    pub const SCROLL_VIEWPORT_ROW: u32 = 3;
+
+    // GhosttyPointTag
+    pub const POINT_TAG_ACTIVE: u32 = 0;
+    pub const POINT_TAG_SCREEN: u32 = 2;
+
+    // GhosttyMode (DEC private modes have bit 15 clear; ANSI modes have bit 15 set)
+    pub const fn mode_new(value: u16, ansi: bool) -> u16 {
+        (value & 0x7FFF) | ((ansi as u16) << 15)
+    }
+    pub const MODE_MOUSE_EVENT_X10: u16 = mode_new(9, false);
+    pub const MODE_MOUSE_EVENT_NORMAL: u16 = mode_new(1000, false);
+    pub const MODE_MOUSE_EVENT_BUTTON: u16 = mode_new(1002, false);
+    pub const MODE_MOUSE_EVENT_ANY: u16 = mode_new(1003, false);
+    pub const MODE_FOCUS_EVENT: u16 = mode_new(1004, false);
+    pub const MODE_MOUSE_FORMAT_UTF8: u16 = mode_new(1005, false);
+    pub const MODE_MOUSE_FORMAT_SGR: u16 = mode_new(1006, false);
+    pub const MODE_MOUSE_FORMAT_URXVT: u16 = mode_new(1015, false);
+    pub const MODE_MOUSE_FORMAT_SGR_PIXELS: u16 = mode_new(1016, false);
+    pub const MODE_BRACKETED_PASTE: u16 = mode_new(2004, false);
+    pub const MODE_GRAPHEME_CLUSTER: u16 = mode_new(2027, false);
+    pub const MODE_REPORT_COLOR_SCHEME: u16 = mode_new(2031, false);
+
+    // GhosttyCursorStyle
+    pub const CURSOR_STYLE_BAR: u32 = 0;
+    pub const CURSOR_STYLE_BLOCK: u32 = 1;
+    pub const CURSOR_STYLE_UNDERLINE: u32 = 2;
+    pub const CURSOR_STYLE_BLOCK_HOLLOW: u32 = 3;
+
+    // GhosttyColorScheme
+    pub const COLOR_SCHEME_LIGHT: u32 = 0;
+    pub const COLOR_SCHEME_DARK: u32 = 1;
+
+    // GhosttyFocusEvent
+    pub const FOCUS_GAINED: u32 = 0;
+    pub const FOCUS_LOST: u32 = 1;
+
+    // Device Attributes (device.h)
+    pub const DA_CONFORMANCE_VT220: u16 = 62;
+    pub const DA_FEATURE_ANSI_COLOR: u16 = 22;
+    pub const DA_FEATURE_CLIPBOARD: u16 = 52;
+    pub const DA_DEVICE_TYPE_VT220: u16 = 1;
+
+    // GhosttyStyleColorTag
+    pub const STYLE_COLOR_NONE: u8 = 0;
+    pub const STYLE_COLOR_PALETTE: u8 = 1;
+    pub const STYLE_COLOR_RGB: u8 = 2;
+
+    // GhosttyStyleFlags
+    pub const STYLE_FLAG_BOLD: u16 = 1 << 0;
+    pub const STYLE_FLAG_ITALIC: u16 = 1 << 1;
+    pub const STYLE_FLAG_FAINT: u16 = 1 << 2;
+    pub const STYLE_FLAG_BLINK: u16 = 1 << 3;
+    pub const STYLE_FLAG_INVERSE: u16 = 1 << 4;
+    pub const STYLE_FLAG_INVISIBLE: u16 = 1 << 5;
+    pub const STYLE_FLAG_STRIKETHROUGH: u16 = 1 << 6;
+    pub const STYLE_FLAG_OVERLINE: u16 = 1 << 7;
+    pub const STYLE_UNDERLINE_SHIFT: u16 = 8;
+    pub const STYLE_UNDERLINE_MASK: u16 = 0x7 << STYLE_UNDERLINE_SHIFT;
+
+    // GhosttySgrUnderline
+    pub const SGR_UNDERLINE_NONE: u16 = 0;
+    pub const SGR_UNDERLINE_SINGLE: u16 = 1;
+    pub const SGR_UNDERLINE_DOUBLE: u16 = 2;
+    pub const SGR_UNDERLINE_CURLY: u16 = 3;
+    pub const SGR_UNDERLINE_DOTTED: u16 = 4;
+    pub const SGR_UNDERLINE_DASHED: u16 = 5;
+
+    // GhosttyCellContentTag
+    pub const CELL_CONTENT_CODEPOINT: u32 = 0;
+    pub const CELL_CONTENT_BG_COLOR_PALETTE: u32 = 2;
+    pub const CELL_CONTENT_BG_COLOR_RGB: u32 = 3;
+
+    // GhosttyCellWide
+    pub const CELL_WIDE_NARROW: u32 = 0;
+    pub const CELL_WIDE_WIDE: u32 = 1;
+    pub const CELL_WIDE_SPACER_TAIL: u32 = 2;
+
+    // GhosttyCellData
+    pub const CELL_DATA_CONTENT_TAG: u32 = 2;
+    pub const CELL_DATA_WIDE: u32 = 3;
+    pub const CELL_DATA_HAS_HYPERLINK: u32 = 7;
+    pub const CELL_DATA_COLOR_PALETTE: u32 = 10;
+    pub const CELL_DATA_COLOR_RGB: u32 = 11;
+
+    // GhosttyRenderStateData
+    pub const RENDER_STATE_DATA_ROW_ITERATOR: u32 = 4;
+    pub const RENDER_STATE_DATA_CURSOR: u32 = 18;
+    pub const RENDER_STATE_DATA_COLORS: u32 = 19;
+
+    // GhosttyRenderStateRowData
+    pub const RENDER_STATE_ROW_DATA_CELLS: u32 = 3;
+
+    // GhosttyRenderStateRowCellsData
+    pub const RENDER_STATE_ROW_CELLS_DATA_RAW: u32 = 1;
+    pub const RENDER_STATE_ROW_CELLS_DATA_STYLE: u32 = 2;
+    pub const RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING: u32 = 8;
+    pub const RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: u32 = 9;
+
+    // GhosttyClipboardLocation & GhosttyClipboardWriteResult
+    pub const CLIPBOARD_LOCATION_PRIMARY: u32 = 2;
+    pub const CLIPBOARD_WRITE_RESULT_SUCCESS: u32 = 0;
+
+    // GhosttyBuildInfo
+    pub const BUILD_INFO_KITTY_GRAPHICS: u32 = 2;
+
+    // GhosttyKeyAction & GhosttyMods
+    pub const KEY_ACTION_PRESS: u32 = 1;
+    pub const MODS_SHIFT: u16 = 1 << 0;
+    pub const MODS_CTRL: u16 = 1 << 1;
+    pub const MODS_ALT: u16 = 1 << 2;
+    pub const MODS_SUPER: u16 = 1 << 3;
+
+    // GhosttyKeyEncoderOption & GhosttyOptionAsAlt
+    pub const KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT: u32 = 7;
+    pub const OPTION_AS_ALT_TRUE: u32 = 1;
+
+    // GhosttyKey (W3C UI Events code)
+    pub const KEY_UNIDENTIFIED: u32 = 0;
+    pub const KEY_BACKSPACE: u32 = 53;
+    pub const KEY_ENTER: u32 = 58;
+    pub const KEY_TAB: u32 = 64;
+    pub const KEY_DELETE: u32 = 68;
+    pub const KEY_END: u32 = 69;
+    pub const KEY_HOME: u32 = 71;
+    pub const KEY_INSERT: u32 = 72;
+    pub const KEY_PAGE_DOWN: u32 = 73;
+    pub const KEY_PAGE_UP: u32 = 74;
+    pub const KEY_ARROW_DOWN: u32 = 75;
+    pub const KEY_ARROW_LEFT: u32 = 76;
+    pub const KEY_ARROW_RIGHT: u32 = 77;
+    pub const KEY_ARROW_UP: u32 = 78;
+    pub const KEY_NUMPAD_0: u32 = 80;
+    pub const KEY_NUMPAD_1: u32 = 81;
+    pub const KEY_NUMPAD_2: u32 = 82;
+    pub const KEY_NUMPAD_3: u32 = 83;
+    pub const KEY_NUMPAD_4: u32 = 84;
+    pub const KEY_NUMPAD_5: u32 = 85;
+    pub const KEY_NUMPAD_6: u32 = 86;
+    pub const KEY_NUMPAD_7: u32 = 87;
+    pub const KEY_NUMPAD_8: u32 = 88;
+    pub const KEY_NUMPAD_9: u32 = 89;
+    pub const KEY_NUMPAD_ADD: u32 = 90;
+    pub const KEY_NUMPAD_COMMA: u32 = 94;
+    pub const KEY_NUMPAD_DECIMAL: u32 = 95;
+    pub const KEY_NUMPAD_DIVIDE: u32 = 96;
+    pub const KEY_NUMPAD_ENTER: u32 = 97;
+    pub const KEY_NUMPAD_EQUAL: u32 = 98;
+    pub const KEY_NUMPAD_MULTIPLY: u32 = 104;
+    pub const KEY_NUMPAD_SUBTRACT: u32 = 107;
+    pub const KEY_ESCAPE: u32 = 120;
+    pub const KEY_F1: u32 = 121;
+    pub const KEY_F2: u32 = 122;
+    pub const KEY_F3: u32 = 123;
+    pub const KEY_F4: u32 = 124;
+    pub const KEY_F5: u32 = 125;
+    pub const KEY_F6: u32 = 126;
+    pub const KEY_F7: u32 = 127;
+    pub const KEY_F8: u32 = 128;
+    pub const KEY_F9: u32 = 129;
+    pub const KEY_F10: u32 = 130;
+    pub const KEY_F11: u32 = 131;
+    pub const KEY_F12: u32 = 132;
+    pub const KEY_F13: u32 = 133;
+    pub const KEY_F14: u32 = 134;
+    pub const KEY_F15: u32 = 135;
+    pub const KEY_F16: u32 = 136;
+    pub const KEY_F17: u32 = 137;
+    pub const KEY_F18: u32 = 138;
+    pub const KEY_F19: u32 = 139;
+    pub const KEY_F20: u32 = 140;
+    pub const KEY_F21: u32 = 141;
+    pub const KEY_F22: u32 = 142;
+    pub const KEY_F23: u32 = 143;
+    pub const KEY_F24: u32 = 144;
+    pub const KEY_F25: u32 = 145;
+
+    // GhosttyMouseAction
+    pub const MOUSE_ACTION_PRESS: u32 = 0;
+    pub const MOUSE_ACTION_RELEASE: u32 = 1;
+    pub const MOUSE_ACTION_MOTION: u32 = 2;
+
+    // GhosttyMouseButton
+    pub const MOUSE_BUTTON_UNKNOWN: u32 = 0;
+    pub const MOUSE_BUTTON_LEFT: u32 = 1;
+    pub const MOUSE_BUTTON_RIGHT: u32 = 2;
+    pub const MOUSE_BUTTON_MIDDLE: u32 = 3;
+    pub const MOUSE_BUTTON_FOUR: u32 = 4;
+    pub const MOUSE_BUTTON_FIVE: u32 = 5;
+    pub const MOUSE_BUTTON_SIX: u32 = 6;
+    pub const MOUSE_BUTTON_SEVEN: u32 = 7;
+    pub const MOUSE_BUTTON_EIGHT: u32 = 8;
+    pub const MOUSE_BUTTON_NINE: u32 = 9;
+    pub const MOUSE_BUTTON_TEN: u32 = 10;
+    pub const MOUSE_BUTTON_ELEVEN: u32 = 11;
+
+    // GhosttyMouseEncoderOption
+    pub const MOUSE_ENCODER_OPT_SIZE: u32 = 3;
+    pub const MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED: u32 = 4;
+    pub const MOUSE_ENCODER_OPT_TRACK_LAST_CELL: u32 = 5;
+
+    pub const MOUSE_TRACKING_MODES: [u16; 8] = [
+        MODE_MOUSE_EVENT_X10,
+        MODE_MOUSE_EVENT_NORMAL,
+        MODE_MOUSE_EVENT_BUTTON,
+        MODE_MOUSE_EVENT_ANY,
+        MODE_MOUSE_FORMAT_UTF8,
+        MODE_MOUSE_FORMAT_SGR,
+        MODE_MOUSE_FORMAT_URXVT,
+        MODE_MOUSE_FORMAT_SGR_PIXELS,
+    ];
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub i32);
@@ -21,7 +307,7 @@ pub struct Error(pub i32);
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0 == -1000 {
-            return f.write_str("incompatible libghostty-vt ABI (requires >= 1.0.1, < 2.0.0)");
+            return f.write_str("incompatible libghostty-vt ABI (requires >= 1.1.0, < 2.0.0)");
         }
         write!(f, "libghostty-vt error {}", self.0)
     }
@@ -30,10 +316,34 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn check(result: i32) -> Result<(), Error> {
-    if result == 0 {
+    if result == abi::RESULT_SUCCESS {
         Ok(())
     } else {
         Err(Error(result))
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    #[inline]
+    pub const fn to_rgb_i32(self) -> i32 {
+        ((self.r as i32) << 16) | ((self.g as i32) << 8) | (self.b as i32)
+    }
+
+    #[inline]
+    pub const fn from_rgb_i32(value: i32) -> Self {
+        Self {
+            r: ((value >> 16) & 0xff) as u8,
+            g: ((value >> 8) & 0xff) as u8,
+            b: (value & 0xff) as u8,
+        }
     }
 }
 
@@ -50,22 +360,15 @@ pub struct Style {
     pub fg: Color,
     pub bg: Color,
     pub underline: Color,
-    /// Bits 0..7: bold, italic, faint, blink, inverse, invisible, strike,
-    /// overline. Bits 8..10: underline style (0 none, 1 single, 2 double,
-    /// 3 curly, 4 dotted, 5 dashed). This is a documented public ABI layout.
+    /// Bits 0..7: `abi::STYLE_FLAG_*`. Bits 8..10: `abi::SGR_UNDERLINE_*`.
     pub flags: u16,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Cell {
-    pub text: Vec<u32>,
-    /// Zero denotes the trailing cell of a wide character.
-    pub width: u8,
-    pub style: Style,
-    pub hyperlink: Vec<u8>,
-    pub wrapped: bool,
-    pub continuation: bool,
-    pub protected: bool,
+impl Style {
+    #[inline]
+    pub const fn underline_style(self) -> u16 {
+        (self.flags & abi::STYLE_UNDERLINE_MASK) >> abi::STYLE_UNDERLINE_SHIFT
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,31 +376,13 @@ pub enum Event {
     Output(Vec<u8>),
     Bell,
     Title(Vec<u8>),
-    /// Selection: 0 standard clipboard, 1 selection, 2 primary selection.
+    /// Selection: `abi::CLIPBOARD_LOCATION_*`.
     Clipboard {
         selection: u32,
         data: Vec<u8>,
     },
     RenderHold(bool),
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerminalState {
-    pub cols: u16,
-    pub rows: u16,
-    pub cursor_x: u16,
-    pub cursor_y: u16,
-    pub cursor_visible: bool,
-    pub cursor_blink: bool,
-    /// Native styles: 0 bar, 1 block, 2 underline, 3 hollow block.
-    pub cursor_style: u32,
-    pub alternate: bool,
-    pub mouse_tracking: bool,
-    pub scrollback_rows: usize,
-}
-
-/// Boundary flags use the public GhosttyTerminalBoundary ABI values.
-pub const STRING_BOUNDARIES: u32 = 0b1111110;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +394,166 @@ pub struct WriteStop {
     pub introducer: u32,
     pub end: u32,
     pub byte: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RenderStateCursor {
+    size: usize,
+    pub viewport_has_value: bool,
+    pub viewport_x: u16,
+    pub viewport_y: u16,
+    pub wide_tail: bool,
+    pub visible: bool,
+    pub blinking: bool,
+    pub password_input: bool,
+    pub visual_style: u32,
+}
+
+impl Default for RenderStateCursor {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            viewport_has_value: false,
+            viewport_x: 0,
+            viewport_y: 0,
+            wide_tail: false,
+            visible: false,
+            blinking: false,
+            password_input: false,
+            visual_style: abi::CURSOR_STYLE_BLOCK,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RenderStateColors {
+    size: usize,
+    pub background: Rgb,
+    pub foreground: Rgb,
+    pub cursor: Rgb,
+    pub cursor_has_value: bool,
+    pub palette: [Rgb; 256],
+}
+
+impl Default for RenderStateColors {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            background: Rgb::default(),
+            foreground: Rgb::default(),
+            cursor: Rgb::default(),
+            cursor_has_value: false,
+            palette: [Rgb::default(); 256],
+        }
+    }
+}
+
+/// Result of a single render-state refresh pass.
+#[derive(Debug, Clone)]
+pub struct RenderUpdate {
+    pub cursor: RenderStateCursor,
+    pub in_altscreen: bool,
+    pub dirty_rows: Option<Range<u16>>,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalMemoryUsage {
+    size: usize,
+    pub compression_supported: bool,
+    pub primary_pages: u64,
+    pub primary_virtual_bytes: u64,
+    pub primary_resident_bytes: u64,
+    pub primary_compressed_pages: u64,
+    pub primary_compressed_bytes: u64,
+    pub primary_image_bytes: u64,
+    pub alternate_pages: u64,
+    pub alternate_virtual_bytes: u64,
+    pub alternate_resident_bytes: u64,
+    pub alternate_compressed_pages: u64,
+    pub alternate_compressed_bytes: u64,
+    pub alternate_image_bytes: u64,
+}
+
+impl Default for TerminalMemoryUsage {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            compression_supported: false,
+            primary_pages: 0,
+            primary_virtual_bytes: 0,
+            primary_resident_bytes: 0,
+            primary_compressed_pages: 0,
+            primary_compressed_bytes: 0,
+            primary_image_bytes: 0,
+            alternate_pages: 0,
+            alternate_virtual_bytes: 0,
+            alternate_resident_bytes: 0,
+            alternate_compressed_pages: 0,
+            alternate_compressed_bytes: 0,
+            alternate_image_bytes: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointCoordinate {
+    pub x: u16,
+    pub y: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union PointValue {
+    coordinate: PointCoordinate,
+    padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Point {
+    tag: u32,
+    value: PointValue,
+}
+
+impl Point {
+    #[inline]
+    pub const fn active(x: u16, y: u32) -> Self {
+        Self::new(abi::POINT_TAG_ACTIVE, x, y)
+    }
+
+    #[inline]
+    pub const fn screen(x: u16, y: u32) -> Self {
+        Self::new(abi::POINT_TAG_SCREEN, x, y)
+    }
+
+    #[inline]
+    pub const fn new(tag: u32, x: u16, y: u32) -> Self {
+        Self {
+            tag,
+            value: PointValue {
+                coordinate: PointCoordinate { x, y },
+            },
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union ScrollViewportValue {
+    delta: isize,
+    row: usize,
+    padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScrollViewport {
+    tag: u32,
+    value: ScrollViewportValue,
 }
 
 #[repr(C)]
@@ -130,6 +575,13 @@ impl NativeString {
 }
 
 #[repr(C)]
+struct NativeBuffer {
+    ptr: *mut u8,
+    cap: usize,
+    len: usize,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NativeColor {
     tag: u8,
@@ -139,16 +591,16 @@ struct NativeColor {
 impl NativeColor {
     fn color(self) -> Color {
         match self.tag {
-            0 => Color::Default,
-            1 => Color::Indexed(self.value[0]),
-            2 => Color::Rgb(self.value),
+            abi::STYLE_COLOR_NONE => Color::Default,
+            abi::STYLE_COLOR_PALETTE => Color::Indexed(self.value[0]),
+            abi::STYLE_COLOR_RGB => Color::Rgb(self.value),
             _ => unreachable!("invalid Ghostty style color"),
         }
     }
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct NativeStyle {
     fg: NativeColor,
     bg: NativeColor,
@@ -157,28 +609,20 @@ struct NativeStyle {
     reserved: u16,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Coordinate {
-    x: u16,
-    y: u32,
+impl NativeStyle {
+    fn to_style(self) -> Style {
+        Style {
+            fg: self.fg.color(),
+            bg: self.bg.color(),
+            underline: self.underline.color(),
+            flags: self.flags,
+        }
+    }
 }
 
 #[repr(C)]
-union PointValue {
-    coordinate: Coordinate,
-    padding: [u64; 2],
-}
-
-#[repr(C)]
-struct Point {
-    tag: u32,
-    value: PointValue,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct GridRef {
+#[derive(Clone, Copy, Default)]
+struct RawGridRef {
     node: *mut c_void,
     x: u16,
     y: u16,
@@ -239,8 +683,7 @@ struct DeviceAttributes {
 #[derive(Default)]
 struct CallbackState {
     events: RefCell<Vec<Event>>,
-    primary: ScalarCell<&'static [AtomicU8]>,
-    version: ScalarCell<&'static [u8]>,
+    color_scheme_dark: ScalarCell<Option<fn() -> bool>>,
 }
 
 #[repr(C)]
@@ -264,216 +707,16 @@ struct MouseSize {
 
 type Raw = *mut c_void;
 
-/// Private, versioned-by-symbol extension supplied by the external Nero patch.
-/// Resolve the complete interface from the already linked library; an ordinary
-/// libghostty-vt remains usable without guessing future upstream option keys.
-struct CompatApi {
-    flags: u32,
-    feff_width: Option<unsafe extern "C" fn(*const GridRef, *mut u8) -> i32>,
-    set: unsafe extern "C" fn(Raw, u32) -> i32,
-    history_rows: unsafe extern "C" fn(Raw, *mut usize) -> i32,
-    grid_ref: unsafe extern "C" fn(Raw, Point, *mut GridRef) -> i32,
-    track: unsafe extern "C" fn(Raw, Point, *mut Raw) -> i32,
-}
-
-impl CompatApi {
-    fn get() -> Option<&'static Self> {
-        static API: OnceLock<Option<CompatApi>> = OnceLock::new();
-        API.get_or_init(|| {
-            let set = compat_symbol(c"ghostty_nero_terminal_set_compat")?;
-            let history_rows = compat_symbol(c"ghostty_nero_terminal_primary_history_rows")?;
-            let grid_ref = compat_symbol(c"ghostty_nero_terminal_primary_grid_ref")?;
-            let track = compat_symbol(c"ghostty_nero_terminal_primary_grid_ref_track")?;
-            let feff_width = compat_symbol(c"ghostty_nero_grid_ref_feff_width");
-            // SAFETY: these private symbols have the exact published signatures
-            // in the companion patch. The linked dependency cannot be unloaded
-            // while this executable runs, so their addresses remain valid.
-            let mut api = unsafe {
-                Self {
-                    flags: 0,
-                    feff_width: feff_width.map(|symbol| {
-                        std::mem::transmute::<
-                            Raw,
-                            unsafe extern "C" fn(*const GridRef, *mut u8) -> i32,
-                        >(symbol)
-                    }),
-                    set: std::mem::transmute::<Raw, unsafe extern "C" fn(Raw, u32) -> i32>(set),
-                    history_rows: std::mem::transmute::<
-                        Raw,
-                        unsafe extern "C" fn(Raw, *mut usize) -> i32,
-                    >(history_rows),
-                    grid_ref: std::mem::transmute::<
-                        Raw,
-                        unsafe extern "C" fn(Raw, Point, *mut GridRef) -> i32,
-                    >(grid_ref),
-                    track: std::mem::transmute::<
-                        Raw,
-                        unsafe extern "C" fn(Raw, Point, *mut Raw) -> i32,
-                    >(track),
-                }
-            };
-            api.flags = api.supported_flags()?;
-            Some(api)
-        })
-        .as_ref()
-    }
-
-    fn supported_flags(&self) -> Option<u32> {
-        // Feature-reduced native builds still export functions that return
-        // UNSUPPORTED. Probe the complete extension once, with separate owned
-        // storage, before reporting or enabling it on an editor terminal.
-        let mut raw = ptr::null_mut();
-        // SAFETY: this directly uses the linked constructor, avoiding recursion
-        // through GhosttyTerminal::new/CompatApi::get. Every allocation below
-        // has its matching RAII owner, including the early-return paths.
-        unsafe {
-            if ghostty_terminal_new(ptr::null(), &mut raw, 1, 1) != 0 {
-                return None;
-            }
-            let ptr = NonNull::new(raw)?;
-            let terminal = Handle {
-                ptr,
-                free: ghostty_terminal_free,
-            };
-            // Older companion patches implement the first two flags only.
-            // Probe on this isolated terminal before enabling newer behavior.
-            let flags = if self.feff_width.is_some() && (self.set)(terminal.raw(), 15) == 0 {
-                15
-            } else if (self.set)(terminal.raw(), 3) == 0 {
-                3
-            } else {
-                return None;
-            };
-            let mut rows = usize::MAX;
-            let point = || Point {
-                tag: 0,
-                value: PointValue {
-                    coordinate: Coordinate { x: 0, y: 0 },
-                },
-            };
-            let mut grid = GridRef::default();
-            if (self.history_rows)(terminal.raw(), &mut rows) != 0
-                || rows != 0
-                || (self.grid_ref)(terminal.raw(), point(), &mut grid) != 0
-            {
-                return None;
-            }
-            if flags & 4 != 0 {
-                let mut width = 0;
-                if (self.feff_width?)(&grid, &mut width) != 0 || width != 1 {
-                    return None;
-                }
-            }
-            let mut tracked = ptr::null_mut();
-            if (self.track)(terminal.raw(), point(), &mut tracked) != 0 {
-                return None;
-            }
-            let ptr = NonNull::new(tracked)?;
-            let _tracked = Handle {
-                ptr,
-                free: ghostty_tracked_grid_ref_free,
-            };
-            Some(flags)
-        }
-    }
-}
-
-#[cfg(unix)]
-fn compat_symbol(name: &CStr) -> Option<Raw> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct DlInfo {
-        filename: *const c_char,
-        base: Raw,
-        symbol_name: *const c_char,
-        symbol_address: Raw,
-    }
-    unsafe extern "C" {
-        fn dladdr(address: *const c_void, info: *mut DlInfo) -> i32;
-        fn dlopen(name: *const c_char, flags: i32) -> Raw;
-        fn dlsym(handle: Raw, name: *const c_char) -> Raw;
-        fn dlclose(handle: Raw) -> i32;
-    }
-    // SAFETY: resolve in the DSO that owns the linked constructor, never in the
-    // process-wide namespace: another globally loaded Ghostty must not receive
-    // this library's opaque handles. dladdr returns borrowed loader strings;
-    // the normal executable dependency keeps that DSO loaded throughout.
-    unsafe {
-        let mut owner = DlInfo::default();
-        if dladdr(
-            ghostty_terminal_new as *const () as *const c_void,
-            &mut owner,
-        ) == 0
-            || owner.filename.is_null()
-        {
-            return None;
-        }
-        // RTLD_LAZY is 1 on the supported Unix targets.
-        let handle = dlopen(owner.filename, 1);
-        if handle.is_null() {
-            return None;
-        }
-        let symbol = dlsym(handle, name.as_ptr());
-        let mut resolved = DlInfo::default();
-        let same_library =
-            !symbol.is_null() && dladdr(symbol, &mut resolved) != 0 && resolved.base == owner.base;
-        // Release only this temporary loader reference. The linked dependency
-        // retains the owner; a symbol from any other DSO is rejected.
-        dlclose(handle);
-        same_library.then_some(symbol)
-    }
-}
-
-#[cfg(windows)]
-fn compat_symbol(name: &CStr) -> Option<Raw> {
-    unsafe extern "system" {
-        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut Raw) -> i32;
-        fn GetProcAddress(module: Raw, name: *const c_char) -> Raw;
-    }
-    let mut module = ptr::null_mut();
-    // SAFETY: FROM_ADDRESS treats the second argument as an address in the
-    // loaded DLL, not a UTF-16 string. UNCHANGED_REFCOUNT borrows that module;
-    // the normal import dependency keeps it loaded for this process's lifetime.
-    unsafe {
-        if GetModuleHandleExW(
-            4 | 2,
-            ghostty_terminal_new as *const () as *const u16,
-            &mut module,
-        ) == 0
-        {
-            return None;
-        }
-        let symbol = NonNull::new(GetProcAddress(module, name.as_ptr()))?;
-        let mut resolved_module = ptr::null_mut();
-        // GetProcAddress can follow a forwarded export into another DLL.
-        // Require the actual implementation to belong to the constructor's
-        // owner before passing that library's opaque handles to it.
-        if GetModuleHandleExW(4 | 2, symbol.as_ptr().cast(), &mut resolved_module) == 0
-            || resolved_module != module
-        {
-            return None;
-        }
-        Some(symbol.as_ptr())
-    }
-}
-
-pub fn has_compatibility() -> bool {
-    CompatApi::get().is_some()
-}
-
-pub fn compatibility_flags() -> u32 {
-    CompatApi::get().map_or(0, |api| api.flags)
-}
-
 pub fn kitty_graphics_available() -> Option<bool> {
-    let symbol = compat_symbol(c"ghostty_build_info")?;
     let mut available = false;
-    // SAFETY: the official build-info API writes a C bool for key 2. Resolve
-    // only in the DSO owning our terminal constructor, as with the extensions.
-    unsafe {
-        let query = std::mem::transmute::<Raw, unsafe extern "C" fn(u32, Raw) -> i32>(symbol);
-        (query(2, (&mut available as *mut bool).cast()) == 0).then_some(available)
-    }
+    // SAFETY: official 1.1 API writes a C bool for GHOSTTY_BUILD_INFO_KITTY_GRAPHICS.
+    let res = unsafe {
+        ghostty_build_info(
+            abi::BUILD_INFO_KITTY_GRAPHICS,
+            (&mut available as *mut bool).cast(),
+        )
+    };
+    (res == abi::RESULT_SUCCESS).then_some(available)
 }
 
 /// The module owning the linked constructor, not a guessed pkg-config path.
@@ -540,9 +783,9 @@ pub fn loaded_library_path() -> Option<std::path::PathBuf> {
 
 unsafe extern "C" {
     fn ghostty_version() -> *const c_char;
+    fn ghostty_build_info(data: u32, out: *mut c_void) -> i32;
     fn ghostty_terminal_new(allocator: *const c_void, out: *mut Raw, cols: u16, rows: u16) -> i32;
     fn ghostty_terminal_free(terminal: Raw);
-    fn ghostty_terminal_reset(terminal: Raw);
     fn ghostty_terminal_resize(terminal: Raw, cols: u16, rows: u16, width: u32, height: u32)
     -> i32;
     fn ghostty_terminal_set(terminal: Raw, option: u32, value: *const c_void) -> i32;
@@ -556,29 +799,23 @@ unsafe extern "C" {
         boundaries: u32,
         out: *mut WriteStop,
     ) -> i32;
-    fn ghostty_terminal_grid_ref(terminal: Raw, point: Point, out: *mut GridRef) -> i32;
+    fn ghostty_terminal_scroll_viewport(terminal: Raw, behavior: ScrollViewport) -> i32;
+    fn ghostty_terminal_grid_ref(terminal: Raw, point: Point, out: *mut RawGridRef) -> i32;
     fn ghostty_terminal_grid_ref_track(terminal: Raw, point: Point, out: *mut Raw) -> i32;
     fn ghostty_tracked_grid_ref_free(reference: Raw);
-    fn ghostty_tracked_grid_ref_point(reference: Raw, tag: u32, out: *mut Coordinate) -> i32;
-    fn ghostty_tracked_grid_ref_snapshot(reference: Raw, out: *mut GridRef) -> i32;
+    #[cfg(test)]
+    fn ghostty_tracked_grid_ref_has_value(reference: Raw) -> bool;
+    fn ghostty_tracked_grid_ref_point(reference: Raw, tag: u32, out: *mut PointCoordinate) -> i32;
     fn ghostty_tracked_grid_ref_set(reference: Raw, terminal: Raw, point: Point) -> i32;
-    fn ghostty_grid_ref_cell(grid: *const GridRef, out: *mut u64) -> i32;
-    fn ghostty_grid_ref_row(grid: *const GridRef, out: *mut u64) -> i32;
-    fn ghostty_grid_ref_style(grid: *const GridRef, out: *mut NativeStyle) -> i32;
-    fn ghostty_grid_ref_graphemes(
-        grid: *const GridRef,
-        buf: *mut u32,
-        len: usize,
-        written: *mut usize,
-    ) -> i32;
+    fn ghostty_grid_ref_cell(grid: *const RawGridRef, out: *mut u64) -> i32;
+    fn ghostty_grid_ref_style(grid: *const RawGridRef, out: *mut NativeStyle) -> i32;
     fn ghostty_grid_ref_hyperlink_uri(
-        grid: *const GridRef,
+        grid: *const RawGridRef,
         buf: *mut u8,
         len: usize,
         written: *mut usize,
     ) -> i32;
     fn ghostty_cell_get(cell: u64, data: u32, out: *mut c_void) -> i32;
-    fn ghostty_row_get(row: u64, data: u32, out: *mut c_void) -> i32;
     fn ghostty_render_state_new(allocator: *const c_void, out: *mut Raw) -> i32;
     fn ghostty_render_state_free(state: Raw);
     fn ghostty_render_state_update(state: Raw, terminal: Raw) -> i32;
@@ -586,9 +823,23 @@ unsafe extern "C" {
     fn ghostty_render_state_clean(state: Raw) -> i32;
     fn ghostty_render_state_row_iterator_new(allocator: *const c_void, out: *mut Raw) -> i32;
     fn ghostty_render_state_row_iterator_free(iterator: Raw);
+    fn ghostty_render_state_row_iterator_next(iterator: Raw) -> bool;
     fn ghostty_render_state_row_iterator_next_dirty(iterator: Raw, y: *mut u16) -> bool;
+    fn ghostty_render_state_row_get(iterator: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_render_state_row_cells_new(allocator: *const c_void, out: *mut Raw) -> i32;
+    fn ghostty_render_state_row_cells_free(cells: Raw);
+    fn ghostty_render_state_row_cells_next(cells: Raw) -> bool;
+    fn ghostty_render_state_row_cells_select(cells: Raw, x: u16) -> i32;
+    fn ghostty_render_state_row_cells_get(cells: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_focus_encode(
+        event: u32,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> i32;
     fn ghostty_key_encoder_new(allocator: *const c_void, out: *mut Raw) -> i32;
     fn ghostty_key_encoder_free(encoder: Raw);
+    fn ghostty_key_encoder_set(encoder: Raw, option: u32, value: *const c_void) -> i32;
     fn ghostty_key_encoder_set_from_terminal(encoder: Raw, terminal: Raw) -> i32;
     fn ghostty_key_encoder_encode(
         encoder: Raw,
@@ -639,11 +890,12 @@ impl Handle {
         let mut raw = ptr::null_mut();
         check(unsafe { new(ptr::null(), &mut raw) })?;
         Ok(Self {
-            ptr: NonNull::new(raw).ok_or(Error(-1))?,
+            ptr: NonNull::new(raw).ok_or(Error(abi::RESULT_OUT_OF_MEMORY))?,
             free,
         })
     }
 
+    #[inline]
     fn raw(&self) -> Raw {
         self.ptr.as_ptr()
     }
@@ -656,39 +908,261 @@ impl Drop for Handle {
     }
 }
 
-/// All methods are synchronous. Rc keeps the callback allocation address-stable
-/// and also makes this owner neither Send nor Sync. It outlives native teardown.
+/// Owned tracked reference that follows a cell across scroll, prune, and reflow.
+/// Safe to query or drop even after the owning `GhosttyTerminal` is dropped.
+#[must_use]
+pub struct TrackedGridRef {
+    handle: Handle,
+}
+
+impl TrackedGridRef {
+    #[cfg(test)]
+    pub fn has_value(&self) -> bool {
+        unsafe { ghostty_tracked_grid_ref_has_value(self.handle.raw()) }
+    }
+
+    pub fn point(&self, tag: u32) -> Result<Option<PointCoordinate>, Error> {
+        let mut coord = PointCoordinate::default();
+        let res = unsafe { ghostty_tracked_grid_ref_point(self.handle.raw(), tag, &mut coord) };
+        if res == abi::RESULT_NO_VALUE {
+            return Ok(None);
+        }
+        check(res)?;
+        Ok(Some(coord))
+    }
+
+    pub fn set(&mut self, terminal: &GhosttyTerminal, point: Point) -> Result<(), Error> {
+        check(unsafe {
+            ghostty_tracked_grid_ref_set(self.handle.raw(), terminal.terminal.raw(), point)
+        })
+    }
+}
+
+/// Untracked grid reference borrowed from an immutable `&GhosttyTerminal`.
+/// Rust's borrow checker ensures this cannot outlive or alias any terminal mutation.
+pub struct GridRef<'a> {
+    raw: RawGridRef,
+    _borrow: PhantomData<&'a GhosttyTerminal>,
+}
+
+impl<'a> GridRef<'a> {
+    /// Move along the same page row when the caller has already validated the row's width.
+    #[inline]
+    pub fn set_x(&mut self, col: u16) {
+        self.raw.x = col;
+    }
+
+    #[inline]
+    pub fn raw_cell(&self) -> Result<RawCell, Error> {
+        let mut cell = 0u64;
+        check(unsafe { ghostty_grid_ref_cell(&self.raw, &mut cell) })?;
+        Ok(RawCell(cell))
+    }
+
+    #[inline]
+    pub fn style(&self) -> Result<Style, Error> {
+        let mut style = NativeStyle::default();
+        check(unsafe { ghostty_grid_ref_style(&self.raw, &mut style) })?;
+        Ok(style.to_style())
+    }
+
+    /// Copy the cell's OSC 8 hyperlink URI into a fresh owned `Vec<u8>`, or `None` if absent.
+    pub fn hyperlink_uri(&self) -> Result<Option<Vec<u8>>, Error> {
+        let mut len = 0usize;
+        let res =
+            unsafe { ghostty_grid_ref_hyperlink_uri(&self.raw, ptr::null_mut(), 0, &mut len) };
+        if res == abi::RESULT_SUCCESS && len == 0 {
+            return Ok(None);
+        }
+        if res != abi::RESULT_OUT_OF_SPACE {
+            check(res)?;
+        }
+        let mut uri = vec![0u8; len];
+        check(unsafe {
+            ghostty_grid_ref_hyperlink_uri(&self.raw, uri.as_mut_ptr(), uri.len(), &mut len)
+        })?;
+        uri.truncate(len);
+        Ok(Some(uri))
+    }
+}
+
+/// Opaque packed native `GhosttyCell` value with typed query helpers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawCell(pub u64);
+
+impl RawCell {
+    #[inline]
+    pub fn wide(self) -> Result<u32, Error> {
+        let mut wide = abi::CELL_WIDE_NARROW;
+        check(unsafe {
+            ghostty_cell_get(self.0, abi::CELL_DATA_WIDE, (&mut wide as *mut u32).cast())
+        })?;
+        Ok(wide)
+    }
+
+    #[inline]
+    pub fn has_hyperlink(self) -> Result<bool, Error> {
+        let mut has = false;
+        check(unsafe {
+            ghostty_cell_get(
+                self.0,
+                abi::CELL_DATA_HAS_HYPERLINK,
+                (&mut has as *mut bool).cast(),
+            )
+        })?;
+        Ok(has)
+    }
+
+    /// Resolve background color, falling back to content-tag bg color for bg-only cells.
+    #[inline]
+    pub fn resolve_bg_color(self, style_bg: Color) -> Result<Color, Error> {
+        if style_bg != Color::Default {
+            return Ok(style_bg);
+        }
+        let mut tag = abi::CELL_CONTENT_CODEPOINT;
+        check(unsafe {
+            ghostty_cell_get(
+                self.0,
+                abi::CELL_DATA_CONTENT_TAG,
+                (&mut tag as *mut u32).cast(),
+            )
+        })?;
+        match tag {
+            abi::CELL_CONTENT_BG_COLOR_PALETTE => {
+                let mut index = 0u8;
+                check(unsafe {
+                    ghostty_cell_get(
+                        self.0,
+                        abi::CELL_DATA_COLOR_PALETTE,
+                        (&mut index as *mut u8).cast(),
+                    )
+                })?;
+                Ok(Color::Indexed(index))
+            }
+            abi::CELL_CONTENT_BG_COLOR_RGB => {
+                let mut rgb = [0u8; 3];
+                check(unsafe {
+                    ghostty_cell_get(self.0, abi::CELL_DATA_COLOR_RGB, rgb.as_mut_ptr().cast())
+                })?;
+                Ok(Color::Rgb(rgb))
+            }
+            _ => Ok(Color::Default),
+        }
+    }
+}
+
+/// Borrowed cursor over the cells of a single row in `GhosttyRenderState`.
+/// Uses the terminal's pre-allocated `row_cells` handle with zero allocations.
+pub struct RenderRowCells<'a> {
+    raw: Raw,
+    _borrow: PhantomData<&'a GhosttyTerminal>,
+}
+
+impl<'a> RenderRowCells<'a> {
+    #[inline]
+    pub fn next_cell(&mut self) -> bool {
+        unsafe { ghostty_render_state_row_cells_next(self.raw) }
+    }
+
+    #[inline]
+    pub fn select(&mut self, col: u16) -> Result<(), Error> {
+        check(unsafe { ghostty_render_state_row_cells_select(self.raw, col) })
+    }
+
+    #[inline]
+    pub fn raw_cell(&self) -> Result<RawCell, Error> {
+        let mut cell = 0u64;
+        check(unsafe {
+            ghostty_render_state_row_cells_get(
+                self.raw,
+                abi::RENDER_STATE_ROW_CELLS_DATA_RAW,
+                (&mut cell as *mut u64).cast(),
+            )
+        })?;
+        Ok(RawCell(cell))
+    }
+
+    #[inline]
+    pub fn style(&self) -> Result<Style, Error> {
+        let mut style = NativeStyle::default();
+        check(unsafe {
+            ghostty_render_state_row_cells_get(
+                self.raw,
+                abi::RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                (&mut style as *mut NativeStyle).cast(),
+            )
+        })?;
+        Ok(style.to_style())
+    }
+
+    #[inline]
+    pub fn has_styling(&self) -> Result<bool, Error> {
+        let mut styled = false;
+        check(unsafe {
+            ghostty_render_state_row_cells_get(
+                self.raw,
+                abi::RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+                (&mut styled as *mut bool).cast(),
+            )
+        })?;
+        Ok(styled)
+    }
+
+    /// Encode the current cell's full grapheme cluster as UTF-8 into `dst`.
+    /// Returns `Ok(Ok(written))` on fit, or `Ok(Err(required_len))` if `dst` was too small.
+    #[inline]
+    pub fn graphemes_utf8(&self, dst: &mut [u8]) -> Result<Result<usize, usize>, Error> {
+        let mut buf = NativeBuffer {
+            ptr: dst.as_mut_ptr(),
+            cap: dst.len(),
+            len: 0,
+        };
+        let res = unsafe {
+            ghostty_render_state_row_cells_get(
+                self.raw,
+                abi::RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                (&mut buf as *mut NativeBuffer).cast(),
+            )
+        };
+        if res == abi::RESULT_OUT_OF_SPACE {
+            return Ok(Err(buf.len));
+        }
+        check(res)?;
+        Ok(Ok(buf.len))
+    }
+}
+
+/// Encode a focus gained/lost event (mode 1004) into a stack buffer.
+pub fn encode_focus(gained: bool) -> Result<([u8; 4], usize), Error> {
+    let mut buf = [0u8; 4];
+    let mut written = 0usize;
+    let event = if gained {
+        abi::FOCUS_GAINED
+    } else {
+        abi::FOCUS_LOST
+    };
+    check(unsafe { ghostty_focus_encode(event, buf.as_mut_ptr(), buf.len(), &mut written) })?;
+    Ok((buf, written))
+}
+
+/// All methods are synchronous. `Rc` keeps the callback allocation address-stable
+/// and also makes this owner neither `Send` nor `Sync`. It outlives native teardown.
 #[must_use]
 pub struct GhosttyTerminal {
     terminal: Handle,
-    compat: Option<&'static CompatApi>,
-    // The tracked handle may outlive the terminal: native teardown invalidates
-    // it, and its destructor remains valid. Never retain an untracked grid ref.
-    history_marker: Option<Handle>,
     render: Handle,
+    row_iterator: Handle,
+    row_cells: Handle,
     key_encoder: Handle,
     key_event: Handle,
     mouse_encoder: Handle,
     mouse_event: Handle,
-    mouse_modes: Option<[bool; 8]>,
+    mouse_modes: Option<u32>,
     mouse_size: Option<(u16, u16)>,
-    // The key event borrows UTF-8. This owned buffer also keeps that borrow
-    // valid if allocation while encoding unwinds and the caller recovers.
+    // The key event borrows UTF-8. This owned buffer keeps that borrow valid
+    // across encoding and clears the pointer afterwards.
     key_text: String,
     events: Rc<CallbackState>,
-}
-
-/// A history suffix whose physical rows may change during a width resize.
-/// The owned reference follows its first cell through native reflow/pruning.
-pub struct HistoryReflow {
-    pub rows: usize,
-    start: Handle,
-}
-
-impl HistoryReflow {
-    pub fn start_row(&self) -> Result<Option<u32>, Error> {
-        GhosttyTerminal::tracked_history_position(&self.start)
-    }
 }
 
 impl GhosttyTerminal {
@@ -704,25 +1178,30 @@ impl GhosttyTerminal {
         let mut parts = version.split(['.', '-', '+']);
         let major = parts.next().and_then(|s| s.parse::<u32>().ok());
         let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
-        let patch = parts.next().and_then(|s| s.parse::<u32>().ok());
-        if !matches!((major, minor, patch), (Some(1), Some(minor), Some(patch)) if minor > 0 || patch >= 1)
-        {
+        if !matches!((major, minor), (Some(1), Some(minor)) if minor >= 1) {
             return Err(Error(-1000));
         }
+
         let mut raw = ptr::null_mut();
         // SAFETY: out is writable, dimensions are validated by the library.
         check(unsafe { ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) })?;
         let terminal = Handle {
-            ptr: NonNull::new(raw).ok_or(Error(-1))?,
+            ptr: NonNull::new(raw).ok_or(Error(abi::RESULT_OUT_OF_MEMORY))?,
             free: ghostty_terminal_free,
         };
         // SAFETY: each constructor/destructor pair has the documented ABI.
         let mut this = unsafe {
             Self {
                 terminal,
-                compat: CompatApi::get(),
-                history_marker: None,
                 render: Handle::create(ghostty_render_state_new, ghostty_render_state_free)?,
+                row_iterator: Handle::create(
+                    ghostty_render_state_row_iterator_new,
+                    ghostty_render_state_row_iterator_free,
+                )?,
+                row_cells: Handle::create(
+                    ghostty_render_state_row_cells_new,
+                    ghostty_render_state_row_cells_free,
+                )?,
                 key_encoder: Handle::create(ghostty_key_encoder_new, ghostty_key_encoder_free)?,
                 key_event: Handle::create(ghostty_key_event_new, ghostty_key_event_free)?,
                 mouse_encoder: Handle::create(
@@ -736,62 +1215,93 @@ impl GhosttyTerminal {
                 events: Rc::new(CallbackState::default()),
             }
         };
-        // SAFETY: userdata and callbacks are passed by value, not by reference
-        // to a pointer. No callback borrows the Rust wrapper itself.
+
+        // SAFETY: userdata and callbacks are passed by value. No callback
+        // borrows the Rust wrapper itself.
         unsafe {
             check(ghostty_terminal_set(
                 raw,
-                1,
+                abi::TERMINAL_OPT_USERDATA,
                 Rc::as_ptr(&this.events).cast(),
             ))?;
             check(ghostty_terminal_set(
                 raw,
-                2,
+                abi::TERMINAL_OPT_WRITE_PTY,
                 output_callback as *const () as *const c_void,
             ))?;
             check(ghostty_terminal_set(
                 raw,
-                3,
+                abi::TERMINAL_OPT_BELL,
                 bell_callback as *const () as *const c_void,
             ))?;
             check(ghostty_terminal_set(
                 raw,
-                6,
+                abi::TERMINAL_OPT_XTVERSION,
+                xtversion_callback as *const () as *const c_void,
+            ))?;
+            check(ghostty_terminal_set(
+                raw,
+                abi::TERMINAL_OPT_TITLE_CHANGED,
                 title_callback as *const () as *const c_void,
             ))?;
             check(ghostty_terminal_set(
                 raw,
-                27,
-                clipboard_callback as *const () as *const c_void,
+                abi::TERMINAL_OPT_COLOR_SCHEME,
+                color_scheme_callback as *const () as *const c_void,
             ))?;
             check(ghostty_terminal_set(
                 raw,
-                42,
+                abi::TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                device_callback as *const () as *const c_void,
+            ))?;
+            check(ghostty_terminal_set(
+                raw,
+                abi::TERMINAL_OPT_CLIPBOARD_WRITE,
+                clipboard_write_callback as *const () as *const c_void,
+            ))?;
+            check(ghostty_terminal_set(
+                raw,
+                abi::TERMINAL_OPT_CLIPBOARD_READ,
+                clipboard_read_callback as *const () as *const c_void,
+            ))?;
+            check(ghostty_terminal_set(
+                raw,
+                abi::TERMINAL_OPT_RENDER_HOLD,
                 hold_callback as *const () as *const c_void,
             ))?;
         }
-        // Bound native history independently of the editor's queue. Native
-        // limits are page-granular; copied rows remain owned by the editor.
-        this.set_scrollback_limit(100_000)?;
-        check(unsafe {
-            ghostty_mouse_encoder_set(this.mouse_encoder.raw(), 5, (&true as *const bool).cast())
-        })?;
-        this.set_option(41, &true)?;
-        // Match Neovim's extended grapheme clusters by default, including
-        // after RIS. The default-mode option still permits explicit DEC 2027
-        // changes from terminal applications.
+
+        // Disable Kitty graphics so support queries get no reply; plugins can
+        // still handle Kitty graphics APC sequences via TermRequest.
+        let kitty_limit = 0u64;
+        let kitty_res = unsafe {
+            ghostty_terminal_set(
+                raw,
+                abi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&kitty_limit as *const u64).cast(),
+            )
+        };
+        if kitty_res != abi::RESULT_UNSUPPORTED {
+            check(kitty_res)?;
+        }
+
+        // Set grapheme cluster mode 2027 as the reset default so RIS preserves it.
         this.set_option(
-            34,
+            abi::TERMINAL_OPT_MODE_DEFAULT,
             &ModeConfig {
-                mode: 2027,
+                mode: abi::MODE_GRAPHEME_CLUSTER,
                 value: true,
             },
         )?;
-        if let Some(api) = this.compat {
-            // SAFETY: the handle is owned and live; the isolated capability
-            // probe accepted these exact flags in the companion ABI.
-            check(unsafe { (api.set)(this.terminal.raw(), api.flags) })?;
-        }
+
+        this.set_mouse_encoder_size(cols, rows)?;
+        check(unsafe {
+            ghostty_mouse_encoder_set(
+                this.mouse_encoder.raw(),
+                abi::MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
+                (&true as *const bool).cast(),
+            )
+        })?;
         Ok(this)
     }
 
@@ -805,9 +1315,15 @@ impl GhosttyTerminal {
     }
 
     fn set_option<T>(&mut self, key: u32, value: &T) -> Result<(), Error> {
-        // All uses are private and use the header's exact input type. The
-        // library copies scalar options synchronously and never retains value.
         check(unsafe { ghostty_terminal_set(self.terminal.raw(), key, (value as *const T).cast()) })
+    }
+
+    fn clear_option(&mut self, key: u32) -> Result<(), Error> {
+        check(unsafe { ghostty_terminal_set(self.terminal.raw(), key, ptr::null()) })
+    }
+
+    pub fn set_color_scheme_query(&self, query: fn() -> bool) {
+        self.events.color_scheme_dark.set(Some(query));
     }
 
     #[cfg(test)]
@@ -815,7 +1331,13 @@ impl GhosttyTerminal {
         unsafe { ghostty_terminal_vt_write(self.terminal.raw(), bytes.as_ptr(), bytes.len()) }
     }
 
-    pub fn write_until(&mut self, bytes: &[u8], boundaries: u32) -> Result<WriteStop, Error> {
+    /// Write bytes until a boundary is reached (`Ok(Some(stop))`) or all bytes
+    /// are consumed without reaching a boundary (`Ok(None)`).
+    pub fn write_until(
+        &mut self,
+        bytes: &[u8],
+        boundaries: u32,
+    ) -> Result<Option<WriteStop>, Error> {
         let mut stop = WriteStop {
             size: size_of::<WriteStop>(),
             consumed: 0,
@@ -834,581 +1356,344 @@ impl GhosttyTerminal {
                 &mut stop,
             )
         };
-        if result != NO_VALUE {
-            check(result)?;
+        if result == abi::RESULT_NO_VALUE {
+            return Ok(None);
         }
-        Ok(stop)
+        check(result)?;
+        Ok(Some(stop))
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
-        check(unsafe { ghostty_terminal_resize(self.terminal.raw(), cols, rows, 1, 1) })
+        check(unsafe { ghostty_terminal_resize(self.terminal.raw(), cols, rows, 0, 0) })
     }
 
-    /// Find the first retained history row that can change on a width resize.
-    /// Short, unwrapped rows before it need no editor-buffer replacement.
-    pub fn history_reflow(
-        &self,
-        cols: u16,
-        retained: usize,
-    ) -> Result<Option<HistoryReflow>, Error> {
-        // SAFETY: these data keys return the documented dimension/screen types.
-        let old_cols = unsafe { self.get::<u16>(1)? };
-        if cols == old_cols
-            || retained == 0
-            || (self.compat.is_none() && unsafe { self.get::<u32>(6)? } == 1)
-        {
-            return Ok(None);
-        }
-        let rows = self.history_rows()?;
-        let grid_ref = self.compat.map_or(
-            ghostty_terminal_grid_ref as unsafe extern "C" fn(Raw, Point, *mut GridRef) -> i32,
-            |api| api.grid_ref,
-        );
-        for row in rows.saturating_sub(retained)..rows {
-            let point = |x| Point {
-                tag: 3,
-                value: PointValue {
-                    coordinate: Coordinate { x, y: row as u32 },
-                },
-            };
-            let mut grid = GridRef::default();
-            let mut raw_row = 0;
-            let mut changes = false;
-            // SAFETY: all references are local read-only snapshots. No terminal
-            // mutation occurs while querying the row and its in-bounds cells.
-            unsafe {
-                check(grid_ref(self.terminal.raw(), point(0), &mut grid))?;
-                check(ghostty_grid_ref_row(&grid, &mut raw_row))?;
-                check(ghostty_row_get(
-                    raw_row,
-                    1,
-                    (&mut changes as *mut bool).cast(),
-                ))?;
-                if !changes {
-                    check(ghostty_row_get(
-                        raw_row,
-                        2,
-                        (&mut changes as *mut bool).cast(),
-                    ))?;
-                }
-                if !changes {
-                    for col in cols..old_cols {
-                        let mut cell = 0;
-                        check(grid_ref(self.terminal.raw(), point(col), &mut grid))?;
-                        check(ghostty_grid_ref_cell(&grid, &mut cell))?;
-                        check(ghostty_cell_get(
-                            cell,
-                            4,
-                            (&mut changes as *mut bool).cast(),
-                        ))?;
-                        if !changes && col == cols {
-                            // A wide glyph straddling the new right edge has
-                            // no text in its spacer tail, but still reflows.
-                            let mut wide = 0u32;
-                            check(ghostty_cell_get(cell, 3, (&mut wide as *mut u32).cast()))?;
-                            changes = wide == 2;
-                        }
-                        if changes {
-                            break;
-                        }
-                    }
-                }
-            }
-            if changes {
-                let mut raw = ptr::null_mut();
-                let track = self.compat.map_or(
-                    ghostty_terminal_grid_ref_track
-                        as unsafe extern "C" fn(Raw, Point, *mut Raw) -> i32,
-                    |api| api.track,
-                );
-                // SAFETY: this validated point belongs to the live primary
-                // screen. The returned allocation has one RAII owner.
-                check(unsafe { track(self.terminal.raw(), point(0), &mut raw) })?;
-                return Ok(Some(HistoryReflow {
-                    rows: rows - row,
-                    start: Handle {
-                        ptr: NonNull::new(raw).ok_or(Error(-1))?,
-                        free: ghostty_tracked_grid_ref_free,
-                    },
-                }));
-            }
-        }
-        Ok(None)
+    pub fn cols(&self) -> Result<u16, Error> {
+        unsafe { self.get(abi::TERMINAL_DATA_COLS) }
     }
 
-    /// Grow a primary screen at the same width, restoring at most `pull_rows`
-    /// from native history. Remaining new rows are blank so history already
-    /// discarded by the editor cannot reappear.
-    pub fn resize_growth(&mut self, cols: u16, rows: u16, pull_rows: u16) -> Result<(), Error> {
-        // SAFETY: these data keys return the documented u16 dimensions.
-        let (old_cols, old_rows) = unsafe { (self.get::<u16>(1)?, self.get::<u16>(2)?) };
-        let growth = rows.checked_sub(old_rows).ok_or(Error(-2))?;
-        if cols != old_cols || growth == 0 || pull_rows > growth {
-            return Err(Error(-2));
-        }
-        if pull_rows == growth {
-            return self.resize(cols, rows);
-        }
-
-        if pull_rows > 0 {
-            let reports_size = self.mode(2048, true)?;
-            if reports_size {
-                self.set_option(
-                    35,
-                    &ModeConfig {
-                        mode: 2048,
-                        value: false,
-                    },
-                )?;
-            }
-            let resized = self.resize(cols, old_rows + pull_rows);
-            // Restore reporting even on a failed intermediate resize. Direct
-            // mode configuration does not itself emit a size response.
-            let restored = if reports_size {
-                self.set_option(
-                    35,
-                    &ModeConfig {
-                        mode: 2048,
-                        value: true,
-                    },
-                )
-            } else {
-                Ok(())
-            };
-            resized.and(restored)?;
-        }
-
-        // The owner initializes resize-pull to true and no other method changes
-        // it. Both resizes dispatch only into the owned event queue: a render
-        // hold ends once, before the one final-size response is delivered.
-        self.set_option(41, &false)?;
-        let resized = self.resize(cols, rows);
-        let restored = self.set_option(41, &true);
-        resized.and(restored)
+    pub fn rows(&self) -> Result<u16, Error> {
+        unsafe { self.get(abi::TERMINAL_DATA_ROWS) }
     }
 
-    pub fn reset(&mut self) {
-        unsafe { ghostty_terminal_reset(self.terminal.raw()) }
-        self.mouse_modes = None;
-        self.mouse_size = None;
+    pub fn cursor_pos(&self) -> Result<(u16, u16), Error> {
+        let x: u16 = unsafe { self.get(abi::TERMINAL_DATA_CURSOR_X)? };
+        let y: u16 = unsafe { self.get(abi::TERMINAL_DATA_CURSOR_Y)? };
+        Ok((y, x))
     }
 
-    pub fn set_scrollback_limit(&mut self, lines: usize) -> Result<(), Error> {
-        self.set_option(28, &usize::MAX)?;
-        self.set_option(29, &lines)
+    pub fn in_altscreen(&self) -> Result<bool, Error> {
+        let screen: u32 = unsafe { self.get(abi::TERMINAL_DATA_ACTIVE_SCREEN)? };
+        Ok(screen == abi::TERMINAL_SCREEN_ALTERNATE)
     }
 
-    fn history_rows(&self) -> Result<usize, Error> {
-        if let Some(api) = self.compat {
-            let mut rows = 0;
-            // SAFETY: the extension copies the primary screen's row count.
-            check(unsafe { (api.history_rows)(self.terminal.raw(), &mut rows) })?;
-            Ok(rows)
-        } else {
-            // Without the extension, callers synchronize only on primary.
-            unsafe { self.get(15) }
-        }
+    pub fn mouse_tracking(&self) -> Result<bool, Error> {
+        unsafe { self.get(abi::TERMINAL_DATA_MOUSE_TRACKING) }
     }
 
-    /// Position of the last marked history row in the primary screen's full
-    /// grid, including history. A discarded/reset marker returns `None`.
-    /// The coordinate is copied; no native grid reference leaves this call.
-    pub fn last_history_position(&self) -> Result<Option<u32>, Error> {
-        let Some(marker) = &self.history_marker else {
-            return Ok(None);
-        };
-        let mut marker_grid = GridRef::default();
-        // SAFETY: snapshot the live tracked reference immediately before these
-        // read-only queries. No write, resize or render update occurs while the
-        // untracked references are in use, and neither escapes this method.
-        let result = unsafe { ghostty_tracked_grid_ref_snapshot(marker.raw(), &mut marker_grid) };
-        if result == NO_VALUE {
-            return Ok(None);
-        }
-        // Some native builds omit snapshot support while still providing
-        // tracked coordinates. Keep the optimization optional on those builds.
-        if result == UNSUPPORTED {
-            return Self::tracked_history_position(marker);
-        }
-        check(result)?;
-        let mut active_top = GridRef::default();
-        let point = Point {
-            tag: 0,
-            value: PointValue {
-                coordinate: Coordinate { x: 0, y: 0 },
-            },
-        };
-        // SAFETY: ACTIVE (0, 0) exists for every initialized terminal. GridRef's
-        // documented read-only node/y fields identify a page and row within it.
-        let grid_ref = self.compat.map_or(
-            ghostty_terminal_grid_ref as unsafe extern "C" fn(Raw, Point, *mut GridRef) -> i32,
-            |api| api.grid_ref,
-        );
-        check(unsafe { grid_ref(self.terminal.raw(), point, &mut active_top) })?;
-        if marker_grid.node == active_top.node {
-            // Most history-tail queries are on the active area's first page.
-            // Derive their absolute row without walking all historical pages.
-            let history = i64::try_from(self.history_rows()?).map_err(|_| Error(-2))?;
-            let offset = i64::from(marker_grid.y) - i64::from(active_top.y);
-            let row = history
-                .checked_add(offset)
-                .and_then(|y| u32::try_from(y).ok())
-                .ok_or(Error(-2))?;
-            return Ok(Some(row));
-        }
-        Self::tracked_history_position(marker)
+    pub fn scrollback_rows(&self) -> Result<usize, Error> {
+        unsafe { self.get(abi::TERMINAL_DATA_SCROLLBACK_ROWS) }
     }
 
-    fn tracked_history_position(marker: &Handle) -> Result<Option<u32>, Error> {
-        let mut coordinate = Coordinate { x: 0, y: 0 };
-        // SAFETY: the unique tracked handle is live, including after a native
-        // reset. Tag 2 requests screen coordinates; the output has the ABI type.
-        let result = unsafe { ghostty_tracked_grid_ref_point(marker.raw(), 2, &mut coordinate) };
-        if result == NO_VALUE {
-            return Ok(None);
-        }
-        check(result)?;
-        Ok(Some(coordinate.y))
-    }
-
-    /// Mark the newest primary history row after it is mirrored into the
-    /// editor. Accessing it while alternate is active requires the extension.
-    pub fn track_last_history(&mut self, rows: usize) -> Result<(), Error> {
-        let Some(row) = rows.checked_sub(1) else {
-            self.history_marker = None;
-            return Ok(());
-        };
-        let point = Point {
-            tag: 3,
-            value: PointValue {
-                coordinate: Coordinate {
-                    x: 0,
-                    y: row.try_into().map_err(|_| Error(-2))?,
-                },
-            },
-        };
-        // The upstream retarget API always selects the active screen. A resize
-        // on alternate needs a fresh handle explicitly attached to primary.
-        let alternate = self.compat.is_some() && unsafe { self.get::<u32>(6)? } == 1;
-        if !alternate && let Some(marker) = &self.history_marker {
-            // SAFETY: the handle was created by this same terminal. Resetting
-            // an invalidated marker is supported and restores its value.
-            return check(unsafe {
-                ghostty_tracked_grid_ref_set(marker.raw(), self.terminal.raw(), point)
-            });
-        }
-        let mut raw = ptr::null_mut();
-        // SAFETY: the terminal is live and out receives one owned handle.
-        // Native validation rejects out-of-range history coordinates.
-        let track = self.compat.map_or(
-            ghostty_terminal_grid_ref_track as unsafe extern "C" fn(Raw, Point, *mut Raw) -> i32,
-            |api| api.track,
-        );
-        check(unsafe { track(self.terminal.raw(), point, &mut raw) })?;
-        self.history_marker = Some(Handle {
-            ptr: NonNull::new(raw).ok_or(Error(-1))?,
-            free: ghostty_tracked_grid_ref_free,
-        });
-        Ok(())
-    }
-
-    pub fn set_cursor_defaults(&mut self, style: u32, blink: bool) -> Result<(), Error> {
-        self.set_option(23, &style)?;
-        self.set_option(24, &blink)
-    }
-
-    /// Keep Neovim's protocol identity independently of the implementation.
-    /// The atomics let the existing LuaJIT DA1 compatibility shim stay live.
-    pub fn set_identity(
-        &mut self,
-        primary: &'static [AtomicU8],
-        version: &'static [u8],
-    ) -> Result<(), Error> {
-        self.events.primary.set(primary);
-        self.events.version.set(version);
-        unsafe {
-            check(ghostty_terminal_set(
-                self.terminal.raw(),
-                9,
-                device_callback as *const () as *const c_void,
-            ))?;
-            check(ghostty_terminal_set(
-                self.terminal.raw(),
-                5,
-                version_callback as *const () as *const c_void,
-            ))
-        }
-    }
-
-    pub fn palette(&self) -> Result<[[u8; 3]; 256], Error> {
-        let mut palette = [[0u8; 3]; 256];
-        check(unsafe {
-            ghostty_terminal_get(self.terminal.raw(), 21, palette.as_mut_ptr().cast())
-        })?;
-        Ok(palette)
-    }
-
-    pub fn set_palette(&mut self, index: u8, color: [u8; 3]) -> Result<(), Error> {
-        let mut palette = self.palette()?;
-        palette[usize::from(index)] = color;
-        self.set_option(15, &palette)
-    }
-
-    pub fn set_palette_all(&mut self, palette: &[[u8; 3]; 256]) -> Result<(), Error> {
-        self.set_option(15, palette)
-    }
-
-    pub fn mode(&self, number: u16, dec: bool) -> Result<bool, Error> {
-        if number > 0x7fff {
-            return Err(Error(-2));
-        }
-        let mut config = ModeConfig {
-            mode: number | if dec { 0 } else { 0x8000 },
-            value: false,
-        };
+    pub fn memory_usage(&self) -> Result<TerminalMemoryUsage, Error> {
+        let mut usage = TerminalMemoryUsage::default();
         check(unsafe {
             ghostty_terminal_get(
                 self.terminal.raw(),
-                37,
+                abi::TERMINAL_DATA_MEMORY_USAGE,
+                (&mut usage as *mut TerminalMemoryUsage).cast(),
+            )
+        })?;
+        Ok(usage)
+    }
+
+    pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), Error> {
+        self.set_option(abi::TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &max_bytes)
+    }
+
+    pub fn mode_enabled(&self, mode: u16) -> Result<bool, Error> {
+        let mut config = ModeConfig { mode, value: false };
+        check(unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_MODE,
                 (&mut config as *mut ModeConfig).cast(),
             )
         })?;
         Ok(config.value)
     }
 
-    pub fn snapshot(&self) -> Result<TerminalState, Error> {
-        let mut cursor_style = 0u32;
-        let mut cursor_blink = false;
-        // SAFETY: exact output types for each public data key; no grid refs are
-        // alive while the render cache is updated.
-        unsafe {
-            check(ghostty_render_state_update(
-                self.render.raw(),
+    pub fn set_default_colors(
+        &mut self,
+        fg: Rgb,
+        bg: Rgb,
+        cursor: Option<Rgb>,
+    ) -> Result<(), Error> {
+        self.set_option(abi::TERMINAL_OPT_COLOR_FOREGROUND, &fg)?;
+        self.set_option(abi::TERMINAL_OPT_COLOR_BACKGROUND, &bg)?;
+        match cursor {
+            Some(c) => self.set_option(abi::TERMINAL_OPT_COLOR_CURSOR, &c),
+            None => self.clear_option(abi::TERMINAL_OPT_COLOR_CURSOR),
+        }
+    }
+
+    pub fn set_default_cursor(&mut self, style: u32, blink: bool) -> Result<(), Error> {
+        self.set_option(abi::TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style)?;
+        self.set_option(abi::TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink)
+    }
+
+    pub fn default_palette(&self) -> Result<[Rgb; 256], Error> {
+        let mut palette = [Rgb::default(); 256];
+        check(unsafe {
+            ghostty_terminal_get(
                 self.terminal.raw(),
-            ))?;
-            check(ghostty_render_state_get(
-                self.render.raw(),
-                10,
-                (&mut cursor_style as *mut u32).cast(),
-            ))?;
-            check(ghostty_render_state_get(
-                self.render.raw(),
-                12,
-                (&mut cursor_blink as *mut bool).cast(),
-            ))?;
-            Ok(TerminalState {
-                cols: self.get(1)?,
-                rows: self.get(2)?,
-                cursor_x: self.get(3)?,
-                cursor_y: self.get(4)?,
-                cursor_visible: self.get(7)?,
-                cursor_blink,
-                cursor_style,
-                alternate: self.get::<u32>(6)? == 1,
-                mouse_tracking: self.get(11)?,
-                scrollback_rows: self.history_rows()?,
-            })
-        }
+                abi::TERMINAL_DATA_COLOR_PALETTE_DEFAULT,
+                palette.as_mut_ptr().cast(),
+            )
+        })?;
+        Ok(palette)
     }
 
-    /// The smallest row range containing all damage since `clear_damage`.
-    /// Render updates accumulate damage, including updates made at parser
-    /// boundaries before a screen flush. The editor uses one invalid interval,
-    /// so separate dirty rows deliberately include intervening clean rows.
-    pub fn damaged_rows(&self) -> Result<Option<Range<u16>>, Error> {
-        let mut dirty = 0u32;
-        // SAFETY: these keys have the exact scalar/handle output types below.
-        // The temporary iterator is dropped before returning, so no borrowed
-        // row data survives a render update or an editor callback.
-        unsafe {
-            check(ghostty_render_state_get(
+    pub fn set_palette_rgb(&mut self, palette: &[Rgb; 256]) -> Result<(), Error> {
+        self.set_option(abi::TERMINAL_OPT_COLOR_PALETTE, palette)
+    }
+
+    pub fn scroll_viewport_row(&mut self, row: usize) -> Result<(), Error> {
+        let behavior = ScrollViewport {
+            tag: abi::SCROLL_VIEWPORT_ROW,
+            value: ScrollViewportValue { row },
+        };
+        check(unsafe { ghostty_terminal_scroll_viewport(self.terminal.raw(), behavior) })
+    }
+
+    pub fn scroll_viewport_bottom(&mut self) -> Result<(), Error> {
+        let behavior = ScrollViewport {
+            tag: abi::SCROLL_VIEWPORT_BOTTOM,
+            value: ScrollViewportValue { row: 0 },
+        };
+        check(unsafe { ghostty_terminal_scroll_viewport(self.terminal.raw(), behavior) })
+    }
+
+    /// Update the render state once, collect cursor, active screen, and dirty row
+    /// range, and clear Ghostty's dirty flags.
+    pub fn update_render_state(&mut self) -> Result<RenderUpdate, Error> {
+        check(unsafe { ghostty_render_state_update(self.render.raw(), self.terminal.raw()) })?;
+        let mut cursor = RenderStateCursor::default();
+        check(unsafe {
+            ghostty_render_state_get(
                 self.render.raw(),
-                3,
-                (&mut dirty as *mut u32).cast(),
-            ))?;
-            match dirty {
-                0 => Ok(None),
-                2 => {
-                    let mut rows = 0u16;
-                    check(ghostty_render_state_get(
-                        self.render.raw(),
-                        2,
-                        (&mut rows as *mut u16).cast(),
-                    ))?;
-                    Ok(Some(0..rows))
-                }
-                1 => {
-                    let iterator = Handle::create(
-                        ghostty_render_state_row_iterator_new,
-                        ghostty_render_state_row_iterator_free,
-                    )?;
-                    // The getter populates the supplied iterator handle; it
-                    // does not return a new allocation through this pointer.
-                    let mut raw = iterator.raw();
-                    check(ghostty_render_state_get(
-                        self.render.raw(),
-                        4,
-                        (&mut raw as *mut Raw).cast(),
-                    ))?;
-                    let mut row = 0u16;
-                    if !ghostty_render_state_row_iterator_next_dirty(iterator.raw(), &mut row) {
-                        return Ok(None);
-                    }
-                    let start = row;
-                    let mut end = row + 1;
-                    while ghostty_render_state_row_iterator_next_dirty(iterator.raw(), &mut row) {
-                        end = row + 1;
-                    }
-                    Ok(Some(start..end))
-                }
-                _ => Err(Error(-2)),
-            }
-        }
-    }
+                abi::RENDER_STATE_DATA_CURSOR,
+                (&mut cursor as *mut RenderStateCursor).cast(),
+            )
+        })?;
+        let in_altscreen = self.in_altscreen()?;
 
-    /// Acknowledge damage only after the editor has accepted the complete
-    /// invalid interval. This never clears writes not yet captured by snapshot.
-    pub fn clear_damage(&mut self) -> Result<(), Error> {
-        // SAFETY: the render owner is live and no iterator remains borrowed.
-        check(unsafe { ghostty_render_state_clean(self.render.raw()) })
-    }
-
-    pub fn cell(&self, row: u32, col: u16, history: bool) -> Result<Cell, Error> {
-        let point = Point {
-            tag: if history { 3 } else { 0 },
-            value: PointValue {
-                coordinate: Coordinate { x: col, y: row },
-            },
-        };
-        let mut grid = GridRef::default();
-        let mut raw_cell = 0;
-        let mut raw_row = 0;
-        let mut native_style = NativeStyle::default();
-        let mut wide = 0u32;
-        let mut content = 0u32;
-        let mut wrapped = false;
-        let mut continuation = false;
-        let mut protected = false;
-        // SAFETY: grid refs remain local to this nonmutating method. Every
-        // getter receives the precise type documented for its key.
-        unsafe {
-            if history && let Some(api) = self.compat {
-                check((api.grid_ref)(self.terminal.raw(), point, &mut grid))?;
-            } else {
-                check(ghostty_terminal_grid_ref(
-                    self.terminal.raw(),
-                    point,
-                    &mut grid,
-                ))?;
-            }
-            check(ghostty_grid_ref_cell(&grid, &mut raw_cell))?;
-            check(ghostty_grid_ref_row(&grid, &mut raw_row))?;
-            check(ghostty_grid_ref_style(&grid, &mut native_style))?;
-            check(ghostty_cell_get(
-                raw_cell,
-                3,
-                (&mut wide as *mut u32).cast(),
-            ))?;
-            check(ghostty_cell_get(
-                raw_cell,
-                2,
-                (&mut content as *mut u32).cast(),
-            ))?;
-            check(ghostty_cell_get(
-                raw_cell,
-                8,
-                (&mut protected as *mut bool).cast(),
-            ))?;
-            check(ghostty_row_get(
-                raw_row,
-                1,
-                (&mut wrapped as *mut bool).cast(),
-            ))?;
-            check(ghostty_row_get(
-                raw_row,
-                2,
-                (&mut continuation as *mut bool).cast(),
-            ))?;
-        }
-        let mut text = vec![0u32; 8];
-        let mut count = 0;
-        let result =
-            unsafe { ghostty_grid_ref_graphemes(&grid, text.as_mut_ptr(), text.len(), &mut count) };
-        if result == OUT_OF_SPACE {
-            text.resize(count, 0);
-            check(unsafe {
-                ghostty_grid_ref_graphemes(&grid, text.as_mut_ptr(), text.len(), &mut count)
-            })?;
-        } else {
-            check(result)?;
-        }
-        text.truncate(count);
-        let mut hyperlink = Vec::new();
-        let mut size = 0;
-        let result =
-            unsafe { ghostty_grid_ref_hyperlink_uri(&grid, ptr::null_mut(), 0, &mut size) };
-        if result == OUT_OF_SPACE {
-            hyperlink.resize(size, 0);
-            check(unsafe {
-                ghostty_grid_ref_hyperlink_uri(
-                    &grid,
-                    hyperlink.as_mut_ptr(),
-                    hyperlink.len(),
-                    &mut size,
-                )
-            })?;
-            hyperlink.truncate(size);
-        } else {
-            check(result)?;
-        }
-        let mut style = Style {
-            fg: native_style.fg.color(),
-            bg: native_style.bg.color(),
-            underline: native_style.underline.color(),
-            flags: native_style.flags,
-        };
-        if content == 2 {
-            let mut index = 0u8;
-            check(unsafe { ghostty_cell_get(raw_cell, 10, (&mut index as *mut u8).cast()) })?;
-            style.bg = Color::Indexed(index);
-        } else if content == 3 {
-            let mut rgb = [0u8; 3];
-            check(unsafe { ghostty_cell_get(raw_cell, 11, rgb.as_mut_ptr().cast()) })?;
-            style.bg = Color::Rgb(rgb);
-        }
-        let mut width = match wide {
-            1 => 2,
-            2 => 0,
-            _ => 1,
-        };
-        if text.first() == Some(&0xfeff)
-            && let Some(api) = self.compat.filter(|api| api.flags & 4 != 0)
-            && let Some(feff_width) = api.feff_width
-        {
-            // SAFETY: the private getter reads this live local grid reference.
-            // Its span excludes cells whose reserved positions were overwritten,
-            // so the editor cannot hide ordinary text after the FEFF scalar.
-            check(unsafe { feff_width(&grid, &mut width) })?;
-            if !(1..=6).contains(&width) {
-                return Err(Error(-2));
+        let mut raw_iter = self.row_iterator.raw();
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render.raw(),
+                abi::RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut raw_iter as *mut Raw).cast(),
+            )
+        })?;
+        let mut dirty_rows: Option<Range<u16>> = None;
+        let mut row = 0u16;
+        while unsafe {
+            ghostty_render_state_row_iterator_next_dirty(self.row_iterator.raw(), &mut row)
+        } {
+            match &mut dirty_rows {
+                None => dirty_rows = Some(row..(row + 1)),
+                Some(range) => range.end = row + 1,
             }
         }
-        Ok(Cell {
-            text,
-            width,
-            style,
-            hyperlink,
-            wrapped,
-            continuation,
-            protected,
+        check(unsafe { ghostty_render_state_clean(self.render.raw()) })?;
+        Ok(RenderUpdate {
+            cursor,
+            in_altscreen,
+            dirty_rows,
         })
+    }
+
+    /// Refresh the render state without collecting damage (used during viewport scrolling).
+    pub fn refresh_render_state_only(&mut self, clean: bool) -> Result<(), Error> {
+        check(unsafe { ghostty_render_state_update(self.render.raw(), self.terminal.raw()) })?;
+        if clean {
+            check(unsafe { ghostty_render_state_clean(self.render.raw()) })?;
+        }
+        Ok(())
+    }
+
+    pub fn render_colors(&self) -> Result<RenderStateColors, Error> {
+        let mut colors = RenderStateColors::default();
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render.raw(),
+                abi::RENDER_STATE_DATA_COLORS,
+                (&mut colors as *mut RenderStateColors).cast(),
+            )
+        })?;
+        Ok(colors)
+    }
+
+    /// Visit sequential rows `[start_row..end_row)` in the current render state.
+    pub fn for_each_render_row(
+        &self,
+        start_row: u16,
+        end_row: u16,
+        mut f: impl FnMut(u16, Option<&mut RenderRowCells<'_>>),
+    ) -> Result<(), Error> {
+        let mut raw_iter = self.row_iterator.raw();
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render.raw(),
+                abi::RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut raw_iter as *mut Raw).cast(),
+            )
+        })?;
+        let mut has_row = true;
+        for r in 0..end_row {
+            if has_row {
+                has_row =
+                    unsafe { ghostty_render_state_row_iterator_next(self.row_iterator.raw()) };
+            }
+            if r < start_row {
+                continue;
+            }
+            if has_row {
+                let mut raw_cells = self.row_cells.raw();
+                check(unsafe {
+                    ghostty_render_state_row_get(
+                        self.row_iterator.raw(),
+                        abi::RENDER_STATE_ROW_DATA_CELLS,
+                        (&mut raw_cells as *mut Raw).cast(),
+                    )
+                })?;
+                let mut cells = RenderRowCells {
+                    raw: raw_cells,
+                    _borrow: PhantomData,
+                };
+                f(r, Some(&mut cells));
+            } else {
+                f(r, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Position the reusable `row_cells` handle on `row` of the current render state.
+    pub fn with_render_row_cells<R>(
+        &self,
+        row: u16,
+        f: impl FnOnce(&mut RenderRowCells<'_>) -> R,
+    ) -> Result<Option<R>, Error> {
+        let mut raw_iter = self.row_iterator.raw();
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render.raw(),
+                abi::RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut raw_iter as *mut Raw).cast(),
+            )
+        })?;
+        for _ in 0..=row {
+            if !unsafe { ghostty_render_state_row_iterator_next(self.row_iterator.raw()) } {
+                return Ok(None);
+            }
+        }
+        let mut raw_cells = self.row_cells.raw();
+        check(unsafe {
+            ghostty_render_state_row_get(
+                self.row_iterator.raw(),
+                abi::RENDER_STATE_ROW_DATA_CELLS,
+                (&mut raw_cells as *mut Raw).cast(),
+            )
+        })?;
+        let mut cells = RenderRowCells {
+            raw: raw_cells,
+            _borrow: PhantomData,
+        };
+        Ok(Some(f(&mut cells)))
+    }
+
+    /// Resolve a grid point to an untracked `GridRef` tied to `&self`'s lifetime.
+    pub fn grid_ref(&self, point: Point) -> Result<Option<GridRef<'_>>, Error> {
+        let mut raw = RawGridRef::default();
+        let res = unsafe { ghostty_terminal_grid_ref(self.terminal.raw(), point, &mut raw) };
+        if res == abi::RESULT_INVALID_VALUE || res == abi::RESULT_NO_VALUE {
+            return Ok(None);
+        }
+        check(res)?;
+        Ok(Some(GridRef {
+            raw,
+            _borrow: PhantomData,
+        }))
+    }
+
+    /// Create a tracked grid reference following `point` across scroll, prune, and reflow.
+    pub fn track_point(&self, point: Point) -> Result<Option<TrackedGridRef>, Error> {
+        let mut raw = ptr::null_mut();
+        let res = unsafe { ghostty_terminal_grid_ref_track(self.terminal.raw(), point, &mut raw) };
+        if res == abi::RESULT_INVALID_VALUE || res == abi::RESULT_NO_VALUE {
+            return Ok(None);
+        }
+        check(res)?;
+        Ok(Some(TrackedGridRef {
+            handle: Handle {
+                ptr: NonNull::new(raw).ok_or(Error(abi::RESULT_OUT_OF_MEMORY))?,
+                free: ghostty_tracked_grid_ref_free,
+            },
+        }))
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut *self.events.events.borrow_mut())
     }
 
-    /// `key` and `mods` are the public GhosttyKey / GhosttyMods values.
+    pub fn set_mouse_encoder_size(&mut self, width: u16, height: u16) -> Result<(), Error> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.mouse_size == Some((w, h)) {
+            return Ok(());
+        }
+        let size = MouseSize {
+            size: size_of::<MouseSize>(),
+            screen_width: u32::from(w),
+            screen_height: u32::from(h),
+            cell_width: 1,
+            cell_height: 1,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        check(unsafe {
+            ghostty_mouse_encoder_set(
+                self.mouse_encoder.raw(),
+                abi::MOUSE_ENCODER_OPT_SIZE,
+                (&size as *const MouseSize).cast(),
+            )
+        })?;
+        self.mouse_size = Some((w, h));
+        Ok(())
+    }
+
+    pub fn sync_mouse_encoder(&mut self) -> Result<(), Error> {
+        let mut modes = 0u32;
+        for (i, &mode) in abi::MOUSE_TRACKING_MODES.iter().enumerate() {
+            if self.mode_enabled(mode)? {
+                modes |= 1u32 << i;
+            }
+        }
+        if self.mouse_modes == Some(modes) {
+            return Ok(());
+        }
+        check(unsafe {
+            ghostty_mouse_encoder_set_from_terminal(self.mouse_encoder.raw(), self.terminal.raw())
+        })?;
+        self.mouse_modes = Some(modes);
+        Ok(())
+    }
+
+    /// Encode a key event into a terminal escape sequence.
+    /// `key` is `abi::KEY_*`, `mods` is `abi::MODS_*`.
     pub fn encode_key(
         &mut self,
         key: u32,
@@ -1421,20 +1706,27 @@ impl GhosttyTerminal {
         })?;
         self.key_text.clear();
         self.key_text.push_str(text);
+        let option_as_alt = abi::OPTION_AS_ALT_TRUE;
         unsafe {
             check(ghostty_key_encoder_set_from_terminal(
                 self.key_encoder.raw(),
                 self.terminal.raw(),
             ))?;
-            check(ghostty_key_event_set_action(self.key_event.raw(), 1))?;
+            check(ghostty_key_encoder_set(
+                self.key_encoder.raw(),
+                abi::KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+                (&option_as_alt as *const u32).cast(),
+            ))?;
+            check(ghostty_key_event_set_action(
+                self.key_event.raw(),
+                abi::KEY_ACTION_PRESS,
+            ))?;
             check(ghostty_key_event_set_key(self.key_event.raw(), key))?;
             check(ghostty_key_event_set_mods(self.key_event.raw(), mods))?;
             check(ghostty_key_event_set_unshifted_codepoint(
                 self.key_event.raw(),
                 unshifted,
             ))?;
-            // The event borrows owned bytes which outlive it. Clear its text
-            // after encoding as well as before any future buffer mutation.
             check(ghostty_key_event_set_utf8(
                 self.key_event.raw(),
                 NativeString {
@@ -1458,8 +1750,8 @@ impl GhosttyTerminal {
         result
     }
 
-    /// Native mouse actions: 0 press, 1 release, 2 motion. Buttons: 1 left,
-    /// 2 right, 3 middle, 4/5 wheel up/down. Coordinates are zero-based cells.
+    /// Encode a mouse event into a terminal escape sequence.
+    /// `action` is `abi::MOUSE_ACTION_*`, `button` is `abi::MOUSE_BUTTON_*`.
     pub fn encode_mouse(
         &mut self,
         action: u32,
@@ -1469,54 +1761,21 @@ impl GhosttyTerminal {
         mods: u16,
         any_pressed: bool,
     ) -> Result<Vec<u8>, Error> {
-        let cols = unsafe { self.get::<u16>(1)? };
-        let rows = unsafe { self.get::<u16>(2)? };
-        let mut modes = [false; 8];
-        for (slot, number) in modes
-            .iter_mut()
-            .zip([9, 1000, 1002, 1003, 1005, 1006, 1015, 1016])
-        {
-            *slot = self.mode(number, true)?;
-        }
-        let size = MouseSize {
-            size: size_of::<MouseSize>(),
-            screen_width: u32::from(cols),
-            screen_height: u32::from(rows),
-            cell_width: 1,
-            cell_height: 1,
-            padding_top: 0,
-            padding_bottom: 0,
-            padding_right: 0,
-            padding_left: 0,
-        };
+        let cols = self.cols()?;
+        let rows = self.rows()?;
+        self.sync_mouse_encoder()?;
+        self.set_mouse_encoder_size(cols, rows)?;
         unsafe {
-            // 1.0.1 clears motion deduplication even if setters do not change
-            // values. Only resynchronize when terminal modes or size change.
-            if self.mouse_modes != Some(modes) {
-                check(ghostty_mouse_encoder_set_from_terminal(
-                    self.mouse_encoder.raw(),
-                    self.terminal.raw(),
-                ))?;
-                self.mouse_modes = Some(modes);
-            }
-            if self.mouse_size != Some((cols, rows)) {
-                check(ghostty_mouse_encoder_set(
-                    self.mouse_encoder.raw(),
-                    3,
-                    (&size as *const MouseSize).cast(),
-                ))?;
-                self.mouse_size = Some((cols, rows));
-            }
             check(ghostty_mouse_encoder_set(
                 self.mouse_encoder.raw(),
-                4,
+                abi::MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
                 (&any_pressed as *const bool).cast(),
             ))?;
             check(ghostty_mouse_event_set_action(
                 self.mouse_event.raw(),
                 action,
             ))?;
-            if let Some(button) = button {
+            if let Some(button) = button.filter(|&b| b != abi::MOUSE_BUTTON_UNKNOWN) {
                 check(ghostty_mouse_event_set_button(
                     self.mouse_event.raw(),
                     button,
@@ -1551,7 +1810,7 @@ fn encode_buffer(
     let mut bytes = vec![0u8; 128];
     let mut count = 0;
     let result = encode(bytes.as_mut_ptr(), bytes.len(), &mut count);
-    if result == OUT_OF_SPACE {
+    if result == abi::RESULT_OUT_OF_SPACE {
         bytes.resize(count, 0);
         check(encode(bytes.as_mut_ptr(), bytes.len(), &mut count))?;
     } else {
@@ -1561,13 +1820,15 @@ fn encode_buffer(
     Ok(bytes)
 }
 
-// Native callbacks execute on the calling thread, with the userdata allocation
-// alive. The queue is never borrowed across a native call; callbacks cannot
-// invoke user code. Abort on an unexpected panic instead of unwinding into Zig.
 fn callback(f: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
         std::process::abort();
     }
+}
+
+fn callback_ret<T>(f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| std::process::abort())
 }
 
 unsafe fn push(user: Raw, event: Event) {
@@ -1577,58 +1838,59 @@ unsafe fn push(user: Raw, event: Event) {
         .push(event);
 }
 
-unsafe extern "C" fn version_callback(_: Raw, user: Raw) -> NativeString {
-    let version = unsafe { &*user.cast::<CallbackState>() }.version.get();
-    NativeString {
-        ptr: version.as_ptr(),
-        len: version.len(),
-    }
+unsafe extern "C" fn color_scheme_callback(_: Raw, user: Raw, out: *mut u32) -> bool {
+    callback_ret(|| unsafe {
+        let state = &*user.cast::<CallbackState>();
+        let Some(query) = state.color_scheme_dark.get() else {
+            return false;
+        };
+        *out = if query() {
+            abi::COLOR_SCHEME_DARK
+        } else {
+            abi::COLOR_SCHEME_LIGHT
+        };
+        true
+    })
 }
 
-unsafe extern "C" fn device_callback(_: Raw, user: Raw, out: *mut DeviceAttributes) -> bool {
-    // The library zeroes the complete output object. Parse only numeric DA1
-    // fields into its frozen layout, never retaining an editor-state borrow.
-    let state = unsafe { &*user.cast::<CallbackState>() };
-    let out = unsafe { &mut *out };
-    let mut field = 0usize;
-    let mut number = 0u16;
-    for byte in state
-        .primary
-        .get()
-        .iter()
-        .map(|b| b.load(Ordering::Relaxed))
-        .chain(std::iter::once(0))
-    {
-        match byte {
-            b'0'..=b'9' => {
-                number = number
-                    .saturating_mul(10)
-                    .saturating_add(u16::from(byte - b'0'))
-            }
-            b';' | 0 => {
-                if field == 0 {
-                    out.primary.conformance_level = number;
-                } else if field <= 64 {
-                    out.primary.features[field - 1] = number;
-                    out.primary.num_features = field;
-                }
-                field += 1;
-                number = 0;
-                if byte == 0 {
-                    break;
-                }
-            }
-            _ => return false,
+unsafe extern "C" fn device_callback(_: Raw, _: Raw, out: *mut DeviceAttributes) -> bool {
+    callback_ret(|| unsafe {
+        let out = &mut *out;
+        out.primary.conformance_level = abi::DA_CONFORMANCE_VT220;
+        out.primary.features[0] = abi::DA_FEATURE_ANSI_COLOR;
+        out.primary.num_features = 1;
+        if terminal_da_clipboard.load(Ordering::Relaxed) != 0 {
+            out.primary.features[out.primary.num_features] = abi::DA_FEATURE_CLIPBOARD;
+            out.primary.num_features += 1;
         }
-    }
-    out.secondary.device_type = 0;
-    out.secondary.firmware_version = 100;
-    out.secondary.rom_cartridge = 0;
-    true
+        out.secondary.device_type = abi::DA_DEVICE_TYPE_VT220;
+        out.secondary.firmware_version = 10;
+        out.secondary.rom_cartridge = 0;
+        out.tertiary = 0;
+        true
+    })
 }
 
 unsafe extern "C" fn output_callback(_: Raw, user: Raw, bytes: *const u8, len: usize) {
     callback(|| unsafe { push(user, Event::Output(NativeString { ptr: bytes, len }.copy())) });
+}
+
+const XTVERSION: &[u8] = concat!(
+    "Neovim ",
+    env!("NVIM_VERSION_MAJOR"),
+    ".",
+    env!("NVIM_VERSION_MINOR"),
+    ".",
+    env!("NVIM_VERSION_PATCH"),
+    env!("NVIM_VERSION_PRERELEASE"),
+)
+.as_bytes();
+
+unsafe extern "C" fn xtversion_callback(_: Raw, _: Raw) -> NativeString {
+    NativeString {
+        ptr: XTVERSION.as_ptr(),
+        len: XTVERSION.len(),
+    }
 }
 
 unsafe extern "C" fn bell_callback(_: Raw, user: Raw) {
@@ -1638,7 +1900,12 @@ unsafe extern "C" fn bell_callback(_: Raw, user: Raw) {
 unsafe extern "C" fn title_callback(terminal: Raw, user: Raw) {
     callback(|| unsafe {
         let mut title = NativeString::default();
-        if ghostty_terminal_get(terminal, 12, (&mut title as *mut NativeString).cast()) == 0 {
+        if ghostty_terminal_get(
+            terminal,
+            abi::TERMINAL_DATA_TITLE,
+            (&mut title as *mut NativeString).cast(),
+        ) == abi::RESULT_SUCCESS
+        {
             push(user, Event::Title(title.copy()));
         }
     });
@@ -1648,7 +1915,7 @@ unsafe extern "C" fn hold_callback(_: Raw, user: Raw, held: bool) {
     callback(|| unsafe { push(user, Event::RenderHold(held)) });
 }
 
-unsafe extern "C" fn clipboard_callback(_: Raw, user: Raw, write: *const ClipboardWrite) {
+unsafe extern "C" fn clipboard_write_callback(_: Raw, user: Raw, write: *const ClipboardWrite) {
     callback(|| unsafe {
         let write = &*write;
         let contents = if write.contents_len == 0 {
@@ -1656,358 +1923,269 @@ unsafe extern "C" fn clipboard_callback(_: Raw, user: Raw, write: *const Clipboa
         } else {
             std::slice::from_raw_parts(write.contents, write.contents_len)
         };
-        let content = contents
-            .iter()
-            .find(|c| c.mime.copy().starts_with(b"text/plain"));
-        if contents.is_empty() || content.is_some() {
-            push(
-                user,
-                Event::Clipboard {
-                    selection: write.location,
-                    data: content.map(|c| c.data.copy()).unwrap_or_default(),
-                },
-            );
+        let content = contents.iter().find(|c| {
+            c.mime.len == 10
+                && !c.mime.ptr.is_null()
+                && std::slice::from_raw_parts(c.mime.ptr, c.mime.len) == b"text/plain"
+        });
+        // Zero contents means clear. Otherwise, returning without a reply denies the write.
+        if !contents.is_empty() && content.is_none() {
+            return;
         }
-        // Defer the editor/provider operation. OSC 52 has no acknowledgement;
-        // protocols requiring synchronous success must receive UNSUPPORTED.
+        push(
+            user,
+            Event::Clipboard {
+                selection: write.location,
+                data: content.map(|c| c.data.copy()).unwrap_or_default(),
+            },
+        );
         let reply = ClipboardReply {
             size: size_of::<ClipboardReply>(),
-            result: 2,
+            result: abi::CLIPBOARD_WRITE_RESULT_SUCCESS,
             remember: false,
         };
         (write.reply)(write, &reply);
     });
 }
 
+/// Empty OSC 52 read callback: returning without replying answers OSC 52 "?"
+/// with an empty clipboard (security policy, avoiding 10s timeouts in child apps).
+unsafe extern "C" fn clipboard_read_callback(_: Raw, _: Raw, _: Raw) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn render_damage_accumulates_until_acknowledged() {
-        let mut terminal = GhosttyTerminal::new(12, 5).unwrap();
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(0..5));
-        terminal.clear_damage().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), None);
-
-        // Ghostty conservatively dirties the old cursor row when it moves.
-        terminal.write(b"\x1b[2;1H");
-        terminal.snapshot().unwrap();
-        terminal.clear_damage().unwrap();
-        terminal.write(b"one");
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(1..2));
-        // Parser/string boundaries can update the render cache more than
-        // once without any intervening display acknowledgement.
-        terminal.snapshot().unwrap();
-        terminal.write(b"\x1b[4;1Htwo");
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(1..4));
-        terminal.clear_damage().unwrap();
-
-        terminal.write(b"\x1b[1;1H");
-        terminal.snapshot().unwrap();
-        terminal.clear_damage().unwrap();
-        terminal.write(b"\x1b]2;title\x07");
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), None);
-        // Cleaning a captured frame must not acknowledge a later write that
-        // has not yet been copied into the render state.
-        terminal.write(b"x");
-        terminal.clear_damage().unwrap();
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(0..1));
+    fn abi_struct_sizes_match_headers() {
+        assert_eq!(size_of::<NativeColor>(), 4);
+        assert_eq!(size_of::<NativeStyle>(), 16);
+        assert_eq!(size_of::<Rgb>(), 3);
+        let expected_colors =
+            (size_of::<usize>() + 3 + 3 + 3 + 1 + 256 * 3).next_multiple_of(align_of::<usize>());
+        assert_eq!(size_of::<RenderStateColors>(), expected_colors);
+        assert_eq!(Rgb::from_rgb_i32(0x123456).to_rgb_i32(), 0x123456);
     }
 
     #[test]
-    fn palette_resize_alternate_screen_and_reset_require_full_damage() {
-        let mut terminal = GhosttyTerminal::new(12, 5).unwrap();
-        terminal.snapshot().unwrap();
-        terminal.clear_damage().unwrap();
-        terminal.set_palette(1, [12, 34, 56]).unwrap();
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(0..5));
-        terminal.clear_damage().unwrap();
-
-        for data in [b"\x1b[?1049h".as_slice(), b"\x1b[?1049l"] {
-            terminal.write(data);
-            terminal.snapshot().unwrap();
-            assert_eq!(terminal.damaged_rows().unwrap(), Some(0..5));
-            terminal.clear_damage().unwrap();
-        }
-        terminal.resize(14, 6).unwrap();
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(0..6));
-        terminal.clear_damage().unwrap();
-        terminal.reset();
-        terminal.snapshot().unwrap();
-        assert_eq!(terminal.damaged_rows().unwrap(), Some(0..6));
-    }
-
-    #[test]
-    fn split_utf8_wide_cells_and_owned_snapshots() {
-        let mut terminal = GhosttyTerminal::new(8, 3).unwrap();
-        let bytes = "你e\u{301}".as_bytes();
-        for byte in bytes {
-            terminal.write(&[*byte]);
-        }
-        let wide = terminal.cell(0, 0, false).unwrap();
-        assert_eq!(wide.text, vec!['你' as u32]);
-        assert_eq!(wide.width, 2);
-        assert_eq!(terminal.cell(0, 1, false).unwrap().width, 0);
-        assert_eq!(
-            terminal.cell(0, 2, false).unwrap().text,
-            vec!['e' as u32, 0x301]
-        );
-        terminal.reset();
-        drop(terminal);
-        assert_eq!(wide.text, vec!['你' as u32]);
-    }
-
-    #[test]
-    fn callbacks_and_string_boundaries_preserve_owned_data() {
-        let mut terminal = GhosttyTerminal::new(8, 3).unwrap();
-        let bytes = b"hi\x1b]2;title\x07\x1b[6n";
-        let start = terminal.write_until(bytes, STRING_BOUNDARIES).unwrap();
-        assert_eq!(start.reached, 1 << 5);
-        let end = terminal
-            .write_until(&bytes[start.consumed..], STRING_BOUNDARIES)
+    fn default_colors_palette_grid_ref_and_row_iteration_work() {
+        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
+        terminal
+            .set_default_colors(
+                Rgb::from_rgb_i32(0x112233),
+                Rgb::from_rgb_i32(0x445566),
+                Some(Rgb::from_rgb_i32(0x778899)),
+            )
             .unwrap();
-        assert_eq!(end.reached, 1 << 6);
-        assert_eq!(end.end, 4);
-        terminal.write(&bytes[start.consumed + end.consumed..]);
-        let events = terminal.take_events();
-        drop(terminal);
-        assert!(events.contains(&Event::Title(b"title".to_vec())));
-        assert!(events.contains(&Event::Output(b"\x1b[1;3R".to_vec())));
-    }
+        let mut palette = terminal.default_palette().unwrap();
+        palette[1] = Rgb::from_rgb_i32(0xaabbcc);
+        terminal.set_palette_rgb(&palette).unwrap();
+        terminal.write(b"\x1b[31mA\x1b[0m\xe7\x95\x8c");
+        assert_eq!(terminal.cursor_pos().unwrap(), (0, 3));
 
-    #[test]
-    fn invalid_dimensions_and_live_mode_key_encoding() {
-        assert!(GhosttyTerminal::new(0, 3).is_err());
-        let mut terminal = GhosttyTerminal::new(8, 3).unwrap();
-        assert_eq!(terminal.encode_key(78, 0, "", 0).unwrap(), b"\x1b[A");
-        terminal.write(b"\x1b[?1h");
-        assert_eq!(terminal.encode_key(78, 0, "", 0).unwrap(), b"\x1bOA");
-        terminal.resize(10, 4).unwrap();
-        assert_eq!(terminal.snapshot().unwrap().rows, 4);
-    }
-
-    #[test]
-    fn native_styles_links_history_and_clipboard_are_owned() {
-        let mut terminal = GhosttyTerminal::new(8, 2).unwrap();
-        terminal.write(b"\x1b[1;38;5;2;48;2;10;20;30m\x1b]8;;https://example.com\x07x\x1b]8;;\x07\r\nsecond\r\nthird");
-        assert_eq!(terminal.snapshot().unwrap().scrollback_rows, 1);
-        let cell = terminal.cell(0, 0, true).unwrap();
-        assert_eq!(cell.style.fg, Color::Indexed(2));
-        assert_eq!(cell.style.bg, Color::Rgb([10, 20, 30]));
-        assert_ne!(cell.style.flags & 1, 0);
-        assert_eq!(cell.hyperlink, b"https://example.com");
-        terminal.write(b"\x1b]52;c;aGVsbG8=\x07");
-        assert!(terminal.take_events().contains(&Event::Clipboard {
-            selection: 0,
-            data: b"hello".to_vec()
-        }));
-        drop(terminal);
-        assert_eq!(cell.text, vec!['x' as u32]);
-    }
-
-    #[test]
-    fn history_reflow_tracks_changed_suffix_and_releases_invalidated_references() {
-        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
-        terminal.write(b"one\r\nabcdefghijklmnopqrstuvwx\r\nx\r\ny\r\n> ");
-        let reflow = terminal.history_reflow(6, 100).unwrap().unwrap();
-        assert_eq!(reflow.rows, 1);
-        assert_eq!(reflow.start_row().unwrap(), Some(1));
-        terminal.resize(6, 4).unwrap();
-        assert_eq!(reflow.start_row().unwrap(), Some(1));
-        assert_eq!(terminal.snapshot().unwrap().scrollback_rows, 4);
-        terminal.reset();
-        assert_eq!(reflow.start_row().unwrap(), None);
-        drop(terminal);
-        assert_eq!(reflow.start_row().unwrap(), None);
-    }
-
-    #[test]
-    fn history_reflow_detects_a_wide_tail_but_keeps_short_rows() {
-        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
-        terminal.write("one\r\nabcd界\r\nx\r\ny\r\nz\r\n> ".as_bytes());
-        assert!(terminal.history_reflow(12, 100).unwrap().is_none());
-        assert!(terminal.history_reflow(6, 100).unwrap().is_none());
-        assert!(terminal.history_reflow(5, 0).unwrap().is_none());
-        let reflow = terminal.history_reflow(5, 100).unwrap().unwrap();
-        assert_eq!(reflow.rows, 1);
-        assert_eq!(reflow.start_row().unwrap(), Some(1));
-        terminal.resize(5, 4).unwrap();
-        assert_eq!(terminal.cell(2, 0, true).unwrap().text, vec!['界' as u32]);
-    }
-
-    #[test]
-    fn history_marker_distinguishes_page_eviction_from_rows_restored_on_resize() {
-        let mut terminal = GhosttyTerminal::new(80, 3).unwrap();
-        terminal.set_scrollback_limit(1000).unwrap();
-        terminal.write(b"1\r\n2\r\n3\r\n");
-        let mut previous = terminal.snapshot().unwrap().scrollback_rows;
-        let mut saw_eviction = false;
-        for _ in 0..10_000 {
-            terminal.track_last_history(previous).unwrap();
-            terminal.write(b"x\r\n");
-            let current = terminal.snapshot().unwrap().scrollback_rows;
-            let marker = terminal.last_history_position().unwrap().unwrap() as usize;
-            // Exactly one row was appended, even if native pruning removed
-            // a complete page at the opposite end of history.
-            assert_eq!(current - (marker + 1), 1);
-            if current < previous {
-                saw_eviction = true;
-                break;
-            }
-            previous = current;
-        }
-        assert!(saw_eviction, "test must cross a native page eviction");
-
-        let before = terminal.snapshot().unwrap().scrollback_rows;
-        terminal.track_last_history(before).unwrap();
-        terminal.resize(80, 5).unwrap();
-        let after = terminal.snapshot().unwrap().scrollback_rows;
-        assert_eq!(before - after, 2);
+        let mut anchor = terminal.track_point(Point::active(0, 0)).unwrap().unwrap();
+        anchor.set(&terminal, Point::screen(1, 0)).unwrap();
         assert_eq!(
-            terminal.last_history_position().unwrap(),
-            Some(after as u32 + 1)
+            anchor.point(abi::POINT_TAG_SCREEN).unwrap(),
+            Some(PointCoordinate { x: 1, y: 0 })
         );
-    }
 
-    #[test]
-    fn history_marker_is_invalidated_by_clear_and_reset_and_outlives_terminal() {
-        let mut terminal = GhosttyTerminal::new(8, 3).unwrap();
-        terminal.write(b"1\r\n2\r\n3\r\n");
-        terminal.track_last_history(1).unwrap();
-        terminal.write(b"\x1b[?1049h");
-        assert_eq!(terminal.last_history_position().unwrap(), Some(0));
-        terminal.write(b"\x1b[?1049l\x1b[3J4\r\n");
-        assert_eq!(terminal.snapshot().unwrap().scrollback_rows, 1);
-        assert_eq!(terminal.last_history_position().unwrap(), None);
-
-        terminal.track_last_history(1).unwrap();
-        assert_eq!(terminal.last_history_position().unwrap(), Some(0));
-        terminal.reset();
-        assert_eq!(terminal.last_history_position().unwrap(), None);
-        terminal.write(b"a\r\nb\r\nc\r\n");
-        terminal.track_last_history(1).unwrap();
-        // Failed retargeting must leave the previous marker usable.
-        assert!(terminal.track_last_history(usize::MAX).is_err());
-        assert_eq!(terminal.last_history_position().unwrap(), Some(0));
-
-        let marker = terminal.history_marker.take().unwrap();
-        drop(terminal);
-        let mut coordinate = Coordinate { x: 0, y: 0 };
-        // SAFETY: the C ABI explicitly supports querying/freeing tracked refs
-        // after their terminal is freed. No untracked reference is created.
+        let mut gref = terminal.grid_ref(Point::screen(0, 0)).unwrap().unwrap();
+        assert_eq!(gref.style().unwrap().fg, Color::Indexed(1));
         assert_eq!(
-            unsafe { ghostty_tracked_grid_ref_point(marker.raw(), 2, &mut coordinate) },
-            NO_VALUE
+            gref.raw_cell().unwrap().wide().unwrap(),
+            abi::CELL_WIDE_NARROW
         );
-        drop(marker);
-    }
+        gref.set_x(1);
+        assert_eq!(
+            gref.raw_cell().unwrap().wide().unwrap(),
+            abi::CELL_WIDE_WIDE
+        );
 
-    #[test]
-    fn limited_history_growth_keeps_old_rows_hidden_and_reports_only_final_size() {
-        for pull_rows in [0, 2, 5] {
-            let mut terminal = GhosttyTerminal::new(8, 3).unwrap();
-            for line in 1..=10 {
-                terminal.write(format!("{line}\r\n").as_bytes());
-            }
-            assert_eq!(terminal.snapshot().unwrap().scrollback_rows, 8);
-            terminal.write(b"\x1b[?2048h\x1b[?2026h");
-            terminal.take_events();
-            terminal.resize_growth(8, 8, pull_rows).unwrap();
-            let state = terminal.snapshot().unwrap();
-            assert_eq!((state.cols, state.rows), (8, 8));
-            assert_eq!(state.scrollback_rows, usize::from(8 - pull_rows));
-            for row in 0..8 {
-                let actual: String = (0..8)
-                    .flat_map(|col| terminal.cell(row, col, false).unwrap().text)
-                    .filter_map(char::from_u32)
-                    .collect();
-                let first = 9 - pull_rows;
-                let expected = if row < u32::from(pull_rows + 2) {
-                    (u32::from(first) + row).to_string()
-                } else {
-                    String::new()
-                };
-                assert_eq!(actual, expected);
-            }
-            assert!(terminal.mode(2048, true).unwrap());
-            assert!(!terminal.mode(2026, true).unwrap());
-            assert_eq!(
-                terminal.take_events(),
-                vec![
-                    Event::RenderHold(false),
-                    Event::Output(b"\x1b[48;8;8;8;8t".to_vec()),
-                ]
-            );
-
-            // The temporary no-pull option must not leak into later resizes.
-            terminal.write(b"\x1b[8;1H");
-            terminal.resize(8, 9).unwrap();
-            assert_eq!(
-                terminal.snapshot().unwrap().scrollback_rows,
-                usize::from(7 - pull_rows)
-            );
-        }
-    }
-
-    #[test]
-    fn protocol_identity_reads_live_atoms_and_mouse_deduplicates() {
-        static PRIMARY: [AtomicU8; 9] = [
-            AtomicU8::new(b'6'),
-            AtomicU8::new(b'1'),
-            AtomicU8::new(b';'),
-            AtomicU8::new(b'2'),
-            AtomicU8::new(b'2'),
-            AtomicU8::new(b';'),
-            AtomicU8::new(b'5'),
-            AtomicU8::new(b'2'),
-            AtomicU8::new(0),
-        ];
-        let mut terminal = GhosttyTerminal::new(8, 3).unwrap();
-        terminal.set_identity(&PRIMARY, b"libvterm(0.3)").unwrap();
-        terminal.write(b"\x1b[c\x1b[>c\x1b[>q");
-        let outputs: Vec<u8> = terminal
-            .take_events()
-            .into_iter()
-            .flat_map(|e| match e {
-                Event::Output(v) => v,
-                _ => Vec::new(),
+        terminal.update_render_state().unwrap();
+        let mut visited = 0;
+        terminal
+            .for_each_render_row(0, 2, |row, cells| {
+                visited += 1;
+                if row == 0 {
+                    let cells = cells.unwrap();
+                    cells.select(0).unwrap();
+                    assert!(cells.has_styling().unwrap());
+                    assert_eq!(
+                        cells.raw_cell().unwrap().wide().unwrap(),
+                        abi::CELL_WIDE_NARROW
+                    );
+                }
             })
-            .collect();
-        assert_eq!(
-            outputs,
-            b"\x1b[?61;22;52c\x1b[>0;100;0c\x1bP>|libvterm(0.3)\x1b\\"
+            .unwrap();
+        assert_eq!(visited, 2);
+
+        terminal
+            .set_default_colors(
+                Rgb::from_rgb_i32(0xffffff),
+                Rgb::from_rgb_i32(0x000000),
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn render_state_update_iterates_cells_colors_and_cursor() {
+        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
+        let initial = terminal.update_render_state().unwrap();
+        assert_eq!(initial.dirty_rows, Some(0..4));
+        assert!(!initial.in_altscreen);
+        assert!(initial.cursor.visible);
+
+        let clean = terminal.update_render_state().unwrap();
+        assert_eq!(clean.dirty_rows, None);
+
+        terminal.write(b"\x1b[2;1H\x1b[1;4:3;58:2::240:143:104mHi\x1b[0m");
+        let update = terminal.update_render_state().unwrap();
+        assert_eq!(update.dirty_rows, Some(0..2));
+        assert!(update.cursor.viewport_has_value);
+        assert_eq!((update.cursor.viewport_y, update.cursor.viewport_x), (1, 2));
+
+        let mut text = Vec::new();
+        let mut style_at_0 = Style::default();
+        terminal
+            .with_render_row_cells(1, |cells| {
+                let mut col = 0;
+                while cells.next_cell() {
+                    let mut buf = [0u8; 32];
+                    let len = cells.graphemes_utf8(&mut buf).unwrap().unwrap();
+                    if col == 0 {
+                        style_at_0 = cells.style().unwrap();
+                    }
+                    if len > 0 {
+                        text.extend_from_slice(&buf[..len]);
+                    }
+                    col += 1;
+                }
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, b"Hi");
+        assert_ne!(style_at_0.flags & abi::STYLE_FLAG_BOLD, 0);
+        assert_eq!(style_at_0.underline_style(), abi::SGR_UNDERLINE_CURLY);
+        assert_eq!(style_at_0.underline, Color::Rgb([240, 143, 104]));
+
+        let colors = terminal.render_colors().unwrap();
+        let default_palette = terminal.default_palette().unwrap();
+        assert_eq!(colors.palette, default_palette);
+    }
+
+    #[test]
+    fn kitty_graphics_disabled_and_osc52_read_returns_empty_clipboard() {
+        let mut terminal = GhosttyTerminal::new(20, 4).unwrap();
+        terminal.write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        assert!(terminal.take_events().is_empty());
+
+        terminal.write(b"\x1b[>q");
+        let expected_xtversion = format!(
+            "\x1bP>|{}\x1b\\",
+            std::str::from_utf8(XTVERSION).expect("XTVERSION is UTF-8")
         );
-        PRIMARY[1].store(b'2', Ordering::Relaxed);
+        assert_eq!(
+            terminal.take_events(),
+            vec![Event::Output(expected_xtversion.into_bytes())]
+        );
+
+        terminal.write(b"\x1b]52;c;?\x1b\\");
+        assert_eq!(
+            terminal.take_events(),
+            vec![Event::Output(b"\x1b]52;c;\x1b\\".to_vec())]
+        );
+    }
+
+    #[test]
+    fn color_scheme_query_and_da_clipboard_toggle() {
+        fn dark() -> bool {
+            true
+        }
+        let mut terminal = GhosttyTerminal::new(20, 4).unwrap();
+        terminal.set_color_scheme_query(dark);
+        terminal.write(b"\x1b[?996n");
+        assert_eq!(
+            terminal.take_events(),
+            vec![Event::Output(b"\x1b[?997;1n".to_vec())]
+        );
+
+        terminal_da_clipboard.store(1, Ordering::Relaxed);
         terminal.write(b"\x1b[c");
-        assert!(
-            terminal
-                .take_events()
-                .contains(&Event::Output(b"\x1b[?62;22;52c".to_vec()))
-        );
-        terminal.write(b"\x1b[?1003h\x1b[?1006h");
         assert_eq!(
-            terminal.encode_mouse(2, None, 1, 2, 0, false).unwrap(),
-            b"\x1b[<35;3;2M"
+            terminal.take_events(),
+            vec![Event::Output(b"\x1b[?62;22;52c".to_vec())]
         );
-        assert!(
+
+        terminal_da_clipboard.store(0, Ordering::Relaxed);
+        terminal.write(b"\x1b[c");
+        assert_eq!(
+            terminal.take_events(),
+            vec![Event::Output(b"\x1b[?62;22c".to_vec())]
+        );
+        terminal_da_clipboard.store(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn focus_super_key_and_memory_usage_work() {
+        let (buf, len) = encode_focus(true).unwrap();
+        assert_eq!(&buf[..len], b"\x1b[I");
+        let (buf, len) = encode_focus(false).unwrap();
+        assert_eq!(&buf[..len], b"\x1b[O");
+
+        let mut terminal = GhosttyTerminal::new(20, 4).unwrap();
+        assert_eq!(
             terminal
-                .encode_mouse(2, None, 1, 2, 0, false)
-                .unwrap()
-                .is_empty()
+                .encode_key(abi::KEY_ARROW_LEFT, abi::MODS_SUPER, "", 0)
+                .unwrap(),
+            b"\x1b[1;9D"
         );
-        assert!(
-            !terminal
-                .encode_mouse(2, None, 1, 3, 0, false)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            terminal
+                .encode_key(abi::KEY_UNIDENTIFIED, abi::MODS_ALT, "a", b'a' as u32)
+                .unwrap(),
+            b"\x1ba"
         );
+
+        let mem = terminal.memory_usage().unwrap();
+        assert!(mem.primary_pages > 0);
+        assert!(mem.primary_resident_bytes > 0);
+        terminal.set_scrollback_max_bytes(usize::MAX).unwrap();
+    }
+
+    #[test]
+    fn tracked_grid_ref_and_viewport_scrolling_mirror_history() {
+        let mut terminal = GhosttyTerminal::new(10, 3).unwrap();
+        terminal.write(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4");
+        assert_eq!(terminal.scrollback_rows().unwrap(), 2);
+
+        let anchor = terminal.track_point(Point::active(0, 0)).unwrap().unwrap();
+        assert_eq!(
+            anchor.point(abi::POINT_TAG_SCREEN).unwrap(),
+            Some(PointCoordinate { x: 0, y: 2 })
+        );
+
+        terminal.scroll_viewport_row(0).unwrap();
+        terminal.refresh_render_state_only(false).unwrap();
+        let mut first_history = Vec::new();
+        terminal
+            .with_render_row_cells(0, |cells| {
+                while cells.next_cell() {
+                    let mut b = [0u8; 16];
+                    let n = cells.graphemes_utf8(&mut b).unwrap().unwrap();
+                    first_history.extend_from_slice(&b[..n]);
+                }
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_history, b"row0");
+
+        terminal.scroll_viewport_bottom().unwrap();
+        terminal.refresh_render_state_only(true).unwrap();
+
+        drop(terminal);
+        assert!(!anchor.has_value());
+        assert_eq!(anchor.point(abi::POINT_TAG_SCREEN).unwrap(), None);
     }
 }

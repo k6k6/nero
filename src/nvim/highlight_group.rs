@@ -52,6 +52,7 @@ use crate::runtime::{
     DIP_OPT, DIP_START, Sctx, source_runtime_vim_lua, sourcing_lnum, sourcing_name,
 };
 use crate::strings::gettext;
+use crate::terminal::terminal_update_colors_all;
 use crate::ui::{
     ui_call_hl_group_set, ui_default_colors_set, ui_flush, ui_has, ui_mode_info_set, ui_refresh,
     ui_rgb_attached,
@@ -1094,8 +1095,10 @@ pub fn set_hl_group(id: i32, attrs: HlAttrs, dict: &KeyDictHighlight, link_id: i
         if did_changed {
             highlight_attr_set_all();
         }
+        terminal_update_colors_all();
         ui_default_colors_set();
     } else if cursor_mode_uses_syn_id(id) {
+        terminal_update_colors_all();
         ui_mode_info_set();
     }
 
@@ -1606,6 +1609,7 @@ pub fn do_highlight(line_in: &CStr, forceit: bool, init: bool) {
             } else {
                 ui_default_colors_set();
             }
+            terminal_update_colors_all();
             did_highlight_changed = true;
             redraw_all_later(UPD_NOT_VALID);
         } else {
@@ -2106,6 +2110,7 @@ fn set_hl_attr(idx: i32) {
     with_hl_group_mut(idx as usize, |sgp| sgp.sg_attr = syn_attr);
 
     if cursor_mode_uses_syn_id(idx + 1) {
+        terminal_update_colors_all();
         ui_mode_info_set();
     }
 }
