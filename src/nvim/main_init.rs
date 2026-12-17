@@ -57,7 +57,8 @@ use crate::highlight_group::init_highlight;
 use crate::input::{open_scriptin, stuffchar_readbuff};
 use crate::keycodes::K_NOP;
 use crate::log::{
-    LOGLVL_DBG, LOGLVL_INF, LOGLVL_WRN, log_get_stderr, log_init, logmsg, logmsg_str,
+    LOGLVL_DBG, LOGLVL_INF, LOGLVL_WRN, install_panic_hook, log_get_stderr, log_init, logmsg,
+    logmsg_str,
 };
 use crate::lua::converter::{LUA_GLOBALSINDEX, lua_getfield, lua_pushstring, lua_tolstring_cstr};
 use crate::lua::executor::{
@@ -382,6 +383,8 @@ fn early_init(paramp: &mut Mparm) {
 }
 
 pub fn nvim_main() -> i32 {
+    install_panic_hook();
+
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;

@@ -67,8 +67,7 @@ opt-level = 1
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-strip = true
+lto = "thin"
 
 [lints.clippy]
 doc_lazy_continuation = "allow"

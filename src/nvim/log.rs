@@ -17,8 +17,14 @@ use crate::os::stdpaths::{get_xdg_home, stdpaths_user_state_subpath};
 use crate::os::time::{Tm, os_gettimeofday_ms, os_localtime, os_strftime};
 use crate::path::{concat_fnames_cstr, path_tail};
 use crate::strings::strerror;
-use std::ffi::CStr;
+use std::backtrace::Backtrace;
+use std::ffi::{CStr, OsStr, OsString};
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::panic::PanicHookInfo;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 pub const LOGLVL_DBG: i32 = 1;
@@ -416,6 +422,280 @@ fn do_log_to_file_str(
     log_file.flush() != EOF
 }
 
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+std::thread_local! {
+    static IN_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PanicHookGuard;
+
+impl Drop for PanicHookGuard {
+    fn drop(&mut self) {
+        IN_PANIC_HOOK.set(false);
+    }
+}
+
+/// Install a process-wide panic hook that appends crash reports (with backtrace)
+/// to `panic.log` inside the active log directory before delegating to the
+/// previous panic hook.
+pub fn install_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let written_path = if IN_PANIC_HOOK.replace(true) {
+                None
+            } else {
+                let _guard = PanicHookGuard;
+                let backtrace = Backtrace::force_capture();
+                let report = format_panic_report(info, &backtrace);
+                let candidates = panic_log_candidates();
+                write_panic_report(&report, &candidates)
+            };
+
+            prev_hook(info);
+
+            if let Some(path) = written_path {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{}: panic log written to {}",
+                    crate::branding::EXECUTABLE_NAME,
+                    path.display(),
+                );
+            }
+        }));
+    });
+}
+
+fn bytes_to_pathbuf(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
+fn is_null_device_path(path: &Path) -> bool {
+    let s = path.as_os_str().to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        s.eq_ignore_ascii_case("nul") || s.eq_ignore_ascii_case(r"\\.\nul")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        s == "/dev/null"
+    }
+}
+
+fn panic_log_dir_from_log_file(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() || is_null_device_path(path) {
+        return None;
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Some(parent.to_path_buf()),
+        Some(_) => Some(PathBuf::from(".")),
+        None => None,
+    }
+}
+
+fn valid_appname_from_env() -> OsString {
+    if let Some(val) = std::env::var_os("NVIM_APPNAME")
+        && !val.is_empty()
+    {
+        let p = Path::new(&val);
+        if !p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return val;
+        }
+    }
+    OsString::from("nvim")
+}
+
+fn default_log_dir_from_env() -> Option<PathBuf> {
+    let appname = valid_appname_from_env();
+
+    #[cfg(target_os = "windows")]
+    let state_base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+        })?;
+
+    #[cfg(not(target_os = "windows"))]
+    let state_base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local").join("state"))
+        })?;
+
+    #[cfg(target_os = "windows")]
+    let app_dir = {
+        let mut s = appname;
+        s.push("-data");
+        state_base.join(s)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let app_dir = state_base.join(appname);
+
+    Some(app_dir.join("logs"))
+}
+
+fn push_unique_path(candidates: &mut Vec<PathBuf>, path: PathBuf) {
+    if !candidates.contains(&path) {
+        candidates.push(path);
+    }
+}
+
+fn panic_log_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+
+    if let Ok(st) = LOG_STATE.try_lock()
+        && let Ok(cstr) = CStr::from_bytes_until_nul(&st.log_file_path)
+        && let Some(log_path) = bytes_to_pathbuf(cstr.to_bytes())
+        && let Some(dir) = panic_log_dir_from_log_file(&log_path)
+    {
+        push_unique_path(&mut candidates, dir.join("panic.log"));
+    }
+
+    if let Some(env_log) = std::env::var_os("NVIM_LOG_FILE")
+        && let Some(dir) = panic_log_dir_from_log_file(Path::new(&env_log))
+    {
+        push_unique_path(&mut candidates, dir.join("panic.log"));
+    }
+
+    if let Some(dir) = default_log_dir_from_env() {
+        push_unique_path(&mut candidates, dir.join("panic.log"));
+    }
+
+    push_unique_path(
+        &mut candidates,
+        std::env::temp_dir().join(format!("{}-panic.log", crate::branding::EXECUTABLE_NAME)),
+    );
+
+    candidates
+}
+
+fn format_panic_timestamp() -> String {
+    let mut local_time = Tm { _fields: [0; 16] };
+    if os_localtime(&mut local_time).is_some() {
+        let mut date_time = [0u8; 20];
+        if os_strftime(&mut date_time, c"%Y-%m-%dT%H:%M:%S", &local_time) != 0
+            && let Ok(dt) = CStr::from_bytes_until_nul(&date_time)
+            && let Ok(dt_str) = dt.to_str()
+        {
+            let millis = os_gettimeofday_ms();
+            return format!("{dt_str}.{millis:03}");
+        }
+    }
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("unix:{unix_secs}")
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
+fn format_panic_report(info: &PanicHookInfo<'_>, backtrace: &Backtrace) -> String {
+    let location = info.location().map_or_else(
+        || "<unknown>".to_owned(),
+        |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+    );
+    let message = panic_payload_message(info.payload());
+    format_panic_report_parts(
+        &format_panic_timestamp(),
+        std::process::id(),
+        std::thread::current().name().unwrap_or("<unnamed>"),
+        &format!("{:?}", std::thread::current().id()),
+        env!("NVIM_VERSION_LONG"),
+        &std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".to_owned()),
+        &std::env::args_os()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        &location,
+        message,
+        &backtrace.to_string(),
+    )
+}
+
+fn format_panic_report_parts(
+    timestamp: &str,
+    pid: u32,
+    thread_name: &str,
+    thread_id: &str,
+    version: &str,
+    exe: &str,
+    args: &[String],
+    location: &str,
+    message: &str,
+    backtrace: &str,
+) -> String {
+    let mut out = String::with_capacity(1024 + backtrace.len());
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    let _ = writeln!(
+        out,
+        "PANIC {timestamp} pid={pid} thread={thread_name:?} ({thread_id})"
+    );
+    let _ = writeln!(out, "version: {version}");
+    let _ = writeln!(out, "exe: {exe}");
+    let _ = writeln!(out, "args: {args:?}");
+    let _ = writeln!(out, "location: {location}");
+    let _ = writeln!(out, "message: {message}");
+    let _ = writeln!(out, "backtrace:");
+    let _ = write!(out, "{backtrace}");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn write_panic_report(report: &str, candidates: &[PathBuf]) -> Option<PathBuf> {
+    for path in candidates {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
+            && file.write_all(report.as_bytes()).is_ok()
+            && file.flush().is_ok()
+        {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +708,81 @@ mod tests {
         assert_eq!(LOGLVL_ERR, 4);
         assert!(!log_should_log(LOGLVL_ERR));
         assert!(!log_try_create(c""));
+    }
+
+    #[test]
+    fn panic_log_dir_from_log_file_handles_paths() {
+        assert_eq!(
+            panic_log_dir_from_log_file(Path::new("/tmp/logs/nvim.log")),
+            Some(PathBuf::from("/tmp/logs"))
+        );
+        assert_eq!(
+            panic_log_dir_from_log_file(Path::new("nvim.log")),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(panic_log_dir_from_log_file(Path::new("")), None);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(panic_log_dir_from_log_file(Path::new("/dev/null")), None);
+    }
+
+    #[test]
+    fn format_and_write_panic_report_appends_and_falls_back() {
+        let base =
+            std::env::temp_dir().join(format!("nero-panic-hook-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Use a regular file as a fake parent directory so the first candidate fails.
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        let bad_candidate = blocker.join("panic.log");
+        let good_candidate = base.join("logs").join("panic.log");
+        let candidates = [bad_candidate, good_candidate.clone()];
+
+        let report1 = format_panic_report_parts(
+            "2026-12-17T15:35:00.000",
+            1234,
+            "main",
+            "ThreadId(1)",
+            "NVIM test",
+            "/usr/bin/nero",
+            &["nero".to_owned(), "--embed".to_owned()],
+            "src/nvim/foo.rs:10:5",
+            "first panic",
+            "   0: frame_a\n",
+        );
+        let report2 = format_panic_report_parts(
+            "2026-12-17T15:36:00.000",
+            1235,
+            "worker",
+            "ThreadId(2)",
+            "NVIM test",
+            "/usr/bin/nero",
+            &["nero".to_owned()],
+            "src/nvim/bar.rs:20:3",
+            "second panic",
+            "   0: frame_b",
+        );
+
+        assert_eq!(
+            write_panic_report(&report1, &candidates),
+            Some(good_candidate.clone())
+        );
+        assert_eq!(
+            write_panic_report(&report2, &candidates),
+            Some(good_candidate.clone())
+        );
+
+        let contents = std::fs::read_to_string(&good_candidate).unwrap();
+        assert!(contents.contains("PANIC 2026-12-17T15:35:00.000 pid=1234"));
+        assert!(contents.contains("location: src/nvim/foo.rs:10:5"));
+        assert!(contents.contains("message: first panic"));
+        assert!(contents.contains("0: frame_a"));
+        assert!(contents.contains("PANIC 2026-12-17T15:36:00.000 pid=1235"));
+        assert!(contents.contains("message: second panic"));
+        assert!(contents.contains("0: frame_b\n"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
