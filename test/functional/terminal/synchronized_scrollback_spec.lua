@@ -78,17 +78,17 @@ describe('terminal reading position across synchronized history redraws', functi
     screen:expect(table.concat(visible, '\n'))
   end)
 
-  it('stays at the saved row even if earlier lines are inserted or removed', function()
+  it('follows content when earlier lines are inserted or removed', function()
     table.insert(lines, 50, 'inserted one')
     table.insert(lines, 51, 'inserted two')
     redraw(lines)
-    eq({ 100, 4, 97 }, view())
+    eq({ 102, 4, 99 }, view())
 
     for _ = 1, 5 do
       table.remove(lines, 50)
     end
     redraw(lines)
-    eq({ 100, 4, 97 }, view())
+    eq({ 97, 4, 94 }, view())
   end)
 
   it('uses the latest reading position when a redraw arrives in fragments', function()

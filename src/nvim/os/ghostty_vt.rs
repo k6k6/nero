@@ -178,8 +178,10 @@ pub mod abi {
     pub const RENDER_STATE_DATA_CURSOR: u32 = 18;
     pub const RENDER_STATE_DATA_COLORS: u32 = 19;
 
-    // GhosttyRenderStateRowData
+    // GhosttyRenderStateRowData / GhosttyRowData
+    pub const RENDER_STATE_ROW_DATA_RAW: u32 = 2;
     pub const RENDER_STATE_ROW_DATA_CELLS: u32 = 3;
+    pub const ROW_DATA_WRAP: u32 = 1;
 
     // GhosttyRenderStateRowCellsData
     pub const RENDER_STATE_ROW_CELLS_DATA_RAW: u32 = 1;
@@ -816,6 +818,7 @@ unsafe extern "C" {
         written: *mut usize,
     ) -> i32;
     fn ghostty_cell_get(cell: u64, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_row_get(row: u64, data: u32, out: *mut c_void) -> i32;
     fn ghostty_render_state_new(allocator: *const c_void, out: *mut Raw) -> i32;
     fn ghostty_render_state_free(state: Raw);
     fn ghostty_render_state_update(state: Raw, terminal: Raw) -> i32;
@@ -1539,7 +1542,7 @@ impl GhosttyTerminal {
         &self,
         start_row: u16,
         end_row: u16,
-        mut f: impl FnMut(u16, Option<&mut RenderRowCells<'_>>),
+        mut f: impl FnMut(u16, bool, Option<&mut RenderRowCells<'_>>),
     ) -> Result<(), Error> {
         let mut raw_iter = self.row_iterator.raw();
         check(unsafe {
@@ -1571,9 +1574,23 @@ impl GhosttyTerminal {
                     raw: raw_cells,
                     _borrow: PhantomData,
                 };
-                f(r, Some(&mut cells));
+                let mut row = 0u64;
+                let mut wrap = false;
+                // SAFETY: the iterator is on a live render row. Both C APIs
+                // copy scalar values into correctly sized stack storage.
+                check(unsafe {
+                    ghostty_render_state_row_get(
+                        self.row_iterator.raw(),
+                        abi::RENDER_STATE_ROW_DATA_RAW,
+                        (&mut row as *mut u64).cast(),
+                    )
+                })?;
+                check(unsafe {
+                    ghostty_row_get(row, abi::ROW_DATA_WRAP, (&mut wrap as *mut bool).cast())
+                })?;
+                f(r, wrap, Some(&mut cells));
             } else {
-                f(r, None);
+                f(r, false, None);
             }
         }
         Ok(())
@@ -2005,7 +2022,8 @@ mod tests {
         terminal.update_render_state().unwrap();
         let mut visited = 0;
         terminal
-            .for_each_render_row(0, 2, |row, cells| {
+            .for_each_render_row(0, 2, |row, wrap, cells| {
+                assert!(!wrap);
                 visited += 1;
                 if row == 0 {
                     let cells = cells.unwrap();

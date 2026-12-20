@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::rc::Rc;
 
+mod anchor;
 mod view;
 
 use crate::api::private::helpers::{
@@ -91,7 +92,7 @@ use crate::mbyte::{
 };
 use crate::memline::{ml_append_buf, ml_delete_buf, ml_replace_buf};
 use crate::mouse::{
-    MSCR_DOWN, MSCR_LEFT, MSCR_RIGHT, MSCR_UP, do_mousescroll, mouse_find_win_inner, vcol2col,
+    MSCR_DOWN, MSCR_LEFT, MSCR_RIGHT, MSCR_UP, do_mousescroll, mouse_find_win_inner,
 };
 use crate::r#move::{curs_columns, set_topline, validate_cursor, win_col_off};
 use crate::msgpack_rpc::packer::ObjHandle;
@@ -285,6 +286,7 @@ pub struct Terminal {
     scrollback_anchors: [ScrollbackAnchor; 2],
     /// Ghostty history rows mirrored in the nvim buffer.
     scrollback_rows: usize,
+    row_wraps: view::RowWraps,
     buf_handle: ObjHandle,
     in_altscreen: bool,
     suspended: bool,
@@ -298,6 +300,7 @@ pub struct Terminal {
     synchronized_output: bool,
     sync_flush_pending: bool,
     sync_scrollback_redraw: bool,
+    reading_views: Option<view::ReadingViews>,
     color_set: [bool; 16],
     termrequest_buffer: Vec<u8>,
     termrequest_active: bool,
@@ -696,6 +699,7 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
             },
         ],
         scrollback_rows: 0,
+        row_wraps: view::RowWraps::default(),
         buf_handle: buf.b_fnum.get(),
         in_altscreen: false,
         suspended: false,
@@ -709,6 +713,7 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         synchronized_output: false,
         sync_flush_pending: false,
         sync_scrollback_redraw: false,
+        reading_views: None,
         color_set: [false; 16],
         termrequest_buffer: Vec::new(),
         termrequest_active: false,
@@ -1680,7 +1685,22 @@ pub fn terminal_receive(term_id: TermId, data_bytes: &[u8]) {
         return;
     }
 
-    let force_crlf = with_term(term_id, |t| t.opts.force_crlf);
+    let (force_crlf, resize_buf) = with_term(term_id, |t| {
+        (
+            t.opts.force_crlf,
+            (t.pending.resize && !t.synchronized_output).then_some(t.buf_handle),
+        )
+    });
+    if let Some(buf_handle) = resize_buf {
+        // Resize the old grid before accepting the application's next frame.
+        // A deferred resize inside an OSC-forced refresh would otherwise end
+        // Ghostty's render hold and consume an incomplete history replay.
+        flush_refresh(term_id);
+        // Buffer-update callbacks are allowed to close/change the terminal.
+        if handle_get_buffer_opt(buf_handle).is_none_or(|buf| buf.terminal.get() != term_id) {
+            return;
+        }
+    }
     if force_crlf {
         let mut crlf_data: Vec<u8> = Vec::with_capacity(data_bytes.len());
         for (i, &b) in data_bytes.iter().enumerate() {
@@ -2374,7 +2394,7 @@ fn mirror_scrollback_rows(
 ) {
     let (width, height) = with_term(term_id, |t| (t.width, t.height.max(1) as usize));
     let mut textbuf = [0u8; TEXTBUF_SIZE];
-    let mut chunk_lines: Vec<Vec<u8>> = Vec::with_capacity(height);
+    let mut chunk_lines = Vec::with_capacity(height);
 
     while row < end {
         let chunk_end = (row + height).min(end);
@@ -2385,25 +2405,28 @@ fn mirror_scrollback_rows(
             gt.scroll_viewport_row(row).expect("scroll_viewport_row");
             gt.refresh_render_state_only(false)
                 .expect("refresh_render_state_only");
-            gt.for_each_render_row(0, chunk_count, |_, cells| {
+            gt.for_each_render_row(0, chunk_count, |_, wrap, cells| {
                 if let Some(cells) = cells {
                     let len = fetch_row_cells(cells, width, &mut textbuf);
-                    chunk_lines.push(textbuf[..len].to_vec());
+                    chunk_lines.push((textbuf[..len].to_vec(), wrap));
                 }
             })
             .expect("for_each_render_row");
         });
 
         let fetched = chunk_lines.len();
-        for line in &chunk_lines {
+        for (line, wrap) in &chunk_lines {
             let linenr = row as Linenr + 1;
             if insert {
+                with_term_mut(term_id, |t| t.row_wraps.insert(row, *wrap));
                 ml_append_buf(buf, row as Linenr, line, 0, false);
                 appended_lines_buf(buf, row as Linenr, 1);
             } else if linenr <= buf.b_ml.ml_line_count.get() {
+                with_term_mut(term_id, |t| t.row_wraps.set(row, *wrap));
                 ml_replace_buf(buf, linenr, line, true, false);
             } else {
                 let count = buf.b_ml.ml_line_count.get();
+                with_term_mut(term_id, |t| t.row_wraps.set(count as usize, *wrap));
                 ml_append_buf(buf, count, line, 0, false);
                 appended_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
             }
@@ -2510,27 +2533,50 @@ fn refresh_terminal(term_id: TermId) {
     let resized = refresh_size(term_id, &buf, &mut anchors);
     update_render_state(term_id);
 
-    let (in_altscreen, sync_redraw) = with_term_mut(term_id, |term| {
+    let (in_altscreen, sync_redraw, held, mut reading) = with_term_mut(term_id, |term| {
         let sr = std::mem::take(&mut term.sync_scrollback_redraw);
-        (term.in_altscreen, sr)
+        (
+            term.in_altscreen,
+            sr,
+            term.synchronized_output,
+            term.reading_views.take(),
+        )
     });
-    let reading = if sync_redraw && !resized && !in_altscreen {
-        let deleted = count_dropped_rows(term_id).min((ml_before - 1).max(0) as usize) as Linenr;
-        (deleted > 0).then(|| view::ReadingViews::capture(term_id, &buf, deleted))
-    } else {
-        None
-    };
+    let dropped = count_dropped_rows(term_id);
+    if in_altscreen || (!held && !sync_redraw && !resized && dropped > 0) {
+        // An ordinary ED 3 must retain its existing deletion semantics.
+        reading = None;
+    }
+    let protect = !in_altscreen && (resized || held || sync_redraw);
+    if !in_altscreen {
+        if resized && let Some(reading) = &mut reading {
+            reading.capture_new(term_id, &buf);
+        } else if reading.is_none() && (resized || ((sync_redraw || held) && dropped > 0)) {
+            reading = Some(view::ReadingViews::capture(term_id, &buf, resized));
+        }
+    }
 
-    refresh_scrollback(term_id, &buf, resized);
+    refresh_scrollback(term_id, &buf, resized, &mut reading);
     refresh_screen(term_id, &buf);
 
-    let reading = reading.map(|views| views.unmoved(term_id, &buf));
+    // OSC/TermRequest callbacks may force a buffer refresh while mode 2026
+    // is still held. Preserve the bounded snapshot through those partial
+    // frames instead of consuming it when the target has not been replayed.
+    if held || !protect {
+        if let Some(reading) = &mut reading {
+            reading.unmoved(term_id, &buf);
+        }
+    } else {
+        reading = reading.map(|views| views.resolve(term_id, &buf, &anchors, !sync_redraw));
+    }
     let ml_added = buf.b_ml.ml_line_count.get() - ml_before;
     adjust_topline_cursor(term_id, &buf, ml_added);
-    if let Some(reading) = reading {
+    if protect && let Some(reading) = &mut reading {
         reading.restore(&buf);
     }
-    restore_window_views(&buf, anchors);
+    if resized || held || (!sync_redraw && dropped == 0) {
+        with_term_mut(term_id, |term| term.reading_views = reading);
+    }
 
     if resized {
         for tp in for_all_tabpages_ptr() {
@@ -2687,12 +2733,21 @@ pub fn on_scrollback_option_changed(term_id: TermId, limit: usize, force_refresh
     }
 }
 
-fn delete_scrollback_lines(buf: &FileBuf, count: usize) {
+fn delete_scrollback_lines(
+    term_id: TermId,
+    buf: &FileBuf,
+    count: usize,
+    reading: &mut Option<view::ReadingViews>,
+) {
     let max_delete = (buf.b_ml.ml_line_count.get() - 1).max(0) as usize;
     let count = count.min(max_delete);
     if count == 0 {
         return;
     }
+    if let Some(reading) = reading {
+        reading.deleted(count as i32);
+    }
+    with_term_mut(term_id, |t| t.row_wraps.delete(count));
     mark_adjust_buf(
         buf,
         1,
@@ -2709,7 +2764,12 @@ fn delete_scrollback_lines(buf: &FileBuf, count: usize) {
     deleted_lines_buf(buf, 1, count as Linenr);
 }
 
-fn refresh_scrollback(term_id: TermId, buf: &FileBuf, resized: bool) {
+fn refresh_scrollback(
+    term_id: TermId,
+    buf: &FileBuf,
+    resized: bool,
+    reading: &mut Option<view::ReadingViews>,
+) {
     let chan = with_term(term_id, |t| t.channel());
     channel_term_read_pause(true, &chan);
 
@@ -2729,11 +2789,13 @@ fn refresh_scrollback(term_id: TermId, buf: &FileBuf, resized: bool) {
         }
         while buf.b_ml.ml_line_count.get() > target_line_count && buf.b_ml.ml_line_count.get() > 1 {
             let last = buf.b_ml.ml_line_count.get();
+            with_term_mut(term_id, |t| t.row_wraps.truncate((last - 1) as usize));
             ml_delete_buf(buf, last, false);
             deleted_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
         }
         while buf.b_ml.ml_line_count.get() < target_line_count {
             let last = buf.b_ml.ml_line_count.get();
+            with_term_mut(term_id, |t| t.row_wraps.set(last as usize, false));
             ml_append_buf(buf, last, b"", 0, false);
             appended_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
         }
@@ -2747,32 +2809,36 @@ fn refresh_scrollback(term_id: TermId, buf: &FileBuf, resized: bool) {
 
     if !resized {
         let dropped = count_dropped_rows(term_id);
-        delete_scrollback_lines(buf, dropped);
+        delete_scrollback_lines(term_id, buf, dropped, reading);
         old_scrollback_rows -= dropped.min(old_scrollback_rows);
 
         if old_scrollback_rows < scrollback_rows {
             mirror_scrollback_rows(term_id, buf, old_scrollback_rows, scrollback_rows, true);
         } else {
-            delete_scrollback_lines(buf, old_scrollback_rows - scrollback_rows);
+            delete_scrollback_lines(term_id, buf, old_scrollback_rows - scrollback_rows, reading);
         }
     }
 
     let target_line_count = (scrollback_rows + height as usize) as Linenr;
     while buf.b_ml.ml_line_count.get() < target_line_count {
         let last = buf.b_ml.ml_line_count.get();
+        with_term_mut(term_id, |t| t.row_wraps.set(last as usize, false));
         ml_append_buf(buf, last, b"", 0, false);
         appended_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
     }
     if resized && scrollback_rows >= old_scrollback_rows {
         while buf.b_ml.ml_line_count.get() > target_line_count {
             let last = buf.b_ml.ml_line_count.get();
+            with_term_mut(term_id, |t| t.row_wraps.truncate((last - 1) as usize));
             ml_delete_buf(buf, last, false);
             deleted_lines_buf(buf, buf.b_ml.ml_line_count.get(), 1);
         }
     } else if buf.b_ml.ml_line_count.get() > target_line_count {
         delete_scrollback_lines(
+            term_id,
             buf,
             (buf.b_ml.ml_line_count.get() - target_line_count) as usize,
+            reading,
         );
     }
 
@@ -2839,14 +2905,14 @@ fn refresh_screen(term_id: TermId, buf: &FileBuf) {
     };
 
     let mut textbuf = [0u8; TEXTBUF_SIZE];
-    let mut rows: Vec<Vec<u8>> = Vec::with_capacity((end - start) as usize);
+    let mut rows = Vec::with_capacity((end - start) as usize);
     with_ghostty(term_id, |gt| {
-        gt.for_each_render_row(start as u16, end as u16, |_, cells| {
+        gt.for_each_render_row(start as u16, end as u16, |_, wrap, cells| {
             if let Some(cells) = cells {
                 let len = fetch_row_cells(cells, width, &mut textbuf);
-                rows.push(textbuf[..len].to_vec());
+                rows.push((textbuf[..len].to_vec(), wrap));
             } else {
-                rows.push(Vec::new());
+                rows.push((Vec::new(), false));
             }
         })
         .expect("for_each_render_row");
@@ -2854,13 +2920,14 @@ fn refresh_screen(term_id: TermId, buf: &FileBuf) {
 
     let mut changed = 0i32;
     let mut added = 0i32;
-    for (offset, line) in rows.iter().enumerate() {
+    for (offset, (line, wrap)) in rows.iter().enumerate() {
         let r = start + offset as i32;
         let linenr = row_to_linenr(scrollback_rows, r);
         while buf.b_ml.ml_line_count.get() < linenr - 1 {
             ml_append_buf(buf, buf.b_ml.ml_line_count.get(), b"", 0, false);
             added += 1;
         }
+        with_term_mut(term_id, |t| t.row_wraps.set((linenr - 1) as usize, *wrap));
         if linenr <= buf.b_ml.ml_line_count.get() {
             ml_replace_buf(buf, linenr, line, true, false);
             changed += 1;
@@ -2960,28 +3027,6 @@ fn anchor_window_views(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<Termina
                     cursor,
                 });
             }
-        }
-    }
-}
-
-fn restore_window_views(buf: &FileBuf, anchors: Vec<TerminalViewAnchor>) {
-    for anchor in anchors {
-        if let Some(wp) = handle_get_window_opt(anchor.win)
-            && wp.w_buffer.get() == buf
-            && let Ok(Some(top)) = anchor.topline.point(abi::POINT_TAG_SCREEN)
-            && let Ok(Some(cursor)) = anchor.cursor.point(abi::POINT_TAG_SCREEN)
-        {
-            let line_count = buf.b_ml.ml_line_count.get();
-            set_topline(&wp, (top.y as Linenr + 1).min(line_count));
-            let lnum = (cursor.y as Linenr + 1).min(line_count);
-            let col = vcol2col(&wp, lnum, Colnr::from(cursor.x), None);
-            wp.w_cursor.set(CursorPos {
-                lnum,
-                col,
-                coladd: 0,
-            });
-            wp.w_set_curswant.set(true);
-            mb_check_adjust_col(&wp);
         }
     }
 }
