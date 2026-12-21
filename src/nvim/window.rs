@@ -108,7 +108,7 @@ use crate::statusline::{K_UITABLINE, stl_clear_click_defs};
 use crate::strings::{format_to_buf, gettext};
 use crate::syntax::reset_synblock;
 use crate::tag::{K_OPT_SWB_FLAG_USEOPEN, tagstack_clear_entry};
-use crate::terminal::terminal_check_size;
+use crate::terminal::{terminal_check_size, terminal_record_window_resize};
 use crate::ui::{
     ui_call_grid_destroy, ui_call_win_close, ui_call_win_external_pos, ui_call_win_float_pos,
     ui_call_win_hide, ui_call_win_pos, ui_call_win_viewport, ui_call_win_viewport_margins,
@@ -8027,6 +8027,12 @@ pub fn win_set_inner_size(wp: &WinInfoInfo, valid_cursor: bool) {
     let mut height = wp.w_height_request.get();
     if height == 0 {
         height = (wp.w_height.get() - wp.w_winbar_height.get()).max(0);
+    }
+
+    if (height != prev_height || width != wp.w_view_width.get())
+        && let Some(term) = wp.buf().terminal_opt()
+    {
+        terminal_record_window_resize(term, wp);
     }
 
     if height != prev_height {

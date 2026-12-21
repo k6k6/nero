@@ -103,8 +103,9 @@ describe('terminal reading position across synchronized history redraws', functi
     eq({ 110, 6, 106 }, view())
   end)
 
-  it('keeps separate reading positions in multiple windows', function()
+  it('keeps separate reading positions in unchanged windows', function()
     n.command('split')
+    redraw(lines) -- Settle the resize frame before this no-resize ED3 case.
     local first = api.nvim_get_current_win()
     read_at(100, 4, 98)
     n.command('wincmd w')

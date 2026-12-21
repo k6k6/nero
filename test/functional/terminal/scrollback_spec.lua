@@ -1395,6 +1395,36 @@ describe('scrollback is correct', function()
 
     local send_cmd = 'call chansend(g:chan, @")'
 
+    local function resize_commands(commands)
+      return exec_lua(function()
+        local expected
+        for _, cmd in ipairs(commands) do
+          if cmd:match('^resize') then
+            expected = vim.api.nvim_win_get_cursor(win)
+          end
+          vim.cmd(cmd)
+        end
+        -- A final output command is not another resize: keep ordinary tail
+        -- following when output arrives after the old last row was preserved.
+        if commands[#commands] == send_cmd then
+          expected[1] = 101
+        end
+        return expected
+      end)
+    end
+
+    local function expect_resize(screen_final, expected)
+      t.retry(nil, nil, function()
+        check_buffer_lines(0, 99)
+      end)
+      eq(expected, api.nvim_win_get_cursor(win))
+      -- Resize now preserves the numeric row, even at the old tail. Explicitly
+      -- go to the new tail before checking the original scrollback screen.
+      feed('G')
+      screen:expect(screen_final)
+      check_buffer_lines(0, 99)
+    end
+
     describe('increases in the same refresh cycle as outputting lines', function()
       --- @type string[][]
       local perms = t.concat_tables(
@@ -1423,13 +1453,8 @@ describe('scrollback is correct', function()
 
       for i, perm in ipairs(perms) do
         it(('permutation %d'):format(i), function()
-          exec_lua(function()
-            for _, cmd in ipairs(perm) do
-              vim.cmd(cmd)
-            end
-          end)
-          screen:expect(screen_final)
-          check_buffer_lines(0, 99)
+          local expected = resize_commands(perm)
+          expect_resize(screen_final, expected)
         end)
       end
 
@@ -1440,15 +1465,16 @@ describe('scrollback is correct', function()
         end)
 
         it('output first', function()
+          local expected = api.nvim_win_get_cursor(win)
           command(send_cmd .. ' | resize +2')
-          screen:expect(screen_final)
-          check_buffer_lines(0, 99)
+          expect_resize(screen_final, expected)
         end)
 
         it('resize first', function()
+          local expected = api.nvim_win_get_cursor(win)
           command('resize +2 | ' .. send_cmd)
-          screen:expect(screen_final)
-          check_buffer_lines(0, 99)
+          expected[1] = 101 -- Later output still follows the tail.
+          expect_resize(screen_final, expected)
         end)
       end)
     end)
@@ -1477,13 +1503,8 @@ describe('scrollback is correct', function()
 
       for i, perm in ipairs(perms) do
         it(('permutation %d'):format(i), function()
-          exec_lua(function()
-            for _, cmd in ipairs(perm) do
-              vim.cmd(cmd)
-            end
-          end)
-          screen:expect(screen_final)
-          check_buffer_lines(0, 99)
+          local expected = resize_commands(perm)
+          expect_resize(screen_final, expected)
         end)
       end
     end)
@@ -1513,13 +1534,8 @@ describe('scrollback is correct', function()
 
       for i, perm in ipairs(perms) do
         it(('permutation %d'):format(i), function()
-          exec_lua(function()
-            for _, cmd in ipairs(perm) do
-              vim.cmd(cmd)
-            end
-          end)
-          screen:expect(screen_final)
-          check_buffer_lines(0, 99)
+          local expected = resize_commands(perm)
+          expect_resize(screen_final, expected)
         end)
       end
     end)

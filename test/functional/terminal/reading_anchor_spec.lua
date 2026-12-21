@@ -45,6 +45,15 @@ describe('terminal content reading anchors', function()
     return text:sub(cursor[2] + 1)
   end
 
+  local function expect_saved_position(saved)
+    local text = api.nvim_get_current_line()
+    local col = math.min(saved[2], math.max(0, #text - 1))
+    while col > 0 and text:byte(col + 1) >= 0x80 and text:byte(col + 1) < 0xc0 do
+      col = col - 1
+    end
+    eq({ saved[1], col }, api.nvim_win_get_cursor(0))
+  end
+
   before_each(function()
     n.clear()
     n.command('set laststatus=0 cmdheight=0 noshowmode nostartofline scrollback=10000')
@@ -104,12 +113,12 @@ describe('terminal content reading anchors', function()
     eq({ 101, 4 }, api.nvim_win_get_cursor(0))
   end)
 
-  it('falls back to the old row when the reading content disappears', function()
+  it('maps a replaced reading line between reliable neighboring lines', function()
     lines[100] = 'replacement'
     table.insert(lines, 50, 'inserted')
     replay(lines)
     wait_lines(lines)
-    eq({ 100, 4 }, api.nvim_win_get_cursor(0))
+    eq({ 101, 4 }, api.nvim_win_get_cursor(0))
   end)
 
   it('follows a hidden buffer reading position', function()
@@ -121,8 +130,10 @@ describe('terminal content reading anchors', function()
     eq({ 101, 4 }, api.nvim_win_get_cursor(0))
   end)
 
-  it('keeps each window on its own content', function()
+  it('keeps each window on its own content without a new resize', function()
     n.command('split')
+    replay(lines) -- Finish the split's resize redraw before reading again.
+    wait_lines(lines)
     local first = api.nvim_get_current_win()
     read_at(100)
     n.command('wincmd w')
@@ -136,54 +147,55 @@ describe('terminal content reading anchors', function()
   end)
 
   for _, size in ipairs({ { 35, 10 }, { 50, 6 }, { 65, 14 } }) do
-    it(
-      ('follows a wrapped character across resize to %dx%d and replay'):format(unpack(size)),
-      function()
-        lines[100] = 'a unique paragraph with BEFORE-X-after and a long continuation to wrap'
-        replay(lines)
-        n.poke_eventloop()
-        read_at(100, 31)
-        eq('X', cursor_text():sub(1, 1))
-        screen:try_resize(unpack(size))
-        n.poke_eventloop()
-        eq('X', cursor_text():sub(1, 1))
-        table.insert(lines, 50, 'inserted after resize')
-        replay(lines)
-        n.poke_eventloop()
-        eq('X', cursor_text():sub(1, 1))
-      end
-    )
+    it(('keeps the numeric row across resize to %dx%d and replay'):format(unpack(size)), function()
+      lines[100] = 'a unique paragraph with BEFORE-X-after and a long continuation to wrap'
+      replay(lines)
+      n.poke_eventloop()
+      read_at(100, 31)
+      eq('X', cursor_text():sub(1, 1))
+      local saved = api.nvim_win_get_cursor(0)
+      screen:try_resize(unpack(size))
+      n.poke_eventloop()
+      expect_saved_position(saved)
+      table.insert(lines, 50, 'inserted after resize')
+      replay(lines)
+      n.poke_eventloop()
+      expect_saved_position(saved)
+    end)
   end
 
-  it('follows wide and combining characters when wrapped content is replayed', function()
+  it('keeps the numeric row when wide and combining text reflows', function()
     lines[100] = 'unique prefix ' .. ('界é'):rep(12) .. ' unique suffix'
     replay(lines)
     n.poke_eventloop()
     read_at(100, 14)
     eq('界', cursor_text():sub(1, 3))
+    local saved = api.nvim_win_get_cursor(0)
     screen:try_resize(35, 8)
     n.poke_eventloop()
     table.insert(lines, 50, 'inserted')
     replay(lines)
     n.poke_eventloop()
-    eq('界', cursor_text():sub(1, 3))
+    expect_saved_position(saved)
   end)
 
-  it('keeps content through split creation and closure', function()
+  it('keeps numeric rows through split creation and closure', function()
     lines[100] = 'a unique paragraph with BEFORE-X-after and a long continuation to wrap'
     replay(lines)
     n.poke_eventloop()
     read_at(100, 31)
+    local saved = api.nvim_win_get_cursor(0)
     n.command('vsplit')
     n.poke_eventloop()
-    eq('X', cursor_text():sub(1, 1))
+    expect_saved_position(saved)
+    saved = api.nvim_win_get_cursor(0)
     n.command('close')
     n.poke_eventloop()
-    eq('X', cursor_text():sub(1, 1))
+    expect_saved_position(saved)
     table.insert(lines, 50, 'inserted')
     replay(lines)
     n.poke_eventloop()
-    eq('X', cursor_text():sub(1, 1))
+    expect_saved_position(saved)
   end)
   it('follows unique text even when both immediate neighbors change', function()
     lines[99], lines[101] = 'changed before', 'changed after'
@@ -210,6 +222,7 @@ describe('terminal content reading anchors', function()
     replay(lines)
     n.poke_eventloop()
     read_at(100, 31)
+    local saved = api.nvim_win_get_cursor(0)
     table.insert(lines, 50, 'inserted')
     n.exec_lua(
       function(id, text)
@@ -231,10 +244,10 @@ describe('terminal content reading anchors', function()
         .. '?2026l'
     )
     n.poke_eventloop()
-    eq('X', cursor_text():sub(1, 1))
+    expect_saved_position(saved)
   end)
 
-  it('keeps a bounded anchor inside a very long logical paragraph', function()
+  it('keeps the numeric row inside a very long logical paragraph on resize', function()
     lines[100] = ('abcd'):rep(1500) .. 'UNIQUE-X-end' .. ('wxyz'):rep(1500)
     replay(lines)
     n.poke_eventloop()
@@ -247,12 +260,13 @@ describe('terminal content reading anchors', function()
       end
     end
     eq('X', cursor_text():sub(1, 1))
+    local saved = api.nvim_win_get_cursor(0)
     screen:try_resize(35, 8)
     n.poke_eventloop()
     table.insert(lines, 50, 'inserted')
     replay(lines)
     n.poke_eventloop()
-    eq('X', cursor_text():sub(1, 1))
+    expect_saved_position(saved)
   end)
 
   it('does not trust overwritten active-grid pins during a resize and replay', function()
@@ -277,7 +291,7 @@ describe('terminal content reading anchors', function()
         .. '?2026l'
     )
     n.poke_eventloop()
-    eq({ 199, 4 }, api.nvim_win_get_cursor(0))
+    eq({ 198, 4 }, api.nvim_win_get_cursor(0))
   end)
   local function partial_replay(text)
     n.command('autocmd! nvim.terminal TermRequest')
@@ -348,26 +362,66 @@ describe('terminal content reading anchors', function()
     return output
   end
 
-  it('follows application hard rewrapping, padding and forced partial refreshes', function()
+  for _, case in ipairs({
+    { row = 100, duplicates = { 150 }, ambiguous = false },
+    { row = 150, duplicates = { 50, 100 }, ambiguous = false },
+    { row = 100, duplicates = { 150 }, ambiguous = true },
+  }) do
+    it(
+      ('keeps the numeric row on resize for repeated exact row %d, ambiguous=%s'):format(
+        case.row,
+        tostring(case.ambiguous)
+      ),
+      function()
+        local code_line = '         def kt(*keys,delay=15):'
+        lines[case.row] = code_line
+        for _, duplicate in ipairs(case.duplicates) do
+          lines[duplicate] = code_line
+          if case.ambiguous then
+            lines[duplicate - 1], lines[duplicate + 1] = lines[case.row - 1], lines[case.row + 1]
+          end
+        end
+        replay(lines)
+        wait_lines(lines)
+        read_at(case.row, 11)
+        screen:try_resize(35, 8)
+        n.poke_eventloop()
+        local old = api.nvim_win_get_cursor(0)
+        table.insert(lines, 20, 'inserted before reader')
+        local text = { unpack(lines) }
+        text[case.row + 1] = code_line:sub(2)
+        for _, duplicate in ipairs(case.duplicates) do
+          text[duplicate + 1] = code_line:sub(2)
+        end
+        -- The repeated cursor lines keep their exact indentation; neighbors
+        -- change padding/wrapping, as in pi's real code-block redraws.
+        local output = application_wrap(text, 35)
+        partial_replay(output)
+        finish_replay(output)
+        eq(old, api.nvim_win_get_cursor(0))
+      end
+    )
+  end
+
+  it('keeps the numeric row through application hard rewrapping and partial refreshes', function()
     lines[100] = code
     replay(lines)
     n.poke_eventloop()
     read_at(100, 8)
-    local needle = cursor_text():sub(1, 16)
+    local saved = api.nvim_win_get_cursor(0)
     screen:try_resize(35, 8)
     n.poke_eventloop()
     table.insert(lines, 50, 'inserted')
     local output = application_wrap(lines, 35)
     partial_replay(output)
     finish_replay(output)
-    eq(needle, cursor_text():sub(1, 16))
-    eq(9, api.nvim_win_get_cursor(0)[2])
+    expect_saved_position(saved)
+    saved = api.nvim_win_get_cursor(0)
     screen:try_resize(50, 10)
     n.poke_eventloop()
     replay(lines)
     n.poke_eventloop()
-    eq(needle, cursor_text():sub(1, 16))
-    eq(8, api.nvim_win_get_cursor(0)[2])
+    expect_saved_position(saved)
   end)
 
   it('does not guess between duplicate application-rewrapped content', function()

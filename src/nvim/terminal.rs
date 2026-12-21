@@ -112,7 +112,7 @@ use crate::strings::format_to_buf;
 use crate::ui::{
     ui_busy_start, ui_busy_stop, ui_cursor_shape, ui_flush, ui_mode_info_set, vim_beep,
 };
-use crate::window::{Winopt, may_trigger_win_scrolled_resized, win_valid};
+use crate::window::{WinInfoInfo, Winopt, may_trigger_win_scrolled_resized, win_valid};
 
 const REFRESH_DELAY: u64 = 10;
 const TEXTBUF_SIZE: usize = 0x1fff;
@@ -301,6 +301,7 @@ pub struct Terminal {
     sync_flush_pending: bool,
     sync_scrollback_redraw: bool,
     reading_views: Option<view::ReadingViews>,
+    resize_generation: u64,
     color_set: [bool; 16],
     termrequest_buffer: Vec<u8>,
     termrequest_active: bool,
@@ -714,6 +715,7 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         sync_flush_pending: false,
         sync_scrollback_redraw: false,
         reading_views: None,
+        resize_generation: 0,
         color_set: [false; 16],
         termrequest_buffer: Vec::new(),
         termrequest_active: false,
@@ -956,6 +958,30 @@ pub fn terminal_set_state(term_id: TermId, suspended: bool) {
     });
 }
 
+/// Snapshot the numeric reader row before window geometry changes. This is
+/// per-window: a smaller split can resize without changing the shared VT size.
+pub(crate) fn terminal_record_window_resize(term_id: TermId, win: &WinInfoInfo) {
+    if with_term(term_id, |term| term.closed)
+        || (win == curwin() && (is_focused(term_id) || edit_state().visual_global.active.get()))
+    {
+        return;
+    }
+    let Some(win) = handle_get_window_opt(win.handle) else {
+        return;
+    };
+    let buf = win.buf();
+    let (reading, generation) = with_term_mut(term_id, |term| {
+        term.resize_generation = term.resize_generation.wrapping_add(1);
+        (term.reading_views.take(), term.resize_generation)
+    });
+    let mut reading = reading.unwrap_or_else(|| view::ReadingViews::capture(term_id, &buf, false));
+    reading.resized_window(term_id, &buf, win, generation);
+    with_term_mut(term_id, |term| {
+        term.reading_views = Some(reading);
+        invalidate_terminal(term_id, term, -1, -1);
+    });
+}
+
 pub fn terminal_check_size(term_id: TermId) {
     if with_term(term_id, |t| t.closed) {
         return;
@@ -1104,8 +1130,14 @@ pub fn terminal_enter() -> bool {
 
     set_terminal_winopts(&mut s);
 
-    with_term_mut(s.term, |t| t.pending.cursor = true);
-    adjust_topline_cursor(s.term, buf.borrow(), 0);
+    let entering_window = curwin();
+    with_term_mut(s.term, |term| {
+        if let Some(reading) = &mut term.reading_views {
+            reading.forget_window(&entering_window);
+        }
+        term.pending.cursor = true;
+    });
+    adjust_topline_cursor(s.term, buf.borrow(), 0, None);
     showmode();
     ui_cursor_shape();
 
@@ -2528,6 +2560,7 @@ fn refresh_terminal(term_id: TermId) {
         return;
     };
     let ml_before = buf.b_ml.ml_line_count.get();
+    let history_before = with_term(term_id, |term| term.scrollback_rows);
 
     let mut anchors = Vec::new();
     let resized = refresh_size(term_id, &buf, &mut anchors);
@@ -2543,20 +2576,46 @@ fn refresh_terminal(term_id: TermId) {
         )
     });
     let dropped = count_dropped_rows(term_id);
-    if in_altscreen || (!held && !sync_redraw && !resized && dropped > 0) {
+    let window_resized = reading
+        .as_ref()
+        .is_some_and(view::ReadingViews::pending_resize);
+    if in_altscreen {
+        if let Some(reading) = &mut reading {
+            reading.retain_resized();
+        }
+    } else if !held && !sync_redraw && !resized && !window_resized && dropped > 0 {
         // An ordinary ED 3 must retain its existing deletion semantics.
         reading = None;
     }
-    let protect = !in_altscreen && (resized || held || sync_redraw);
     if !in_altscreen {
-        if resized && let Some(reading) = &mut reading {
-            reading.capture_new(term_id, &buf);
+        if (resized || ((sync_redraw || held) && dropped > 0))
+            && let Some(reading) = &mut reading
+        {
+            reading.capture_new(term_id, &buf, resized);
         } else if reading.is_none() && (resized || ((sync_redraw || held) && dropped > 0)) {
             reading = Some(view::ReadingViews::capture(term_id, &buf, resized));
         }
     }
 
+    if let Some(reading) = &mut reading {
+        if !with_term(term_id, |term| term.pending.resize) {
+            reading.resize_applied();
+        }
+        reading.save_resize_topline();
+    }
     refresh_scrollback(term_id, &buf, resized, &mut reading);
+    let history_after = with_term(term_id, |term| term.scrollback_rows);
+    let history_changed = !resized && (dropped > 0 || history_after != history_before);
+    if let Some(reading) = &mut reading {
+        if !held && !sync_redraw && !resized && dropped == 0 && history_changed {
+            reading.release_for_plain_output();
+        }
+        reading.resize_redraw(history_changed, false);
+    }
+    let protect = reading
+        .as_ref()
+        .is_some_and(view::ReadingViews::pending_resize)
+        || (!in_altscreen && (resized || held || sync_redraw));
     refresh_screen(term_id, &buf);
 
     // OSC/TermRequest callbacks may force a buffer refresh while mode 2026
@@ -2570,12 +2629,46 @@ fn refresh_terminal(term_id: TermId) {
         reading = reading.map(|views| views.resolve(term_id, &buf, &anchors, !sync_redraw));
     }
     let ml_added = buf.b_ml.ml_line_count.get() - ml_before;
-    adjust_topline_cursor(term_id, &buf, ml_added);
+    adjust_topline_cursor(term_id, &buf, ml_added, reading.as_ref());
     if protect && let Some(reading) = &mut reading {
         reading.restore(&buf);
     }
-    if resized || held || (!sync_redraw && dropped == 0) {
-        with_term_mut(term_id, |term| term.reading_views = reading);
+    let was_resizing = reading
+        .as_ref()
+        .is_some_and(view::ReadingViews::pending_resize);
+    if let Some(reading) = &mut reading {
+        // ED3 and even a completed empty mode-2026 frame may precede the
+        // actual history replay. Keep the original row through those frames;
+        // completion requires rebuilt history, not merely a preceding 2026l.
+        reading.resize_redraw(
+            false,
+            !held && history_after > 0 && (sync_redraw || history_changed),
+        );
+    }
+    let pending_resize = reading
+        .as_ref()
+        .is_some_and(view::ReadingViews::pending_resize);
+    if was_resizing && !pending_resize {
+        // Do not leave numeric-reader policy active for later independent
+        // output or ED3. They must take the ordinary terminal paths again.
+        reading = None;
+    }
+    if pending_resize || held || (!sync_redraw && (resized || dropped == 0)) {
+        with_term_mut(term_id, |term| {
+            if term
+                .reading_views
+                .as_ref()
+                .and_then(view::ReadingViews::resize_generation)
+                .is_none_or(|generation| {
+                    reading
+                        .as_ref()
+                        .and_then(view::ReadingViews::resize_generation)
+                        .is_some_and(|saved| saved >= generation)
+                })
+            {
+                term.reading_views = reading;
+            }
+        });
     }
 
     if resized {
@@ -2665,8 +2758,18 @@ pub(crate) fn refresh_timer_cb() {
 }
 
 fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAnchor>) -> bool {
+    let focused = is_focused(term_id);
     let target = with_term_mut(term_id, |term| {
-        if !term.pending.resize || term.closed {
+        let reading_resize = !focused
+            && term.synchronized_output
+            && term
+                .reading_views
+                .as_ref()
+                .is_some_and(view::ReadingViews::pending_resize);
+        if !term.pending.resize || term.closed || reading_resize {
+            // Native reflow ends Ghostty's render hold. Let the old held frame
+            // finish before applying a newer resize, so that frame cannot
+            // consume the new generation's numeric reader snapshot.
             return None;
         }
         term.pending.resize = false;
@@ -2942,7 +3045,12 @@ fn refresh_screen(term_id: TermId, buf: &FileBuf) {
     changed_lines(buf, change_start, 0, change_end, added, true);
 }
 
-fn adjust_topline_cursor(term_id: TermId, buf: &FileBuf, added: i32) {
+fn adjust_topline_cursor(
+    term_id: TermId,
+    buf: &FileBuf,
+    added: i32,
+    reading: Option<&view::ReadingViews>,
+) {
     let ml_end = buf.b_ml.ml_line_count.get();
 
     for tp in for_all_tabpages_ptr() {
@@ -2953,6 +3061,11 @@ fn adjust_topline_cursor(term_id: TermId, buf: &FileBuf, added: i32) {
                     continue;
                 }
 
+                // A temporary clamp during ED3 must not turn a Normal reader
+                // into an output follower while the resize history is replayed.
+                if reading.is_some_and(|reading| reading.resizing_window(&wp)) {
+                    continue;
+                }
                 let following = ml_end == wp.w_cursor.get().lnum + added;
                 if following {
                     wp.w_cursor.set_lnum(ml_end);

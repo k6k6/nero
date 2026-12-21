@@ -9,7 +9,7 @@ use crate::globals::{WinPtr, curwin, for_all_tabpages_ptr, for_all_windows_in_ta
 use crate::mark::mark_mb_adjustpos;
 use crate::memline::with_ml_buf_line;
 use crate::mouse::vcol2col;
-use crate::r#move::set_topline;
+use crate::r#move::{scroll_cursor_bot, set_topline, update_topline};
 use crate::normal::edit_state;
 use crate::os::ghostty_vt::abi;
 
@@ -213,12 +213,125 @@ impl ReadingTarget {
     }
 }
 
+/// Independent neighbors bracket the original logical line without including
+/// its text. This remains useful when that line is replaced or deleted. Each
+/// anchor is bounded just like the ordinary content anchors; no history copy.
+struct ReadingRange {
+    before: ContentAnchor,
+    after: ContentAnchor,
+    offset: usize,
+}
+
+fn logical_range(term: TermId, buf: &FileBuf, row: i32) -> (i32, i32) {
+    let mut first = row;
+    let mut last = row;
+    while first > 1 && wrap(term, first - 1) {
+        first -= 1;
+    }
+    while last < buf.b_ml.ml_line_count.get() && wrap(term, last) {
+        last += 1;
+    }
+    (first, last)
+}
+
+impl ReadingRange {
+    fn capture(term: TermId, buf: &FileBuf, cursor: CursorPos) -> Option<Self> {
+        let (first, last) = logical_range(term, buf, cursor.lnum);
+        if first <= 1 || last >= buf.b_ml.ml_line_count.get() {
+            return None;
+        }
+        let neighbor = |lnum| {
+            capture_content(
+                term,
+                buf,
+                CursorPos {
+                    lnum,
+                    col: 0,
+                    coladd: 0,
+                },
+                false,
+            )
+        };
+        let mut offset = cursor.col.max(0) as usize;
+        for row in first..cursor.lnum {
+            with_ml_buf_line(buf, row, |line| offset = offset.saturating_add(line.len()));
+        }
+        Some(Self {
+            before: neighbor(first - 1)?,
+            after: neighbor(last + 1)?,
+            offset,
+        })
+    }
+
+    fn resolve(
+        &self,
+        term: TermId,
+        buf: &FileBuf,
+        before: Found,
+        after: Found,
+    ) -> Option<CursorPos> {
+        // Both neighbors must be unique across ALL history, and remain in
+        // order. A short local match or a single surviving neighbor is not
+        // evidence of a replacement interval.
+        let first = logical_range(term, buf, before.unique()?.lnum).1 + 1;
+        let next = logical_range(term, buf, after.unique()?.lnum).0;
+        if first > next {
+            return None;
+        }
+        let last = if first == next {
+            // Deleted line: land on the following logical line, as an ordinary
+            // buffer deletion does, retaining the original logical byte column.
+            logical_range(term, buf, next).1
+        } else {
+            let last = logical_range(term, buf, first).1;
+            // Several new logical lines leave multiple plausible targets. Do
+            // not interpolate their row numbers or choose a nearest match.
+            if last + 1 != next {
+                return None;
+            }
+            last
+        };
+        let mut offset = self.offset;
+        let mut row = first;
+        while row < last {
+            let size = with_ml_buf_line(buf, row, |line| line.len());
+            if offset < size {
+                break;
+            }
+            offset -= size;
+            row += 1;
+        }
+        Some(CursorPos {
+            lnum: row,
+            col: offset.min(i32::MAX as usize) as i32,
+            coladd: 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizePhase {
+    AwaitingResize,
+    AwaitingRedraw,
+    Replaying,
+    Restored,
+}
+
+struct ResizeReading {
+    original: CursorPos,
+    phase: ResizePhase,
+    generation: u64,
+    topline: i32,
+}
+
 struct ReadingPosition {
     target: ReadingTarget,
     cursor: CursorPos,
     after_delete: CursorPos,
     content: Option<(ContentAnchor, ContentAnchor)>,
+    range: Option<ReadingRange>,
     grid_top: Option<i32>,
+    resize: Option<ResizeReading>,
 }
 
 pub(super) struct ReadingViews {
@@ -280,10 +393,12 @@ impl ReadingViews {
                     (1..last).contains(&cursor.lnum).then(|| ReadingPosition {
                         content: capture_content(term, buf, cursor, false)
                             .zip(capture_content(term, buf, cursor, true)),
+                        range: ReadingRange::capture(term, buf, cursor),
                         target,
                         cursor,
                         after_delete: cursor,
                         grid_top: None,
+                        resize: None,
                     })
                 })
                 .collect(),
@@ -291,13 +406,153 @@ impl ReadingViews {
         }
     }
 
+    pub(super) fn resized_window(
+        &mut self,
+        term: TermId,
+        buf: &FileBuf,
+        win: WinPtr,
+        generation: u64,
+    ) {
+        self.unmoved(term, buf);
+        let original = self.positions.iter().find_map(|position| {
+            if matches!(&position.target, ReadingTarget::Window { win: saved, .. } if *saved == win)
+            {
+                position
+                    .resize
+                    .as_ref()
+                    .filter(|resize| resize.phase != ResizePhase::Restored)
+                    .map(|resize| resize.original)
+            } else {
+                None
+            }
+        });
+        self.positions.retain(|position| {
+            !matches!(&position.target,
+                ReadingTarget::Window { win: saved, .. } | ReadingTarget::Topline(saved)
+                if *saved == win)
+        });
+        let cursor = win.w_cursor.get();
+        let topline = win.w_topline.get();
+        self.positions.push(ReadingPosition {
+            target: ReadingTarget::Window {
+                skipcol: win.w_skipcol.get(),
+                leftcol: win.w_leftcol.get(),
+                curswant: win.w_curswant.get(),
+                set_curswant: win.w_set_curswant.get(),
+                win,
+            },
+            cursor,
+            after_delete: cursor,
+            content: None,
+            range: None,
+            grid_top: None,
+            resize: Some(ResizeReading {
+                original: original.unwrap_or(cursor),
+                phase: ResizePhase::AwaitingResize,
+                generation,
+                topline,
+            }),
+        });
+    }
+
+    pub(super) fn pending_resize(&self) -> bool {
+        self.positions.iter().any(|position| {
+            position
+                .resize
+                .as_ref()
+                .is_some_and(|resize| resize.phase != ResizePhase::Restored)
+        })
+    }
+
+    pub(super) fn resize_applied(&mut self) {
+        for position in &mut self.positions {
+            if let Some(resize) = &mut position.resize
+                && resize.phase == ResizePhase::AwaitingResize
+            {
+                resize.phase = ResizePhase::AwaitingRedraw;
+            }
+        }
+    }
+
+    /// Keep the numeric viewport selected by normal window geometry rules,
+    /// not a content anchor. An intermediate ED3 must not replace it by row 1.
+    pub(super) fn save_resize_topline(&mut self) {
+        for position in &mut self.positions {
+            if let Some(resize) = &mut position.resize
+                && resize.phase == ResizePhase::AwaitingRedraw
+                && let ReadingTarget::Window { win, .. } = &position.target
+            {
+                resize.topline = win.w_topline.get();
+            }
+        }
+    }
+
+    /// A mode-2026 frame may only redraw the input area before the actual
+    /// resize response. Do not consume numeric rows until history is replayed.
+    pub(super) fn resize_redraw(&mut self, changed: bool, finished: bool) {
+        for position in &mut self.positions {
+            if let Some(resize) = &mut position.resize {
+                if changed && resize.phase != ResizePhase::AwaitingResize {
+                    resize.phase = ResizePhase::Replaying;
+                }
+                if finished && resize.phase == ResizePhase::Replaying {
+                    resize.phase = ResizePhase::Restored;
+                }
+            }
+        }
+    }
+
+    /// Plain output after pure reflow is independent of a history redraw.
+    /// Relinquish its waiting resize policy before ordinary tail following;
+    /// positions already inside an ED3 replay still retain their original row.
+    pub(super) fn release_for_plain_output(&mut self) {
+        self.positions.retain(|position| {
+            position
+                .resize
+                .as_ref()
+                .is_none_or(|resize| resize.phase != ResizePhase::AwaitingRedraw)
+        });
+    }
+
+    pub(super) fn resizing_window(&self, win: &WinPtr) -> bool {
+        self.positions.iter().any(|position| {
+            position.resize.is_some()
+                && matches!(&position.target, ReadingTarget::Window { win: reader, .. } if reader.handle == win.handle)
+        })
+    }
+
+    pub(super) fn resize_generation(&self) -> Option<u64> {
+        self.positions
+            .iter()
+            .filter_map(|position| position.resize.as_ref().map(|resize| resize.generation))
+            .max()
+    }
+
+    pub(super) fn forget_window(&mut self, window: &WinPtr) {
+        self.positions.retain(|position| {
+            !matches!(&position.target,
+                ReadingTarget::Window { win, .. } | ReadingTarget::Topline(win)
+                if win == window)
+        });
+    }
+
+    pub(super) fn retain_resized(&mut self) {
+        self.positions.retain(|position| position.resize.is_some());
+    }
+
     /// A window can become a reader after leaving Terminal mode or opening a
     /// split. Retain existing replay snapshots, but do not let those snapshots
     /// prevent newly eligible windows from using their grid anchors on resize.
-    pub(super) fn capture_new(&mut self, term: TermId, buf: &FileBuf) {
+    pub(super) fn capture_new(&mut self, term: TermId, buf: &FileBuf, reflow: bool) {
         self.unmoved(term, buf);
-        let current = Self::capture(term, buf, true);
+        let current = Self::capture(term, buf, reflow);
         for position in current.positions {
+            if matches!(&position.target, ReadingTarget::Topline(win)
+                if self.positions.iter().any(|saved| saved.resize.is_some()
+                    && matches!(&saved.target, ReadingTarget::Window { win: reader, .. } if reader == win)))
+            {
+                continue;
+            }
             if !self
                 .positions
                 .iter()
@@ -306,7 +561,7 @@ impl ReadingViews {
                 self.positions.push(position);
             }
         }
-        self.reflow = true;
+        self.reflow |= reflow;
     }
 
     /// Mirror actual head deletions, including those caused by reflow, before
@@ -391,6 +646,11 @@ impl ReadingViews {
         let mut pending = Vec::new();
         for (i, position) in self.positions.iter_mut().enumerate() {
             position.grid_top = None;
+            if position.resize.is_some() {
+                // A resized window keeps its numeric row through the replay,
+                // including forced partial refreshes, never its old text pin.
+                continue;
+            }
             if trust_grid
                 && let ReadingTarget::Window { win, .. } = &position.target
                 && let Some(grid) = grids.iter().find(|g| g.win == win.handle)
@@ -439,7 +699,20 @@ impl ReadingViews {
                         anchors.len() - 1
                     });
             }
-            pending.push((i, keys));
+            let range_keys = position.range.as_ref().map(|range| {
+                let mut keys = [0; 2];
+                for (key, content) in keys.iter_mut().zip([&range.before, &range.after]) {
+                    *key = anchors
+                        .iter()
+                        .position(|a| a == content)
+                        .unwrap_or_else(|| {
+                            anchors.push(content.clone());
+                            anchors.len() - 1
+                        });
+                }
+                keys
+            });
+            pending.push((i, keys, range_keys));
         }
         if pending.is_empty() {
             return self;
@@ -451,7 +724,7 @@ impl ReadingViews {
         let last = buf.b_ml.ml_line_count.get();
         let mut ranges: Vec<_> = pending
             .iter()
-            .map(|&(i, _)| {
+            .map(|&(i, _, _)| {
                 let row = self.positions[i].cursor.lnum.min(last);
                 ((row - 16).max(1), (row + 16).min(last))
             })
@@ -479,7 +752,7 @@ impl ReadingViews {
                 }
             }
         }
-        pending.retain(|&(i, keys)| {
+        pending.retain(|&(i, keys, _)| {
             !keys
                 .into_iter()
                 .flat_map(|key| [local[key].first, local[key].second])
@@ -509,13 +782,22 @@ impl ReadingViews {
                         .map_or_else(Found::default, |index| reflow_found[index])
                 })
                 .collect();
-            for (i, [core, context]) in pending {
-                // A resize-aware match is only considered when the strict
-                // content vanished. It must not bypass an ambiguous match.
+            for (i, [core, context], range_keys) in pending {
                 let cursor = found[core]
                     .unique()
                     .or_else(|| found[core].second.and_then(|_| found[context].unique()))
                     .or_else(|| {
+                        // Repeated exact lines may have a unique context once
+                        // application layout is removed. Require that context
+                        // AND the unchanged exact line, not a looser short match.
+                        found[core].second?;
+                        let cursor = reflow_found[context].unique()?;
+                        (capture_content(term, buf, cursor, false).as_ref() == Some(&anchors[core]))
+                            .then_some(cursor)
+                    })
+                    .or_else(|| {
+                        // A looser short match still cannot override an
+                        // ambiguous exact match without that unique context.
                         if found[core].first.is_some() {
                             return None;
                         }
@@ -524,12 +806,22 @@ impl ReadingViews {
                                 .second
                                 .and_then(|_| reflow_found[context].unique())
                         })
+                    })
+                    .or_else(|| {
+                        let [before, after] = range_keys?;
+                        self.positions[i].range.as_ref()?.resolve(
+                            term,
+                            buf,
+                            found[before],
+                            found[after],
+                        )
                     });
                 if let Some(mut cursor) = cursor {
                     cursor.coladd = self.positions[i].cursor.coladd;
                     self.positions[i].cursor = cursor;
                 }
-                // Missing or ambiguous text deliberately keeps the old row.
+                // Without a unique content match or a proven single-line
+                // replacement/deletion interval, deliberately keep the old row.
             }
         }
         self
@@ -537,7 +829,10 @@ impl ReadingViews {
 
     pub(super) fn restore(&mut self, buf: &FileBuf) {
         for position in &mut self.positions {
-            let mut cursor = position.cursor;
+            let mut cursor = position
+                .resize
+                .as_ref()
+                .map_or(position.cursor, |resize| resize.original);
             check_pos(buf, &mut cursor);
             mark_mb_adjustpos(buf, &mut cursor);
             position.after_delete = cursor;
@@ -557,6 +852,15 @@ impl ReadingViews {
                         .set(*set_curswant || position.grid_top.is_some());
                     check_cursor_col(win);
                     position.after_delete = win.w_cursor.get();
+                    if let Some(resize) = &position.resize {
+                        if resize.phase == ResizePhase::Replaying {
+                            set_topline(win, resize.topline.min(buf.b_ml.ml_line_count.get()));
+                        }
+                        update_topline(win);
+                        if resize.original.lnum > buf.b_ml.ml_line_count.get() {
+                            scroll_cursor_bot(win, 0, true);
+                        }
+                    }
                 }
                 ReadingTarget::Topline(win) => {
                     set_topline(win, cursor.lnum);

@@ -90,6 +90,13 @@ describe(':terminal window', function()
     ]])
 
     feed([[<C-\><C-N><C-W>o]])
+    retry(nil, nil, function()
+      eq('interact $ ' .. ('A'):rep(30), api.nvim_buf_get_lines(0, 0, 1, true)[1])
+      eq({ 2, 0 }, api.nvim_win_get_cursor(0))
+    end)
+    -- Closing the split preserves row 2; move to the input explicitly before
+    -- continuing the horizontal-scroll checks.
+    feed('gg41|')
     screen:expect([[
       interact $ AAAAAAAAAAAAAAAAAAAAAAAAAAAAA^A         |
                                                         |*6
@@ -105,7 +112,7 @@ describe(':terminal window', function()
     ]])
   end)
 
-  it('keeps the view on the same lines when its width changes', function()
+  it('keeps the numeric cursor row when its width changes', function()
     Screen.new(40, 8)
     local buf = api.nvim_create_buf(true, true)
     local chan = api.nvim_open_term(buf, {})
@@ -137,12 +144,15 @@ describe(':terminal window', function()
     local top = fn.search('^L10', 'n')
     fn.winrestview({ topline = top, lnum = top + 2 })
     eq({ 'L10', 'L12' }, view_ids())
+    local cursor = api.nvim_win_get_cursor(term_win)
     command('vnew')
     wait_last_line_wrapped(true)
-    eq({ 'L10', 'L12' }, view_ids())
+    eq(cursor, api.nvim_win_get_cursor(term_win))
+    eq({ 'L08', 'L09' }, view_ids())
     command('close')
     wait_last_line_wrapped(false)
-    eq({ 'L10', 'L12' }, view_ids())
+    eq(cursor, api.nvim_win_get_cursor(term_win))
+    eq({ 'L09', 'L12' }, view_ids())
   end)
 end)
 
