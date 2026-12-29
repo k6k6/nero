@@ -286,6 +286,8 @@ pub struct Terminal {
     cell_height_px: u32,
     /// Held buttons, with bit N set for `abi::MOUSE_BUTTON_*` N.
     mouse_buttons: u32,
+    /// Opt in only after OSC 22; ordinary terminals leave the host pointer alone.
+    mouse_shape_requested: bool,
     /// First active row and cursor row at the previous refresh.
     scrollback_anchors: [ScrollbackAnchor; 2],
     /// Ghostty history rows mirrored in the nvim buffer.
@@ -563,6 +565,7 @@ fn termrequest_append(term: &mut Terminal, data: &[u8]) {
 }
 
 fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
+    let mut mouse_shape_request = None;
     let finished_terminator = with_term_mut(term_id, |term| {
         if (stop.reached & abi::TERMREQUEST_END) != 0 && term.termrequest_active {
             // The byte that ended the string isn't part of it.
@@ -570,10 +573,14 @@ fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
             termrequest_append(term, &data[..payload_len]);
             let had_listener = term.termrequest_active && has_event(EVENT_TERMREQUEST);
             term.termrequest_active = false;
-            if stop.end != abi::STRING_END_CANCELLED
-                && stop.end != abi::STRING_END_ABORTED
-                && had_listener
-            {
+            let finished =
+                stop.end != abi::STRING_END_CANCELLED && stop.end != abi::STRING_END_ABORTED;
+            if finished && let Some(value) = term.termrequest_buffer.strip_prefix(b"\x1b]22;") {
+                // ST's ESC may precede this boundary in a separate write.
+                let value = value.strip_suffix(b"\x1b").unwrap_or(value);
+                mouse_shape_request = Some(matches!(value, b"" | b"text" | b"xterm"));
+            }
+            if finished && had_listener {
                 return Some(if stop.end == abi::STRING_END_BEL {
                     TermRequestTerminator::Bel
                 } else {
@@ -583,6 +590,16 @@ fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
         }
         None
     });
+
+    if let Some(text_or_reset) = mouse_shape_request {
+        let shape = with_ghostty(term_id, GhosttyTerminal::mouse_shape).expect("mouse_shape");
+        // Ghostty ignores invalid names. Its initial shape is text, so an
+        // invalid first request must not opt in. Only text, its xterm alias,
+        // and an empty reset can validly select that unchanged initial shape.
+        if shape != "text" || text_or_reset {
+            with_term_mut(term_id, |term| term.mouse_shape_requested = true);
+        }
+    }
 
     if let Some(terminator) = finished_terminator {
         schedule_termrequest(term_id, terminator);
@@ -759,6 +776,7 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         cell_width_px,
         cell_height_px,
         mouse_buttons: 0,
+        mouse_shape_requested: false,
         scrollback_anchors: [
             ScrollbackAnchor {
                 ref_: anchor0,
@@ -3679,6 +3697,19 @@ fn row_to_linenr(scrollback_rows: usize, row: i32) -> i32 {
     } else {
         i32::MAX
     }
+}
+
+/// Pointer override for the focused, live Terminal-mode buffer, if requested.
+/// Called at UI flush so mode/window/buffer changes cannot leave a stale shape.
+pub(crate) fn terminal_mouse_shape() -> Option<&'static str> {
+    if (edit_state().state_global.get() & MODE_TERMINAL) == 0 {
+        return None;
+    }
+    let term_id = curbuf().terminal.get();
+    if term_id.is_null() || !with_term(term_id, |term| term.mouse_shape_requested && !term.closed) {
+        return None;
+    }
+    Some(with_ghostty(term_id, GhosttyTerminal::mouse_shape).expect("mouse_shape"))
 }
 
 #[inline]

@@ -112,6 +112,22 @@ Mouse input has the following behavior:
 - If the mouse wheel is used while the mouse is positioned in another window,
   the terminal won't lose focus and the hovered window will be scrolled.
 
+OSC 22: mouse pointer shape                                   *terminal-osc22*
+
+A program can request a mouse pointer shape with OSC 22, for example: >bash
+    printf '\033]22;pointer\007'
+<
+The requested shape is forwarded to attached TTY UIs while the buffer is in
+Terminal-mode. W3C cursor names (such as "pointer", "text", "crosshair", and
+"wait") and libghostty's xterm aliases are accepted. An empty request resets
+the shape to "text"; invalid names are ignored. The host terminal must support
+OSC 22 to display the shape.
+
+Leaving Terminal-mode, switching away from the buffer, or closing the terminal
+restores the host's default shape. Re-entering Terminal-mode restores the
+program's last requested shape. Terminals that never request OSC 22 do not
+change the host pointer. This does not affect the text cursor or 'guicursor'.
+
 ==============================================================================
 Configuration                                                  *terminal-config*
 

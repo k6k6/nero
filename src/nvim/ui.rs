@@ -837,7 +837,13 @@ pub fn ui_flush() {
         }
         ui_state(|st| st.pending_has_mouse.set(Some(has_mouse)));
     }
-    ui_call_flush();
+
+    let mouse_shape = if cursor_obscured {
+        None
+    } else {
+        crate::terminal::terminal_mouse_shape()
+    };
+    ui_call_flush_with_mouse_shape(mouse_shape);
 
     if opt_vars().p_wd.get() != 0 && (opt_vars().rdb_flags.get() & K_OPT_RDB_FLAG_FLUSH) != 0 {
         os_sleep(opt_vars().p_wd.get().unsigned_abs());
@@ -1259,6 +1265,17 @@ pub fn ui_call_visual_bell() {
 
 pub fn ui_call_flush() {
     ui_call_loop!(true, c"flush", |ui| remote_ui_flush(ui));
+}
+
+fn ui_call_flush_with_mouse_shape(mouse_shape: Option<&'static str>) {
+    ui_call_loop!(true, c"flush", |ui| {
+        if ui.stdout_tty && ui.terminal_mouse_shape != mouse_shape {
+            let sequence = format!("\x1b]22;{}\x1b\\", mouse_shape.unwrap_or(""));
+            remote_ui_ui_send(ui, NvimString::from_bytes(sequence.as_bytes()));
+            ui.terminal_mouse_shape = mouse_shape;
+        }
+        remote_ui_flush(ui);
+    });
 }
 
 pub fn ui_call_suspend() {

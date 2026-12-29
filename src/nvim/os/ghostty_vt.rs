@@ -74,6 +74,7 @@ pub mod abi {
     pub const TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT: u32 = 26;
     pub const TERMINAL_DATA_KITTY_GRAPHICS: u32 = 30;
     pub const TERMINAL_DATA_MODE: u32 = 37;
+    pub const TERMINAL_DATA_MOUSE_SHAPE: u32 = 41;
     pub const TERMINAL_DATA_MEMORY_USAGE: u32 = 42;
 
     // GhosttyTerminalScreen
@@ -1836,6 +1837,53 @@ impl GhosttyTerminal {
         unsafe { self.get(abi::TERMINAL_DATA_MOUSE_TRACKING) }
     }
 
+    /// The application's OSC 22 shape, normalized to its W3C cursor name.
+    pub fn mouse_shape(&self) -> Result<&'static str, Error> {
+        // GhosttyMouseShape values, in <ghostty/vt/mouse.h> order.
+        const NAMES: [&str; 34] = [
+            "default",
+            "context-menu",
+            "help",
+            "pointer",
+            "progress",
+            "wait",
+            "cell",
+            "crosshair",
+            "text",
+            "vertical-text",
+            "alias",
+            "copy",
+            "move",
+            "no-drop",
+            "not-allowed",
+            "grab",
+            "grabbing",
+            "all-scroll",
+            "col-resize",
+            "row-resize",
+            "n-resize",
+            "e-resize",
+            "s-resize",
+            "w-resize",
+            "ne-resize",
+            "nw-resize",
+            "se-resize",
+            "sw-resize",
+            "ew-resize",
+            "ns-resize",
+            "nesw-resize",
+            "nwse-resize",
+            "zoom-in",
+            "zoom-out",
+        ];
+        // SAFETY: the query writes one GhosttyMouseShape (C enum) into a u32.
+        let shape: u32 = unsafe { self.get(abi::TERMINAL_DATA_MOUSE_SHAPE)? };
+        NAMES
+            .get(shape as usize)
+            .copied()
+            .ok_or(Error(abi::RESULT_INVALID_VALUE))
+    }
+
     pub fn scrollback_rows(&self) -> Result<usize, Error> {
         unsafe { self.get(abi::TERMINAL_DATA_SCROLLBACK_ROWS) }
     }
@@ -2933,6 +2981,61 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         assert_eq!(size_of::<RawSelection>(), 40);
         assert_eq!(Rgb::from_rgb_i32(0x123456).to_rgb_i32(), 0x123456);
+    }
+
+    #[test]
+    fn osc22_mouse_shapes_match_the_native_enum() {
+        let mut terminal = GhosttyTerminal::new(12, 4).unwrap();
+        assert_eq!(terminal.mouse_shape().unwrap(), "text");
+        for name in [
+            "default",
+            "context-menu",
+            "help",
+            "pointer",
+            "progress",
+            "wait",
+            "cell",
+            "crosshair",
+            "text",
+            "vertical-text",
+            "alias",
+            "copy",
+            "move",
+            "no-drop",
+            "not-allowed",
+            "grab",
+            "grabbing",
+            "all-scroll",
+            "col-resize",
+            "row-resize",
+            "n-resize",
+            "e-resize",
+            "s-resize",
+            "w-resize",
+            "ne-resize",
+            "nw-resize",
+            "se-resize",
+            "sw-resize",
+            "ew-resize",
+            "ns-resize",
+            "nesw-resize",
+            "nwse-resize",
+            "zoom-in",
+            "zoom-out",
+        ] {
+            terminal.write(format!("\x1b]22;{name}\x07").as_bytes());
+            assert_eq!(terminal.mouse_shape().unwrap(), name);
+        }
+        terminal.write(b"\x1b]22;invalid-name\x07");
+        assert_eq!(terminal.mouse_shape().unwrap(), "zoom-out");
+        terminal.write(b"\x1b]22;hand\x1b\\");
+        assert_eq!(terminal.mouse_shape().unwrap(), "pointer");
+        terminal.write(b"\x1b]22;\x1b\\");
+        assert_eq!(terminal.mouse_shape().unwrap(), "text");
+        terminal.write(b"\x1b]22;wait");
+        assert_eq!(terminal.mouse_shape().unwrap(), "text");
+        terminal.write(b"\x07");
+        assert_eq!(terminal.mouse_shape().unwrap(), "wait");
     }
 
     #[test]

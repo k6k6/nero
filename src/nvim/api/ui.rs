@@ -261,6 +261,7 @@ pub fn nvim_ui_attach(
         cell_height_px: 0,
         kitty_graphics: false,
         kitty_unicode_placeholders: false,
+        terminal_mouse_shape: None,
         channel_id,
         packer: crate::msgpack_rpc::packer::PackerBuffer::new(),
         hl_id: 0,

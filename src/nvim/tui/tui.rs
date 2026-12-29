@@ -149,6 +149,7 @@ pub struct TUIData {
     pub immediate_wrap_after_last_column: bool,
     pub bce: bool,
     pub mouse_enabled: bool,
+    terminal_mouse_shape_changed: bool,
     pub mouse_move_enabled: bool,
     #[cfg_attr(not(unix), expect(dead_code))]
     pub mouse_enabled_save: bool,
@@ -221,6 +222,7 @@ impl TUIData {
             immediate_wrap_after_last_column: false,
             bce: false,
             mouse_enabled: false,
+            terminal_mouse_shape_changed: false,
             mouse_move_enabled: false,
             mouse_enabled_save: false,
             title_enabled: false,
@@ -1008,6 +1010,7 @@ fn terminfo_start(tui: &mut TUIData) {
 }
 
 fn terminfo_disable(tui: &mut TUIData) {
+    tui_reset_terminal_mouse_shape(tui);
     if tui.modes_theme_updates {
         tui_set_term_mode(tui, K_TERM_MODE_THEME_UPDATES, false);
     }
@@ -1041,6 +1044,7 @@ fn terminfo_disable(tui: &mut TUIData) {
 }
 
 fn terminfo_stop(tui: &mut TUIData, keep_altscreen: bool) {
+    tui_reset_terminal_mouse_shape(tui);
     if !keep_altscreen {
         cursor_goto(tui, tui.height - 1, 0);
         terminfo_out(tui, K_TERM_EXIT_CA_MODE);
@@ -2053,7 +2057,23 @@ pub fn tui_default_colors_set(
     invalidate(tui, 0, tui.grid.height, 0, tui.grid.width);
 }
 
+fn tui_reset_terminal_mouse_shape(tui: &mut TUIData) {
+    if tui.terminal_mouse_shape_changed {
+        out(tui, b"\x1b]22;\x1b\\");
+        tui.terminal_mouse_shape_changed = false;
+    }
+}
+
 pub fn tui_ui_send(tui: &mut TUIData, content: NvimString) {
+    if let Some(shape) = content.as_bytes().strip_prefix(b"\x1b]22;")
+        && let Some(shape) = shape
+            .strip_suffix(b"\x1b\\")
+            .or_else(|| shape.strip_suffix(b"\x07"))
+    {
+        // The server uses standalone, normalized OSC 22 ui_send events. Remember
+        // an override so detach, suspension and exit cannot leak it to the shell.
+        tui.terminal_mouse_shape_changed = !shape.is_empty();
+    }
     if !tui.invalid_regions.is_empty() || tui.bufpos > 0 {
         out(tui, content.as_bytes());
         return;

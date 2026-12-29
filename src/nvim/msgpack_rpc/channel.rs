@@ -78,6 +78,8 @@ pub struct RemoteUI {
     pub cell_height_px: u32,
     pub kitty_graphics: bool,
     pub kitty_unicode_placeholders: bool,
+    /// Last terminal pointer override sent to this TTY UI; None leaves host defaults alone.
+    pub terminal_mouse_shape: Option<&'static str>,
     pub channel_id: u64,
     pub packer: PackerBuffer,
     pub hl_id: i32,
