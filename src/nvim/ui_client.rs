@@ -291,6 +291,7 @@ pub fn ui_client_run(server_addr: Option<&CStr>) -> ! {
     UIC_STATE.with(|s| s.tui_height.set(tui_height));
     UIC_STATE.with(|s| s.tui_rgb.set(tui_rgb));
     ui_client_attach(tui_width, tui_height, tui_term.as_deref(), tui_rgb);
+    ui_client_send_initial_term_caps();
     UIC_TUI_TERM.with(|t| *t.borrow_mut() = tui_term);
 
     if os_env_exists(c"NVIM_LOG_FILE", true) {
@@ -330,6 +331,23 @@ pub fn ui_client_stop(status: i32) -> i32 {
         status
     } else {
         screen_state().ui_client_error_exit.get().max(0)
+    }
+}
+
+fn ui_client_send_initial_term_caps() {
+    let (cell_w, cell_h, kitty, kitty_u) = with_tui(|tui| {
+        (
+            tui.cell_width_px,
+            tui.cell_height_px,
+            tui.kitty_graphics_supported,
+            tui.kitty_unicode_placeholders,
+        )
+    });
+    if cell_w > 0 && cell_h > 0 {
+        crate::tui::tui::tui_send_cell_size(cell_w, cell_h);
+    }
+    if kitty {
+        crate::tui::tui::tui_send_kitty_graphics(kitty, kitty_u);
     }
 }
 

@@ -56,6 +56,7 @@ vendor-bit = []
 puc-lua = ["vendor-bit"]
 
 [dependencies]
+png = "0.18.1"
 sha2 = { version = "0.11.1", default-features = false }
 
 [profile.dev]

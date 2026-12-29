@@ -6,6 +6,7 @@ use std::ffi::CString;
 use std::rc::Rc;
 
 mod anchor;
+mod kitty_graphics;
 mod view;
 
 use crate::api::private::helpers::{
@@ -23,7 +24,7 @@ use crate::autocmd::{
 use crate::buffer::{DOBUF_FIRST, DOBUF_WIPE, FileBuf, MAXLNUM, buf_get_changedtick, do_buffer};
 use crate::change::{appended_lines_buf, changed_lines, deleted_lines_buf};
 use crate::channel::{
-    TerminalOptions, channel_term_close, channel_term_read_pause, channel_term_resize,
+    TerminalOptions, channel_term_close, channel_term_read_pause, channel_term_resize_with_cell_px,
     channel_term_resume, channel_term_write,
 };
 use crate::charset::is_special;
@@ -39,9 +40,9 @@ use crate::cursor_shape::{
 };
 use crate::drawline::{HL_OVERLINE, HL_STRIKETHROUGH, K_OPT_CULOPT_FLAG_NUMBER};
 use crate::drawscreen::{
-    UPD_NOT_VALID, UPD_SOME_VALID, UPD_VALID, redraw_buf_line_later, redraw_later,
-    redraw_statuslines, setcursor, show_cursor_info_later, showmode, status_redraw_buf, unshowmode,
-    update_screen,
+    UPD_NOT_VALID, UPD_SOME_VALID, UPD_VALID, redraw_buf_later, redraw_buf_line_later,
+    redraw_later, redraw_statuslines, setcursor, show_cursor_info_later, showmode,
+    status_redraw_buf, unshowmode, update_screen,
 };
 use crate::eval::funcs::{
     HL_BLINK, HL_BOLD, HL_CONCEALED, HL_DIM, HL_INVERSE, HL_ITALIC, HL_UNDERCURL, HL_UNDERDASHED,
@@ -116,6 +117,7 @@ use crate::window::{WinInfoInfo, Winopt, may_trigger_win_scrolled_resized, win_v
 
 const REFRESH_DELAY: u64 = 10;
 const TEXTBUF_SIZE: usize = 0x1fff;
+const DEFAULT_KITTY_IMAGE_STORAGE_LIMIT: u64 = 64 * 1024 * 1024;
 
 const K_OPT_BO_FLAG_TERM: u32 = 0x40000;
 
@@ -280,6 +282,8 @@ pub struct Terminal {
     opts: TerminalOptions,
     width: i32,
     height: i32,
+    cell_width_px: u32,
+    cell_height_px: u32,
     /// Held buttons, with bit N set for `abi::MOUSE_BUTTON_*` N.
     mouse_buttons: u32,
     /// First active row and cursor row at the previous refresh.
@@ -305,6 +309,8 @@ pub struct Terminal {
     color_set: [bool; 16],
     termrequest_buffer: Vec<u8>,
     termrequest_active: bool,
+    kitty_graphics: kitty_graphics::TerminalKittyGraphics,
+    pending_image_placements_generation: u64,
     refcount: usize,
 }
 
@@ -332,6 +338,8 @@ impl Drop for Terminal {
 thread_local! {
     static REFRESH_TIMER: TimeWatcher = TimeWatcher::new();
     static REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
+    static KITTY_ANIM_TIMER: TimeWatcher = TimeWatcher::new();
+    static KITTY_ANIM_TIMER_DUE_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static INVALIDATED_TERMINALS: RefCell<Vec<TermId>> = const { RefCell::new(Vec::new()) };
     static TERMINALS: RefCell<Vec<Option<Terminal>>> = const { RefCell::new(Vec::new()) };
     static GHOSTTYS: RefCell<Vec<Option<GhosttyTerminal>>> = const { RefCell::new(Vec::new()) };
@@ -534,10 +542,24 @@ fn schedule_termrequest(term_id: TermId, terminator: TermRequestTerminator) {
     multiqueue_put_event(main_loop_events(), Event::TermRequest(req));
 }
 
+const TERMREQUEST_KITTY_APC_UNLISTED_CAP: usize = 4096;
+
 fn termrequest_append(term: &mut Terminal, data: &[u8]) {
-    if term.termrequest_active && !data.is_empty() {
-        term.termrequest_buffer.extend_from_slice(data);
+    if !term.termrequest_active || data.is_empty() {
+        return;
     }
+    let is_kitty_apc = term.termrequest_buffer.starts_with(b"\x1b_G")
+        || (term.termrequest_buffer == b"\x1b_" && data.starts_with(b"G"));
+    if is_kitty_apc
+        && !has_event(EVENT_TERMREQUEST)
+        && term.termrequest_buffer.len().saturating_add(data.len())
+            > TERMREQUEST_KITTY_APC_UNLISTED_CAP
+    {
+        term.termrequest_active = false;
+        term.termrequest_buffer.clear();
+        return;
+    }
+    term.termrequest_buffer.extend_from_slice(data);
 }
 
 fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
@@ -546,10 +568,11 @@ fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
             // The byte that ended the string isn't part of it.
             let payload_len = stop.consumed.saturating_sub(1).min(data.len());
             termrequest_append(term, &data[..payload_len]);
+            let had_listener = term.termrequest_active && has_event(EVENT_TERMREQUEST);
             term.termrequest_active = false;
             if stop.end != abi::STRING_END_CANCELLED
                 && stop.end != abi::STRING_END_ABORTED
-                && has_event(EVENT_TERMREQUEST)
+                && had_listener
             {
                 return Some(if stop.end == abi::STRING_END_BEL {
                     TermRequestTerminator::Bel
@@ -589,7 +612,9 @@ fn termrequest_handle_stop(term_id: TermId, data: &[u8], stop: &WriteStop) {
 }
 
 pub fn terminal_init() {
-    let events = multiqueue_new_child(loop_queues(crate::event::r#loop::main_loop()).events.get());
+    ghostty_vt::init_sys();
+    let main_events = loop_queues(crate::event::r#loop::main_loop()).events.get();
+    let events = multiqueue_new_child(main_events);
     REFRESH_TIMER.with(|timer| {
         time_watcher_init(
             crate::event::r#loop::main_loop(),
@@ -598,9 +623,44 @@ pub fn terminal_init() {
         );
         timer.set_events(events);
     });
+    let anim_events = multiqueue_new_child(main_events);
+    KITTY_ANIM_TIMER.with(|timer| {
+        time_watcher_init(
+            crate::event::r#loop::main_loop(),
+            timer,
+            TimeWatcherData::TerminalKittyAnim,
+        );
+        timer.set_events(anim_events);
+    });
 }
 
 pub fn terminal_teardown() {
+    let mut delete_bytes = Vec::new();
+    let term_ids: Vec<TermId> = TERMINALS.with(|terms| {
+        terms
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|_| TermId((i + 1) as u32)))
+            .collect()
+    });
+    for term_id in term_ids {
+        let bytes = with_term_mut(term_id, |t| t.kitty_graphics.clear_all());
+        delete_bytes.extend_from_slice(&bytes);
+    }
+    if !delete_bytes.is_empty() {
+        crate::ui::ui_call_kitty_send(NvimString::from_bytes(&delete_bytes));
+    }
+
+    KITTY_ANIM_TIMER_DUE_MS.set(None);
+    KITTY_ANIM_TIMER.with(|timer| {
+        time_watcher_stop(timer);
+        if let Some(events) = timer.events().opt() {
+            multiqueue_free(events);
+        }
+        timer.set_events(MultiQueue::NULL);
+        time_watcher_close(timer);
+    });
     REFRESH_TIMER.with(|timer| {
         time_watcher_stop(timer);
         if let Some(events) = timer.events().opt() {
@@ -672,7 +732,15 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         opts.height = 24;
     }
 
-    let ghostty = GhosttyTerminal::new(opts.width, opts.height).expect("GhosttyTerminal::new");
+    let mut ghostty = GhosttyTerminal::new(opts.width, opts.height).expect("GhosttyTerminal::new");
+    let (cell_width_px, cell_height_px) = crate::ui::ui_cell_pixel_size();
+    if cell_width_px > 0 && cell_height_px > 0 {
+        ghostty
+            .resize(opts.width, opts.height, cell_width_px, cell_height_px)
+            .expect("ghostty initial resize");
+    }
+    let kitty_enabled =
+        crate::ui::ui_kitty_graphics_capable() && configure_kitty_graphics(&mut ghostty, true);
     ghostty.set_color_scheme_query(color_scheme_is_dark);
 
     let anchor0 = ghostty
@@ -688,6 +756,8 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         opts,
         width: i32::from(opts.width),
         height: i32::from(opts.height),
+        cell_width_px,
+        cell_height_px,
         mouse_buttons: 0,
         scrollback_anchors: [
             ScrollbackAnchor {
@@ -719,6 +789,8 @@ pub fn terminal_alloc(buf: &FileBuf, mut opts: TerminalOptions) -> TermId {
         color_set: [false; 16],
         termrequest_buffer: Vec::new(),
         termrequest_active: false,
+        kitty_graphics: kitty_graphics::TerminalKittyGraphics::new(kitty_enabled),
+        pending_image_placements_generation: 0,
         refcount: 0,
     };
     term.pending.events = multiqueue_new(None);
@@ -1420,6 +1492,10 @@ pub fn terminal_destroy(chan: &crate::channel::Channel) {
 
     if with_term(term_id, |t| t.refcount == 0) {
         flush_refresh(term_id);
+        let delete_bytes = with_term_mut(term_id, |t| t.kitty_graphics.clear_all());
+        if !delete_bytes.is_empty() {
+            crate::ui::ui_call_kitty_send(NvimString::from_bytes(&delete_bytes));
+        }
         let pending_events = with_term(term_id, |t| t.pending_events());
         multiqueue_move_events(main_loop_events(), pending_events);
 
@@ -2530,6 +2606,367 @@ fn update_render_state(term_id: TermId) {
             term.invalid_start = term.invalid_start.min(i32::from(dirty.start));
             term.invalid_end = term.invalid_end.max(i32::from(dirty.end));
         }
+        term.pending_image_placements_generation = update.image_placements_generation;
+    });
+}
+
+fn configure_kitty_graphics(gt: &mut GhosttyTerminal, enabled: bool) -> bool {
+    if enabled {
+        let ok = gt
+            .set_kitty_image_storage_limit(DEFAULT_KITTY_IMAGE_STORAGE_LIMIT)
+            .unwrap_or(false);
+        if ok {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let tmp_dir = std::env::temp_dir();
+                let _ =
+                    gt.set_kitty_image_mediums(false, Some(tmp_dir.as_os_str().as_bytes()), true);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = gt.set_kitty_image_mediums(false, None, true);
+            }
+        }
+        ok
+    } else {
+        let _ = gt.set_kitty_image_mediums(false, None, false);
+        let _ = gt.set_kitty_image_storage_limit(0);
+        false
+    }
+}
+
+pub fn kitty_contains_delete_all_apc(bytes: &[u8]) -> bool {
+    kitty_graphics::contains_delete_all_apc(bytes)
+}
+
+pub fn terminal_reupload_all_kitty_images() {
+    let buf_terms: Vec<(ObjHandle, TermId)> = for_all_buffers_ptr()
+        .filter_map(|buf| buf.terminal.get().opt().map(|t| (buf.b_fnum.get(), t)))
+        .collect();
+    for (buf_handle, term_id) in buf_terms {
+        let Some(buf) = handle_get_buffer_opt(buf_handle) else {
+            continue;
+        };
+        let active = with_term_mut(term_id, |term| {
+            if term.closed || !term.kitty_graphics.enabled {
+                return false;
+            }
+            term.kitty_graphics.invalidate_uploads();
+            true
+        });
+        if active {
+            sync_terminal_images_mode(term_id, &buf, kitty_graphics::SyncMode::ForceReupload);
+        }
+    }
+}
+
+fn sync_terminal_images_mode(term_id: TermId, buf: &FileBuf, mode: kitty_graphics::SyncMode) {
+    let use_temp_file = crate::ui::ui_kitty_temp_file_allowed();
+    let (apc_bytes, grid_changed) = with_ghostty(term_id, |gt| {
+        with_term_mut(term_id, |term| {
+            let placements_gen = term.pending_image_placements_generation;
+            let scrollback_rows = term.scrollback_rows;
+            term.kitty_graphics
+                .sync(gt, placements_gen, scrollback_rows, use_temp_file, mode)
+        })
+    });
+    if !apc_bytes.is_empty() {
+        crate::ui::ui_call_kitty_send(NvimString::from_bytes(&apc_bytes));
+    }
+    if grid_changed {
+        redraw_buf_later(buf, UPD_NOT_VALID);
+    }
+}
+
+fn kitty_anim_now_ms() -> u64 {
+    crate::os::time::os_hrtime() / 1_000_000
+}
+
+fn buf_visible_in_curtab(buf_handle: ObjHandle) -> bool {
+    let tp = crate::globals::curtab();
+    for wp in for_all_windows_in_tab_ptr(&tp) {
+        if !is_ctx_win(&wp) && !wp.w_buffer.get().is_null() && wp.buf().b_fnum.get() == buf_handle {
+            return true;
+        }
+    }
+    false
+}
+
+fn stop_kitty_anim_timer() {
+    KITTY_ANIM_TIMER.with(time_watcher_stop);
+    KITTY_ANIM_TIMER_DUE_MS.set(None);
+}
+
+fn reschedule_kitty_anim_timer_at(due_ms: Option<u64>, now_ms: u64) {
+    match due_ms {
+        None => stop_kitty_anim_timer(),
+        Some(target_ms) => {
+            let delay = target_ms.saturating_sub(now_ms).max(1);
+            KITTY_ANIM_TIMER.with(|timer| time_watcher_start(timer, delay, 0));
+            KITTY_ANIM_TIMER_DUE_MS.set(Some(target_ms));
+        }
+    }
+}
+
+fn maybe_advance_kitty_anim_timer(target_ms: u64, now_ms: u64) {
+    if KITTY_ANIM_TIMER_DUE_MS
+        .get()
+        .is_none_or(|cur| target_ms < cur)
+    {
+        reschedule_kitty_anim_timer_at(Some(target_ms), now_ms);
+    }
+}
+
+fn schedule_kitty_anim_immediate() {
+    if KITTY_ANIM_TIMER_DUE_MS.get().is_none_or(|cur| cur > 0) {
+        KITTY_ANIM_TIMER.with(|timer| time_watcher_start(timer, 1, 0));
+        KITTY_ANIM_TIMER_DUE_MS.set(Some(0));
+    }
+}
+
+fn tick_terminal_animation(term_id: TermId, buf: &FileBuf, now_ms: u64) -> Option<u64> {
+    let (enabled, destroy, sync_out, was_playing) = with_term_mut(term_id, |term| {
+        if !term.kitty_graphics.enabled || term.destroy {
+            return (false, term.destroy, false, false);
+        }
+        if term.synchronized_output {
+            term.kitty_graphics.anim_check_needed = true;
+            return (true, false, true, term.kitty_graphics.has_playing_animation);
+        }
+        term.kitty_graphics.anim_check_needed = false;
+        (
+            true,
+            false,
+            false,
+            term.kitty_graphics.has_playing_animation,
+        )
+    });
+    if !enabled || destroy || sync_out {
+        return None;
+    }
+
+    let next_ms = with_ghostty_mut(term_id, |gt| {
+        gt.tick_kitty_animations(now_ms).unwrap_or(None)
+    });
+    with_term_mut(term_id, |term| {
+        term.kitty_graphics.has_playing_animation = next_ms.is_some();
+        term.kitty_graphics.next_anim_ms = next_ms;
+    });
+    if next_ms.is_some() || was_playing {
+        update_render_state(term_id);
+        sync_terminal_images_mode(term_id, buf, kitty_graphics::SyncMode::CheckFrames);
+    }
+    next_ms
+}
+
+fn check_terminal_animation_after_refresh(term_id: TermId, buf: &FileBuf) {
+    let should_check = with_term(term_id, |term| {
+        term.kitty_graphics.enabled
+            && !term.destroy
+            && (term.kitty_graphics.has_active() || term.kitty_graphics.has_playing_animation)
+    });
+    if !should_check {
+        return;
+    }
+    if buf_visible_in_curtab(buf.b_fnum.get()) {
+        let now = kitty_anim_now_ms();
+        if let Some(next_ms) = tick_terminal_animation(term_id, buf, now) {
+            maybe_advance_kitty_anim_timer(next_ms, now);
+        }
+    } else {
+        with_term_mut(term_id, |t| {
+            t.kitty_graphics.anim_check_needed = true;
+            t.kitty_graphics.next_anim_ms = None;
+        });
+    }
+}
+
+pub(crate) fn kitty_anim_timer_cb() {
+    KITTY_ANIM_TIMER_DUE_MS.set(None);
+    if exc_state().exiting.get()
+        || !crate::ui::ui_kitty_graphics_capable()
+        || crate::autocmd::is_vim_suspended()
+    {
+        stop_kitty_anim_timer();
+        return;
+    }
+
+    let mut visible: Vec<(ObjHandle, TermId)> = Vec::new();
+    let tp = crate::globals::curtab();
+    for wp in for_all_windows_in_tab_ptr(&tp) {
+        if !is_ctx_win(&wp) && !wp.w_buffer.get().is_null() {
+            let buf = wp.buf();
+            if let Some(term_id) = buf.terminal.get().opt()
+                && !visible.iter().any(|&(_, id)| id == term_id)
+            {
+                visible.push((buf.b_fnum.get(), term_id));
+            }
+        }
+    }
+
+    TERMINALS.with(|terms| {
+        for (i, slot) in terms.borrow_mut().iter_mut().enumerate() {
+            let Some(term) = slot.as_mut() else {
+                continue;
+            };
+            let term_id = TermId((i + 1) as u32);
+            if term.kitty_graphics.has_playing_animation
+                && !visible.iter().any(|&(_, id)| id == term_id)
+            {
+                term.kitty_graphics.anim_check_needed = true;
+                term.kitty_graphics.next_anim_ms = None;
+            }
+        }
+    });
+
+    let now = kitty_anim_now_ms();
+    let mut earliest_next: Option<u64> = None;
+
+    for (buf_handle, term_id) in visible {
+        let Some(buf) = handle_get_buffer_opt(buf_handle) else {
+            continue;
+        };
+        let (should_tick, existing_due) = with_term(term_id, |term| {
+            if !term.kitty_graphics.enabled
+                || term.destroy
+                || term.buf_handle == 0
+                || (!term.kitty_graphics.has_playing_animation
+                    && !term.kitty_graphics.anim_check_needed
+                    && !term.kitty_graphics.has_active())
+            {
+                return (false, None);
+            }
+            if !term.kitty_graphics.anim_check_needed
+                && let Some(due) = term.kitty_graphics.next_anim_ms
+                && due > now
+            {
+                return (false, Some(due));
+            }
+            (true, None)
+        });
+        let due_opt = if should_tick {
+            tick_terminal_animation(term_id, &buf, now)
+        } else {
+            existing_due
+        };
+        if let Some(due) = due_opt {
+            earliest_next = Some(earliest_next.map_or(due, |cur| cur.min(due)));
+        }
+    }
+
+    reschedule_kitty_anim_timer_at(earliest_next, now);
+}
+
+pub fn terminal_has_kitty_images(term_id: TermId) -> bool {
+    if term_id.is_null() || !crate::ui::ui_kitty_graphics_capable() {
+        return false;
+    }
+    with_term(term_id, |term| term.kitty_graphics.has_active())
+}
+
+/// Overlay Kitty Unicode placeholder glyphs and 24-bit foreground image IDs onto `linebuf`
+/// without mutating the underlying terminal buffer text.
+pub fn terminal_overlay_kitty_placeholders(
+    term_id: TermId,
+    lnum: Linenr,
+    startcol: i32,
+    endcol: i32,
+) {
+    if !crate::ui::ui_kitty_graphics_capable() {
+        return;
+    }
+    let screen_row = lnum - 1;
+    let (matching, check_needed) = with_term(term_id, |term| {
+        if !term.kitty_graphics.enabled || screen_row < 0 {
+            return (Vec::new(), false);
+        }
+        let matching = term
+            .kitty_graphics
+            .active
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.screen_row <= screen_row && screen_row < p.screen_row + p.grid_rows as i32
+            })
+            .collect();
+        (matching, term.kitty_graphics.anim_check_needed)
+    });
+    if check_needed {
+        with_term_mut(term_id, |term| {
+            term.kitty_graphics.anim_check_needed = false;
+        });
+        schedule_kitty_anim_immediate();
+    }
+    if matching.is_empty() {
+        return;
+    }
+
+    let start = startcol.max(0) as usize;
+    let mut updates: Vec<(usize, u32, i32, bool, bool)> = Vec::new();
+    screen_state().with_linebuf(|lb| {
+        let end = (endcol.max(0) as usize)
+            .min(lb.chars.len())
+            .min(lb.vcols.len())
+            .min(lb.attrs.len());
+        for p in &matching {
+            let rel_row = p.src_row as usize + (screen_row - p.screen_row) as usize;
+            let p_end_col = p.col + p.grid_cols as i32;
+            for off in start..end {
+                let vcol = lb.vcols[off];
+                if vcol < 0 || vcol < p.col || vcol >= p_end_col {
+                    continue;
+                }
+                let rel_col = p.src_col as usize + (vcol - p.col) as usize;
+                let Some(sc) =
+                    kitty_graphics::encode_placeholder_schar(rel_row, rel_col, p.host_image_id)
+                else {
+                    continue;
+                };
+                let clear_prev = lb.chars[off] == 0 && off > start && lb.vcols[off - 1] < p.col;
+                let clear_next = off + 1 < end && lb.chars[off + 1] == 0 && vcol + 1 >= p_end_col;
+                updates.push((off, sc, p.host_image_id as i32, clear_prev, clear_next));
+            }
+        }
+    });
+    if updates.is_empty() {
+        return;
+    }
+
+    // Compute highlight IDs outside `screen_state().with_linebuf_mut(...)` because
+    // `hl_get_term_attr` may emit `hl_attr_define`.
+    let mut resolved: Vec<(usize, u32, i32, bool, bool)> = Vec::with_capacity(updates.len());
+    for (off, sc, host_id_raw, clear_prev, clear_next) in updates {
+        let orig_attr = screen_state().with_linebuf(|lb| lb.attrs[off]);
+        let orig = syn_attr2entry(orig_attr);
+        let mut attrs = HlAttrs {
+            rgb_ae_attr: orig.rgb_ae_attr & HL_BG_INDEXED,
+            cterm_ae_attr: 0,
+            rgb_fg_color: host_id_raw & 0x00FF_FFFF,
+            rgb_bg_color: orig.rgb_bg_color,
+            rgb_sp_color: -1,
+            cterm_fg_color: 0,
+            cterm_bg_color: orig.cterm_bg_color,
+            hl_blend: -1,
+            url: -1,
+            font: -1,
+        };
+        let attr_id = hl_get_term_attr(&mut attrs);
+        resolved.push((off, sc, attr_id, clear_prev, clear_next));
+    }
+
+    let space = crate::grid::schar_from_ascii(b' ');
+    screen_state().with_linebuf_mut(|lb| {
+        for (off, sc, attr_id, clear_prev, clear_next) in resolved {
+            if clear_prev {
+                lb.chars[off - 1] = space;
+            }
+            if clear_next {
+                lb.chars[off + 1] = space;
+            }
+            lb.chars[off] = sc;
+            lb.attrs[off] = attr_id;
+        }
     });
 }
 
@@ -2604,6 +3041,8 @@ fn refresh_terminal(term_id: TermId) {
         reading.save_resize_topline();
     }
     refresh_scrollback(term_id, &buf, resized, &mut reading);
+    sync_terminal_images_mode(term_id, &buf, kitty_graphics::SyncMode::Normal);
+    check_terminal_animation_after_refresh(term_id, &buf);
     let history_after = with_term(term_id, |term| term.scrollback_rows);
     let history_changed = !resized && (dropped > 0 || history_after != history_before);
     if let Some(reading) = &mut reading {
@@ -2759,6 +3198,7 @@ pub(crate) fn refresh_timer_cb() {
 
 fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAnchor>) -> bool {
     let focused = is_focused(term_id);
+    let (cell_w, cell_h) = crate::ui::ui_cell_pixel_size();
     let target = with_term_mut(term_id, |term| {
         let reading_resize = !focused
             && term.synchronized_output
@@ -2775,7 +3215,11 @@ fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAn
         term.pending.resize = false;
         let width = term.pending.width;
         let height = term.pending.height;
-        if i32::from(width) == term.width && i32::from(height) == term.height {
+        if i32::from(width) == term.width
+            && i32::from(height) == term.height
+            && cell_w == term.cell_width_px
+            && cell_h == term.cell_height_px
+        {
             return None;
         }
         Some((width, height))
@@ -2790,7 +3234,8 @@ fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAn
         // Reflow changes the "size" of each row; don't prune until the new size is in place.
         gt.set_scrollback_max_bytes(usize::MAX)
             .expect("set_scrollback_max_bytes");
-        gt.resize(width, height).expect("ghostty resize");
+        gt.resize(width, height, cell_w, cell_h)
+            .expect("ghostty resize");
         gt.set_mouse_encoder_size(width, height)
             .expect("set_mouse_encoder_size");
     });
@@ -2800,13 +3245,98 @@ fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAn
     let chan = with_term_mut(term_id, |term| {
         term.width = i32::from(width);
         term.height = i32::from(height);
+        term.cell_width_px = cell_w;
+        term.cell_height_px = cell_h;
         term.invalid_start = 0;
         term.invalid_end = term.height;
         term.channel()
     });
     set_scrollback_limit(term_id, buf.b_p_scbk.get() as usize, true);
-    channel_term_resize(width, height, &chan);
+    channel_term_resize_with_cell_px(width, height, cell_w, cell_h, &chan);
     true
+}
+
+/// Propagates attached UI cell pixel geometry and Kitty graphics capability to open terminals.
+pub fn terminal_on_ui_graphics_change(reupload: bool) {
+    let (cell_w, cell_h) = crate::ui::ui_cell_pixel_size();
+    let want_enabled = crate::ui::ui_kitty_graphics_capable();
+    if !want_enabled {
+        stop_kitty_anim_timer();
+    }
+    let buf_terms: Vec<(ObjHandle, TermId)> = for_all_buffers_ptr()
+        .filter_map(|buf| buf.terminal.get().opt().map(|t| (buf.b_fnum.get(), t)))
+        .collect();
+    for (buf_handle, term_id) in buf_terms {
+        let Some(buf) = handle_get_buffer_opt(buf_handle) else {
+            continue;
+        };
+        let state = with_term(term_id, |term| {
+            if term.closed {
+                return None;
+            }
+            Some((
+                term.width.max(1) as u16,
+                term.height.max(1) as u16,
+                term.cell_width_px != cell_w || term.cell_height_px != cell_h,
+                term.kitty_graphics.enabled,
+                term.channel(),
+            ))
+        });
+        let Some((width, height, px_changed, was_enabled, chan)) = state else {
+            continue;
+        };
+        if px_changed {
+            with_ghostty_mut(term_id, |gt| {
+                gt.resize(width, height, cell_w, cell_h)
+                    .expect("ghostty cell pixel resize");
+            });
+            drain_ghostty_events(term_id);
+            with_term_mut(term_id, |term| {
+                term.cell_width_px = cell_w;
+                term.cell_height_px = cell_h;
+            });
+            channel_term_resize_with_cell_px(width, height, cell_w, cell_h, &chan);
+        }
+
+        if want_enabled && !was_enabled {
+            let enabled = with_ghostty_mut(term_id, |gt| configure_kitty_graphics(gt, true));
+            if enabled {
+                with_term_mut(term_id, |term| {
+                    term.kitty_graphics.enabled = true;
+                    term.kitty_graphics.invalidate_uploads();
+                });
+                update_render_state(term_id);
+                sync_terminal_images_mode(term_id, &buf, kitty_graphics::SyncMode::ForceReupload);
+                check_terminal_animation_after_refresh(term_id, &buf);
+            }
+        } else if !want_enabled && was_enabled {
+            if crate::autocmd::is_vim_suspended() {
+                with_term_mut(term_id, |term| {
+                    term.kitty_graphics.invalidate_uploads();
+                    term.kitty_graphics.anim_check_needed =
+                        term.kitty_graphics.has_playing_animation
+                            || term.kitty_graphics.has_active();
+                    term.kitty_graphics.next_anim_ms = None;
+                });
+            } else {
+                let delete_bytes = with_term_mut(term_id, |term| {
+                    term.kitty_graphics.enabled = false;
+                    term.kitty_graphics.clear_all()
+                });
+                if !delete_bytes.is_empty() {
+                    crate::ui::ui_call_kitty_send(NvimString::from_bytes(&delete_bytes));
+                }
+                with_ghostty_mut(term_id, |gt| {
+                    let _ = configure_kitty_graphics(gt, false);
+                });
+                redraw_buf_later(&buf, UPD_NOT_VALID);
+            }
+        } else if want_enabled && was_enabled && reupload {
+            with_term_mut(term_id, |term| term.kitty_graphics.invalidate_uploads());
+            sync_terminal_images_mode(term_id, &buf, kitty_graphics::SyncMode::ForceReupload);
+            check_terminal_animation_after_refresh(term_id, &buf);
+        }
+    }
 }
 
 /// Sets Ghostty's scrollback byte limit to fit `lines` rows of history plus the screen,

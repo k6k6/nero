@@ -49,7 +49,7 @@ use crate::os::os_win_console::os_attach_parent_console;
 #[cfg(windows)]
 use crate::os::pty_conpty_win::os_has_conpty_working;
 use crate::os::pty_proc::{
-    pty_proc_close_master, pty_proc_resize, pty_proc_resume, pty_proc_tty_name,
+    pty_proc_close_master, pty_proc_resize_with_cell_px, pty_proc_resume, pty_proc_tty_name,
 };
 use crate::state::SaveVEvent;
 use crate::strings::gettext;
@@ -443,6 +443,9 @@ pub fn channel_job_start(
             .proc_
             .height
             .set(if pty_height > 0 { pty_height } else { 24 });
+        let (cell_w, cell_h) = crate::ui::ui_cell_pixel_size();
+        chan.uv.proc_.cell_width_px.set(cell_w);
+        chan.uv.proc_.cell_height_px.set(cell_h);
         #[cfg(not(windows))]
         {
             chan.uv.proc_.tty_fd.set(-1);
@@ -990,11 +993,23 @@ pub fn channel_term_write(buf: &[u8], chan: &Channel) {
     let _ = wstream_write(in_stream, wbuf);
 }
 
-pub fn channel_term_resize(width: u16, height: u16, chan: &Channel) {
+pub fn channel_term_resize_with_cell_px(
+    width: u16,
+    height: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
+    chan: &Channel,
+) {
     if chan.streamtype == K_CHANNEL_STREAM_INTERNAL {
         return;
     }
-    pty_proc_resize(&chan.uv.proc_, width, height);
+    pty_proc_resize_with_cell_px(&chan.uv.proc_, width, height, cell_width_px, cell_height_px);
+}
+
+#[allow(dead_code)]
+pub fn channel_term_resize(width: u16, height: u16, chan: &Channel) {
+    let (cell_w, cell_h) = crate::ui::ui_cell_pixel_size();
+    channel_term_resize_with_cell_px(width, height, cell_w, cell_h, chan);
 }
 
 pub fn channel_term_resume(chan: &Channel) {

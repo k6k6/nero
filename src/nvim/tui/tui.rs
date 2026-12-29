@@ -182,6 +182,12 @@ pub struct TUIData {
     pub stopped: VolatileBool,
     pub width: i32,
     pub height: i32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub kitty_graphics_supported: bool,
+    pub kitty_unicode_placeholders: bool,
+    pub kitty_unicode_placeholders_allowed: bool,
+    pub kitty_graphics_probed: bool,
     pub rgb: bool,
     pub screen_or_tmux: bool,
     pub url: i32,
@@ -259,6 +265,12 @@ impl TUIData {
             stopped: VolatileBool::new(false),
             width: 0,
             height: 0,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            kitty_graphics_supported: false,
+            kitty_unicode_placeholders: false,
+            kitty_unicode_placeholders_allowed: false,
+            kitty_graphics_probed: false,
             rgb: false,
             screen_or_tmux: false,
             url: -1,
@@ -447,6 +459,80 @@ pub fn tui_handle_primary_device_attr(tui: &mut TUIData, action: PrimaryDeviceAt
         #[cfg(unix)]
         PrimaryDeviceAttrAction::Suspend => tui_suspend_cb(tui),
     }
+}
+
+/// Internal Kitty graphics capability probe image ID (outside `vim.ui.img`'s 24-bit space).
+pub(crate) const TUI_KITTY_GRAPHICS_QUERY_ID: u32 = 0x4E52_4B51;
+
+fn tui_query_kitty_graphics(tui: &mut TUIData) {
+    tui.kitty_graphics_probed = true;
+    let seq = format!("\x1b_Gi={TUI_KITTY_GRAPHICS_QUERY_ID},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    out(tui, seq.as_bytes());
+}
+
+fn tui_query_cell_size(tui: &mut TUIData) {
+    out(tui, b"\x1b[16t");
+}
+
+pub(crate) fn tui_send_cell_size(cell_width_px: u32, cell_height_px: u32) {
+    if !screen_state().ui_client_attached.get() {
+        return;
+    }
+    let mut items = [
+        crate::api::private::helpers::integer_obj(i64::from(cell_width_px)),
+        crate::api::private::helpers::integer_obj(i64::from(cell_height_px)),
+    ];
+    let mut args_items = [
+        string_obj(NvimString::from_bytes(b"_nero_cell_size")),
+        array_obj(Array::from_slice(&mut items[..2])),
+    ];
+    let args = Array::from_slice(&mut args_items[..2]);
+    rpc_send_event(
+        screen_state().ui_client_channel_id.get(),
+        c"nvim_ui_term_event",
+        args,
+    );
+}
+
+pub(crate) fn tui_send_kitty_graphics(supported: bool, unicode_placeholders: bool) {
+    if !screen_state().ui_client_attached.get() {
+        return;
+    }
+    let mut items = [boolean_obj(supported), boolean_obj(unicode_placeholders)];
+    let mut args_items = [
+        string_obj(NvimString::from_bytes(b"_nero_kitty_graphics")),
+        array_obj(Array::from_slice(&mut items[..2])),
+    ];
+    let args = Array::from_slice(&mut args_items[..2]);
+    rpc_send_event(
+        screen_state().ui_client_channel_id.get(),
+        c"nvim_ui_term_event",
+        args,
+    );
+}
+
+pub fn tui_set_cell_size(tui: &mut TUIData, cell_width_px: u32, cell_height_px: u32) {
+    if cell_width_px == 0 || cell_height_px == 0 {
+        return;
+    }
+    if tui.cell_width_px == cell_width_px && tui.cell_height_px == cell_height_px {
+        return;
+    }
+    tui.cell_width_px = cell_width_px;
+    tui.cell_height_px = cell_height_px;
+    tui_send_cell_size(cell_width_px, cell_height_px);
+}
+
+pub fn tui_set_kitty_graphics(tui: &mut TUIData, supported: bool) {
+    let unicode_placeholders = supported && tui.kitty_unicode_placeholders_allowed;
+    if tui.kitty_graphics_supported == supported
+        && tui.kitty_unicode_placeholders == unicode_placeholders
+    {
+        return;
+    }
+    tui.kitty_graphics_supported = supported;
+    tui.kitty_unicode_placeholders = unicode_placeholders;
+    tui_send_kitty_graphics(supported, unicode_placeholders);
 }
 
 fn tui_query_kitty_keyboard(tui: &mut TUIData) {
@@ -802,6 +888,7 @@ fn terminfo_start(tui: &mut TUIData) {
     let screen = terminfo_is_term_family(term, c"screen");
     let tmux = terminfo_is_term_family(term, c"tmux") || os_env_exists(c"TMUX", true);
     tui.screen_or_tmux = screen || tmux;
+    tui.kitty_unicode_placeholders_allowed = !(wezterm || konsolev != 0);
 
     tui.rgb = term_has_truecolor(tui, colorterm);
 
@@ -843,6 +930,11 @@ fn terminfo_start(tui: &mut TUIData) {
 
     if !has_set_underline_style && !(screen || tmux || nsterm) {
         tui_query_extended_underline(tui);
+    }
+
+    if !nsterm && tui.out_isatty && !tui.screen_or_tmux {
+        tui_query_kitty_graphics(tui);
+        tui_query_cell_size(tui);
     }
 
     tui_query_kitty_keyboard(tui);
@@ -2096,6 +2188,12 @@ fn tui_suspend_cb(tui: &mut TUIData) {
     }
     stream_set_blocking(in_fd, false);
     ui_client_attach(tui.width, tui.height, tui.term.as_deref(), tui.rgb);
+    if tui.cell_width_px > 0 && tui.cell_height_px > 0 {
+        tui_send_cell_size(tui.cell_width_px, tui.cell_height_px);
+    }
+    if tui.kitty_graphics_supported {
+        tui_send_kitty_graphics(true, tui.kitty_unicode_placeholders);
+    }
 }
 
 pub fn tui_set_title(tui: &mut TUIData, title: NvimString) {
@@ -2366,12 +2464,22 @@ pub fn tui_guess_size(tui: &mut TUIData) {
     let mut height: i32 = 0;
 
     let mut got_size = false;
-    if tui.out_isatty
-        && let Some((w, h)) = tui.sync_out.get_winsize()
-    {
-        width = w;
-        height = h;
-        got_size = true;
+    if tui.out_isatty {
+        #[cfg(unix)]
+        if let Some((ws_col, ws_row, ws_xpixel, ws_ypixel)) =
+            crate::os::pty_proc_unix::tty_get_winsize_px(tui.out_fd)
+            && ws_xpixel > 0
+            && ws_ypixel > 0
+        {
+            let cell_w = (u32::from(ws_xpixel) + u32::from(ws_col) / 2) / u32::from(ws_col);
+            let cell_h = (u32::from(ws_ypixel) + u32::from(ws_row) / 2) / u32::from(ws_row);
+            tui_set_cell_size(tui, cell_w, cell_h);
+        }
+        if let Some((w, h)) = tui.sync_out.get_winsize() {
+            width = w;
+            height = h;
+            got_size = true;
+        }
     }
 
     if !got_size {

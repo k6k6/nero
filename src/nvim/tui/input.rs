@@ -36,8 +36,9 @@ use crate::tui::termkey::termkey::{
     termkey_strfkey,
 };
 use crate::tui::tui::{
-    TUIData, tui_enable_extended_underline, tui_handle_primary_device_attr, tui_handle_term_mode,
-    tui_query_bg_color, tui_set_size,
+    TUI_KITTY_GRAPHICS_QUERY_ID, TUIData, tui_enable_extended_underline,
+    tui_handle_primary_device_attr, tui_handle_term_mode, tui_query_bg_color, tui_set_cell_size,
+    tui_set_kitty_graphics, tui_set_size,
 };
 
 use crate::channel::STDIN_FILENO;
@@ -571,10 +572,31 @@ fn send_termresponse(response: &[u8]) {
     );
 }
 
+/// Returns `Some(ok)` when `s_bytes` is the APC payload for Nero's internal Kitty graphics query.
+fn parse_internal_kitty_query_reply(s_bytes: &[u8]) -> Option<bool> {
+    let body = s_bytes.strip_prefix(b"G")?;
+    let (header, status) = body.split_at(body.iter().position(|&b| b == b';')?);
+    let status = status[1..].trim_ascii();
+    let matches_id = header.split(|&b| b == b',').any(|field| {
+        field
+            .strip_prefix(b"i=")
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.parse::<u32>().ok())
+            == Some(TUI_KITTY_GRAPHICS_QUERY_ID)
+    });
+    matches_id.then_some(status == b"OK")
+}
+
 fn handle_term_response(tui: &mut TUIData, key: &TermKeyKey) {
     let Some(s_bytes) = termkey_interpret_string(tui.input.tk(), key) else {
         return;
     };
+    if key.r#type == TERMKEY_TYPE_APC
+        && let Some(supported) = parse_internal_kitty_query_reply(s_bytes)
+    {
+        tui_set_kitty_graphics(tui, supported);
+        return;
+    }
     let enable_undercurl = key.r#type == TERMKEY_TYPE_DCS
         && (s_bytes.starts_with(b"1$r4:3m") || s_bytes.starts_with(b"1$r0;4:3m"));
 
@@ -683,7 +705,7 @@ fn handle_unknown_csi(tui: &mut TUIData, key: &TermKeyKey) {
         }
         b't' => {
             if nparams == 5 {
-                let mut args = [0_i32; 3];
+                let mut args = [0_i32; 5];
                 for i in 0..args.len() {
                     if termkey_interpret_csi_param(params[i], &mut args[i], None, None)
                         != TERMKEY_RES_KEY
@@ -694,7 +716,28 @@ fn handle_unknown_csi(tui: &mut TUIData, key: &TermKeyKey) {
                 if args[0] == 48 {
                     let height_chars = args[1];
                     let width_chars = args[2];
+                    let height_px = args[3];
+                    let width_px = args[4];
+                    if width_chars > 0 && height_chars > 0 && width_px > 0 && height_px > 0 {
+                        let cell_w =
+                            (width_px as u32 + width_chars as u32 / 2) / width_chars as u32;
+                        let cell_h =
+                            (height_px as u32 + height_chars as u32 / 2) / height_chars as u32;
+                        tui_set_cell_size(tui, cell_w, cell_h);
+                    }
                     tui_set_size(tui, width_chars, height_chars);
+                }
+            } else if nparams == 3 {
+                let mut args = [0_i32; 3];
+                for i in 0..args.len() {
+                    if termkey_interpret_csi_param(params[i], &mut args[i], None, None)
+                        != TERMKEY_RES_KEY
+                    {
+                        return;
+                    }
+                }
+                if args[0] == 6 && args[1] > 0 && args[2] > 0 {
+                    tui_set_cell_size(tui, args[2] as u32, args[1] as u32);
                 }
             }
         }
@@ -843,5 +886,27 @@ mod tests {
         push_termkey_modifiers(TERMKEY_KEYMOD_SHIFT | TERMKEY_KEYMOD_CTRL, &mut mods);
         push_more_modifiers(KEYMOD_SUPER | KEYMOD_META, &mut mods);
         assert_eq!(mods, "S-C-D-T-");
+    }
+
+    #[test]
+    fn parses_internal_kitty_query_reply_without_matching_other_ids() {
+        let ok_reply = format!("Gi={TUI_KITTY_GRAPHICS_QUERY_ID};OK");
+        assert_eq!(
+            parse_internal_kitty_query_reply(ok_reply.as_bytes()),
+            Some(true)
+        );
+        let ok_extra = format!("Gi={TUI_KITTY_GRAPHICS_QUERY_ID},p=1;OK\r\n");
+        assert_eq!(
+            parse_internal_kitty_query_reply(ok_extra.as_bytes()),
+            Some(true)
+        );
+        let err_reply = format!("Gi={TUI_KITTY_GRAPHICS_QUERY_ID};ENOTSUP:disabled");
+        assert_eq!(
+            parse_internal_kitty_query_reply(err_reply.as_bytes()),
+            Some(false)
+        );
+        assert_eq!(parse_internal_kitty_query_reply(b"Gi=31;OK"), None);
+        assert_eq!(parse_internal_kitty_query_reply(b"Ginvalid"), None);
+        assert_eq!(parse_internal_kitty_query_reply(b"not-kitty"), None);
     }
 }

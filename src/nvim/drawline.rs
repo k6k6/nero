@@ -3902,6 +3902,14 @@ fn wlv_put_linebuf(
     };
 
     debug_assert!((flags & SLF_RIGHTLEFT) == 0);
+    if !wp.w_onebuf_opt.wo_rl.get() && wlv.filler_todo <= 0 && endcol > startcol {
+        let term_id = wp.buf().terminal.get();
+        if crate::terminal::terminal_has_kitty_images(term_id) {
+            crate::terminal::terminal_overlay_kitty_placeholders(
+                term_id, wlv.lnum, startcol, endcol,
+            );
+        }
+    }
     if wp.w_onebuf_opt.wo_rl.get() {
         linebuf_mirror(
             &mut startcol,

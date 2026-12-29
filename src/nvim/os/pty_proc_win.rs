@@ -345,8 +345,26 @@ mod win_impl {
         Some(c"?".to_owned())
     }
 
-    pub fn pty_proc_resize(ptyproc: &PtyProc, width: u16, height: u16) {
+    pub fn pty_proc_resize_with_cell_px(
+        ptyproc: &PtyProc,
+        width: u16,
+        height: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) {
+        ptyproc.cell_width_px.set(cell_width_px);
+        ptyproc.cell_height_px.set(cell_height_px);
         ptyproc.resize_conpty(width, height);
+    }
+
+    pub fn pty_proc_resize(ptyproc: &PtyProc, width: u16, height: u16) {
+        pty_proc_resize_with_cell_px(
+            ptyproc,
+            width,
+            height,
+            ptyproc.cell_width_px.get(),
+            ptyproc.cell_height_px.get(),
+        );
     }
 
     pub fn pty_proc_resume(_ptyproc: &PtyProc) {}

@@ -17,6 +17,7 @@ pub enum TimeWatcherData {
     EvalTimer(u64),
     WaitDummy,
     TerminalRefresh,
+    TerminalKittyAnim,
 }
 
 pub struct TimeWatcherState {
@@ -151,6 +152,7 @@ pub fn time_event(watcher: TimeWatcher) {
         TimeWatcherData::EvalTimer(timer_id) => crate::eval::timer_due_cb(timer_id),
         TimeWatcherData::WaitDummy => crate::eval::funcs::dummy_timer_due_cb(&watcher),
         TimeWatcherData::TerminalRefresh => crate::terminal::refresh_timer_cb(),
+        TimeWatcherData::TerminalKittyAnim => crate::terminal::kitty_anim_timer_cb(),
     }
 }
 

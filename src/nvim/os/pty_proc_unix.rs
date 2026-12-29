@@ -119,9 +119,52 @@ mod unix_impl {
     const WCONTINUED: i32 = 0x10;
 
     #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: c_ulong = 0x5413;
+    #[cfg(not(target_os = "linux"))]
+    const TIOCGWINSZ: c_ulong = 0x4008_7468;
+    #[cfg(target_os = "linux")]
     const TIOCSWINSZ: c_ulong = 0x5414;
     #[cfg(not(target_os = "linux"))]
     const TIOCSWINSZ: c_ulong = 0x8008_7467;
+
+    fn winsize_with_cell_px(
+        width: u16,
+        height: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> winsize {
+        let ws_xpixel = if cell_width_px > 0 {
+            u32::from(width)
+                .saturating_mul(cell_width_px)
+                .min(u32::from(u16::MAX)) as c_ushort
+        } else {
+            0
+        };
+        let ws_ypixel = if cell_height_px > 0 {
+            u32::from(height)
+                .saturating_mul(cell_height_px)
+                .min(u32::from(u16::MAX)) as c_ushort
+        } else {
+            0
+        };
+        winsize {
+            ws_row: height,
+            ws_col: width,
+            ws_xpixel,
+            ws_ypixel,
+        }
+    }
+
+    pub fn tty_get_winsize_px(fd: i32) -> Option<(u16, u16, u16, u16)> {
+        let mut ws = winsize::default();
+        let ret = unsafe { ioctl(fd, TIOCGWINSZ, &raw mut ws) };
+        (ret == 0 && ws.ws_col > 0 && ws.ws_row > 0).then_some((
+            ws.ws_col,
+            ws.ws_row,
+            ws.ws_xpixel,
+            ws.ws_ypixel,
+        ))
+    }
 
     #[cfg(target_os = "linux")]
     mod termios_consts {
@@ -295,12 +338,12 @@ mod unix_impl {
                 Some(chld_handler),
                 SIGCHLD,
             );
-            let size = winsize {
-                ws_row: ptail.height.get(),
-                ws_col: ptail.width.get(),
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
+            let size = winsize_with_cell_px(
+                ptail.width.get(),
+                ptail.height.get(),
+                ptail.cell_width_px.get(),
+                ptail.cell_height_px.get(),
+            );
             ptail.winsize.set(size);
             uv_disable_stdio_inheritance();
             let prog = proc_get_exepath(proc_);
@@ -461,17 +504,35 @@ mod unix_impl {
         (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()).to_owned() })
     }
 
-    pub fn pty_proc_resize(ptyproc: &PtyProc, width: u16, height: u16) {
-        unsafe {
-            let size = winsize {
-                ws_row: height,
-                ws_col: width,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            ptyproc.winsize.set(size);
-            ioctl(ptyproc.tty_fd.get(), TIOCSWINSZ, &raw const size);
+    pub fn pty_proc_resize_with_cell_px(
+        ptyproc: &PtyProc,
+        width: u16,
+        height: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) {
+        ptyproc.width.set(width);
+        ptyproc.height.set(height);
+        ptyproc.cell_width_px.set(cell_width_px);
+        ptyproc.cell_height_px.set(cell_height_px);
+        let size = winsize_with_cell_px(width, height, cell_width_px, cell_height_px);
+        ptyproc.winsize.set(size);
+        let tty_fd = ptyproc.tty_fd.get();
+        if tty_fd >= 0 {
+            unsafe {
+                ioctl(tty_fd, TIOCSWINSZ, &raw const size);
+            }
         }
+    }
+
+    pub fn pty_proc_resize(ptyproc: &PtyProc, width: u16, height: u16) {
+        pty_proc_resize_with_cell_px(
+            ptyproc,
+            width,
+            height,
+            ptyproc.cell_width_px.get(),
+            ptyproc.cell_height_px.get(),
+        );
     }
 
     pub fn pty_proc_resume(ptyproc: &PtyProc) {

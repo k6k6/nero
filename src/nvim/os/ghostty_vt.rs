@@ -32,12 +32,16 @@ pub mod abi {
     pub const RESULT_REJECTED: i32 = -7;
     pub const RESULT_UNSUPPORTED: i32 = -8;
 
+    // GhosttySysOption
+    pub const SYS_OPT_DECODE_PNG: u32 = 2;
+
     // GhosttyTerminalOption
     pub const TERMINAL_OPT_USERDATA: u32 = 1;
     pub const TERMINAL_OPT_WRITE_PTY: u32 = 2;
     pub const TERMINAL_OPT_BELL: u32 = 3;
     pub const TERMINAL_OPT_XTVERSION: u32 = 5;
     pub const TERMINAL_OPT_TITLE_CHANGED: u32 = 6;
+    pub const TERMINAL_OPT_SIZE: u32 = 7;
     pub const TERMINAL_OPT_COLOR_SCHEME: u32 = 8;
     pub const TERMINAL_OPT_DEVICE_ATTRIBUTES: u32 = 9;
     pub const TERMINAL_OPT_COLOR_FOREGROUND: u32 = 12;
@@ -45,6 +49,9 @@ pub mod abi {
     pub const TERMINAL_OPT_COLOR_CURSOR: u32 = 14;
     pub const TERMINAL_OPT_COLOR_PALETTE: u32 = 15;
     pub const TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT: u32 = 16;
+    pub const TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE: u32 = 17;
+    pub const TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE: u32 = 18;
+    pub const TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM: u32 = 19;
     pub const TERMINAL_OPT_DEFAULT_CURSOR_STYLE: u32 = 23;
     pub const TERMINAL_OPT_DEFAULT_CURSOR_BLINK: u32 = 24;
     pub const TERMINAL_OPT_CLIPBOARD_WRITE: u32 = 27;
@@ -64,6 +71,8 @@ pub mod abi {
     pub const TERMINAL_DATA_TITLE: u32 = 12;
     pub const TERMINAL_DATA_SCROLLBACK_ROWS: u32 = 15;
     pub const TERMINAL_DATA_COLOR_PALETTE_DEFAULT: u32 = 25;
+    pub const TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT: u32 = 26;
+    pub const TERMINAL_DATA_KITTY_GRAPHICS: u32 = 30;
     pub const TERMINAL_DATA_MODE: u32 = 37;
     pub const TERMINAL_DATA_MEMORY_USAGE: u32 = 42;
 
@@ -177,6 +186,58 @@ pub mod abi {
     pub const RENDER_STATE_DATA_ROW_ITERATOR: u32 = 4;
     pub const RENDER_STATE_DATA_CURSOR: u32 = 18;
     pub const RENDER_STATE_DATA_COLORS: u32 = 19;
+    pub const RENDER_STATE_DATA_IMAGE_ITERATOR: u32 = 22;
+    pub const RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION: u32 = 23;
+
+    // GhosttyRenderStateKittyPlacementKind
+    pub const KITTY_PLACEMENT_KIND_VIRTUAL: u32 = 0;
+    pub const KITTY_PLACEMENT_KIND_RELATIVE: u32 = 1;
+    pub const KITTY_PLACEMENT_KIND_FIXED: u32 = 2;
+
+    // GhosttyImageProtocol
+    pub const IMAGE_PROTOCOL_KITTY: u32 = 0;
+
+    // GhosttyRenderStateImageData
+    pub const RENDER_STATE_IMAGE_DATA_PROTOCOL: u32 = 1;
+    pub const RENDER_STATE_IMAGE_DATA_IMAGE_ID: u32 = 2;
+    pub const RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION: u32 = 3;
+    pub const RENDER_STATE_IMAGE_DATA_LAYER: u32 = 4;
+    pub const RENDER_STATE_IMAGE_DATA_Z: u32 = 5;
+    pub const RENDER_STATE_IMAGE_DATA_VIEWPORT_COL: u32 = 6;
+    pub const RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW: u32 = 7;
+    pub const RENDER_STATE_IMAGE_DATA_GRID_COLS: u32 = 8;
+    pub const RENDER_STATE_IMAGE_DATA_GRID_ROWS: u32 = 9;
+    pub const RENDER_STATE_IMAGE_DATA_SOURCE_X: u32 = 14;
+    pub const RENDER_STATE_IMAGE_DATA_SOURCE_Y: u32 = 15;
+    pub const RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH: u32 = 16;
+    pub const RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT: u32 = 17;
+    pub const RENDER_STATE_IMAGE_DATA_KITTY_PLACEMENT_ID: u32 = 18;
+    pub const RENDER_STATE_IMAGE_DATA_KITTY_KIND: u32 = 19;
+
+    // GhosttyKittyImageFormat
+    pub const KITTY_IMAGE_FORMAT_RGB: u32 = 0;
+    pub const KITTY_IMAGE_FORMAT_RGBA: u32 = 1;
+    pub const KITTY_IMAGE_FORMAT_GRAY_ALPHA: u32 = 3;
+    pub const KITTY_IMAGE_FORMAT_GRAY: u32 = 4;
+
+    // GhosttyKittyGraphicsData
+    pub const KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR: u32 = 1;
+    pub const KITTY_GRAPHICS_DATA_GENERATION: u32 = 2;
+
+    // GhosttyKittyGraphicsPlacementData
+    pub const KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID: u32 = 1;
+    pub const KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID: u32 = 2;
+    pub const KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL: u32 = 3;
+    pub const KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS: u32 = 10;
+    pub const KITTY_GRAPHICS_PLACEMENT_DATA_ROWS: u32 = 11;
+    pub const KITTY_GRAPHICS_PLACEMENT_DATA_Z: u32 = 12;
+
+    // GhosttyKittyGraphicsImageData
+    pub const KITTY_GRAPHICS_IMAGE_DATA_WIDTH: u32 = 3;
+    pub const KITTY_GRAPHICS_IMAGE_DATA_HEIGHT: u32 = 4;
+    pub const KITTY_GRAPHICS_IMAGE_DATA_FORMAT: u32 = 5;
+    pub const KITTY_GRAPHICS_IMAGE_DATA_PIXELS: u32 = 7;
+    pub const KITTY_GRAPHICS_IMAGE_DATA_GENERATION: u32 = 9;
 
     // GhosttyRenderStateRowData / GhosttyRowData
     pub const RENDER_STATE_ROW_DATA_RAW: u32 = 2;
@@ -452,12 +513,56 @@ impl Default for RenderStateColors {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KittyImageFormat {
+    Rgb,
+    Rgba,
+    GrayAlpha,
+    Gray,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyImageData {
+    pub width: u32,
+    pub height: u32,
+    pub format: KittyImageFormat,
+    pub generation: u64,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualPlacementTarget {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub columns: u32,
+    pub rows: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderImagePlacement {
+    pub image_id: u32,
+    pub image_generation: u64,
+    pub placement_id: u32,
+    pub kind: u32,
+    pub layer: u32,
+    pub z: i32,
+    pub viewport_col: i32,
+    pub viewport_row: i32,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
 /// Result of a single render-state refresh pass.
 #[derive(Debug, Clone)]
 pub struct RenderUpdate {
     pub cursor: RenderStateCursor,
     pub in_altscreen: bool,
     pub dirty_rows: Option<Range<u16>>,
+    pub image_placements_generation: u64,
 }
 
 #[repr(C)]
@@ -631,6 +736,50 @@ struct RawGridRef {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawSelection {
+    start: RawGridRef,
+    end: RawGridRef,
+    rectangle: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawKittyPlacementRenderInfo {
+    size: usize,
+    pixel_width: u32,
+    pixel_height: u32,
+    grid_cols: u32,
+    grid_rows: u32,
+    viewport_col: i32,
+    viewport_row: i32,
+    viewport_visible: bool,
+    source_x: u32,
+    source_y: u32,
+    source_width: u32,
+    source_height: u32,
+}
+
+impl Default for RawKittyPlacementRenderInfo {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            pixel_width: 0,
+            pixel_height: 0,
+            grid_cols: 0,
+            grid_rows: 0,
+            viewport_col: 0,
+            viewport_row: 0,
+            viewport_visible: false,
+            source_x: 0,
+            source_y: 0,
+            source_width: 0,
+            source_height: 0,
+        }
+    }
+}
+
+#[repr(C)]
 struct ModeConfig {
     mode: u16,
     value: bool,
@@ -682,10 +831,30 @@ struct DeviceAttributes {
     tertiary: u32,
 }
 
+#[repr(C)]
+struct GhosttySysImage {
+    width: u32,
+    height: u32,
+    data: *mut u8,
+    data_len: usize,
+}
+
+#[repr(C)]
+struct SizeReportSize {
+    rows: u16,
+    columns: u16,
+    cell_width: u32,
+    cell_height: u32,
+}
+
 #[derive(Default)]
 struct CallbackState {
     events: RefCell<Vec<Event>>,
     color_scheme_dark: ScalarCell<Option<fn() -> bool>>,
+    cols: ScalarCell<u16>,
+    rows: ScalarCell<u16>,
+    cell_width_px: ScalarCell<u32>,
+    cell_height_px: ScalarCell<u32>,
 }
 
 #[repr(C)]
@@ -786,6 +955,10 @@ pub fn loaded_library_path() -> Option<std::path::PathBuf> {
 unsafe extern "C" {
     fn ghostty_version() -> *const c_char;
     fn ghostty_build_info(data: u32, out: *mut c_void) -> i32;
+    fn ghostty_sys_set(option: u32, value: *const c_void) -> i32;
+    fn ghostty_alloc(allocator: *const c_void, len: usize) -> *mut u8;
+    #[allow(dead_code)]
+    fn ghostty_free(allocator: *const c_void, ptr: *mut u8, len: usize);
     fn ghostty_terminal_new(allocator: *const c_void, out: *mut Raw, cols: u16, rows: u16) -> i32;
     fn ghostty_terminal_free(terminal: Raw);
     fn ghostty_terminal_resize(terminal: Raw, cols: u16, rows: u16, width: u32, height: u32)
@@ -834,6 +1007,39 @@ unsafe extern "C" {
     fn ghostty_render_state_row_cells_next(cells: Raw) -> bool;
     fn ghostty_render_state_row_cells_select(cells: Raw, x: u16) -> i32;
     fn ghostty_render_state_row_cells_get(cells: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_render_state_image_iterator_new(allocator: *const c_void, out: *mut Raw) -> i32;
+    fn ghostty_render_state_image_iterator_free(iterator: Raw);
+    fn ghostty_render_state_image_iterator_next(iterator: Raw) -> bool;
+    fn ghostty_render_state_image_get(iterator: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_kitty_graphics_image(graphics: Raw, image_id: u32) -> Raw;
+    fn ghostty_kitty_graphics_image_get(image: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_kitty_graphics_get(graphics: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_kitty_graphics_animation_tick(graphics: Raw, now_ms: u64, next_ms: *mut u64) -> i32;
+    fn ghostty_kitty_graphics_placement_iterator_new(
+        allocator: *const c_void,
+        out: *mut Raw,
+    ) -> i32;
+    fn ghostty_kitty_graphics_placement_iterator_free(iterator: Raw);
+    fn ghostty_kitty_graphics_placement_next(iterator: Raw) -> bool;
+    fn ghostty_kitty_graphics_placement_get(iterator: Raw, data: u32, out: *mut c_void) -> i32;
+    fn ghostty_kitty_graphics_placement_rect(
+        iterator: Raw,
+        image: Raw,
+        terminal: Raw,
+        out_selection: *mut RawSelection,
+    ) -> i32;
+    fn ghostty_kitty_graphics_placement_render_info(
+        iterator: Raw,
+        image: Raw,
+        terminal: Raw,
+        out_info: *mut RawKittyPlacementRenderInfo,
+    ) -> i32;
+    fn ghostty_terminal_point_from_grid_ref(
+        terminal: Raw,
+        grid: *const RawGridRef,
+        tag: u32,
+        out: *mut PointCoordinate,
+    ) -> i32;
     fn ghostty_focus_encode(
         event: u32,
         buf: *mut u8,
@@ -1156,6 +1362,8 @@ pub struct GhosttyTerminal {
     render: Handle,
     row_iterator: Handle,
     row_cells: Handle,
+    image_iterator: Handle,
+    placement_iterator: Handle,
     key_encoder: Handle,
     key_event: Handle,
     mouse_encoder: Handle,
@@ -1168,6 +1376,124 @@ pub struct GhosttyTerminal {
     events: Rc<CallbackState>,
 }
 
+const MAX_DECODED_PNG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decode a PNG image to tightly packed 8-bit RGBA pixels.
+fn decode_png_to_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(data),
+        png::Limits {
+            bytes: MAX_DECODED_PNG_BYTES,
+        },
+    );
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let output_size = reader.output_buffer_size()?;
+    if output_size > MAX_DECODED_PNG_BYTES {
+        return None;
+    }
+    let mut raw = vec![0u8; output_size];
+    let info = reader.next_frame(&mut raw).ok()?;
+    if info.bit_depth != png::BitDepth::Eight || info.width == 0 || info.height == 0 {
+        return None;
+    }
+    let pixels = (info.width as usize).checked_mul(info.height as usize)?;
+    let rgba_len = pixels.checked_mul(4)?;
+    if rgba_len > MAX_DECODED_PNG_BYTES {
+        return None;
+    }
+    let src = &raw[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            if src.len() < rgba_len {
+                return None;
+            }
+            raw.truncate(rgba_len);
+            raw
+        }
+        png::ColorType::Rgb => {
+            if src.len() < pixels.checked_mul(3)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for &[r, g, b] in src[..pixels * 3].as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if src.len() < pixels.checked_mul(2)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for &[y, a] in src[..pixels * 2].as_chunks::<2>().0 {
+                out.extend_from_slice(&[y, y, y, a]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            if src.len() < pixels {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rgba_len);
+            for &y in &src[..pixels] {
+                out.extend_from_slice(&[y, y, y, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+unsafe extern "C" fn decode_png_callback(
+    _userdata: *mut c_void,
+    allocator: *const c_void,
+    data: *const u8,
+    data_len: usize,
+    out: *mut GhosttySysImage,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        if data.is_null() || data_len == 0 || out.is_null() {
+            return false;
+        }
+        let bytes = std::slice::from_raw_parts(data, data_len);
+        let Some((width, height, rgba)) = decode_png_to_rgba(bytes) else {
+            return false;
+        };
+        let dst = ghostty_alloc(allocator, rgba.len());
+        if dst.is_null() {
+            return false;
+        }
+        ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+        *out = GhosttySysImage {
+            width,
+            height,
+            data: dst,
+            data_len: rgba.len(),
+        };
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Register process-global libghostty-vt system callbacks once before creating terminals.
+pub fn init_sys() {
+    static INIT_SYS: std::sync::Once = std::sync::Once::new();
+    INIT_SYS.call_once(|| {
+        // SAFETY: called once before any concurrent use of libghostty-vt.
+        // Function pointer stays valid for the lifetime of the process.
+        unsafe {
+            let _ = ghostty_sys_set(
+                abi::SYS_OPT_DECODE_PNG,
+                decode_png_callback as *const () as *const c_void,
+            );
+        }
+    });
+}
+
 impl GhosttyTerminal {
     pub fn version() -> String {
         // SAFETY: the library returns a static NUL-terminated version string.
@@ -1177,6 +1503,7 @@ impl GhosttyTerminal {
     }
 
     pub fn new(cols: u16, rows: u16) -> Result<Self, Error> {
+        init_sys();
         let version = Self::version();
         let mut parts = version.split(['.', '-', '+']);
         let major = parts.next().and_then(|s| s.parse::<u32>().ok());
@@ -1205,6 +1532,14 @@ impl GhosttyTerminal {
                     ghostty_render_state_row_cells_new,
                     ghostty_render_state_row_cells_free,
                 )?,
+                image_iterator: Handle::create(
+                    ghostty_render_state_image_iterator_new,
+                    ghostty_render_state_image_iterator_free,
+                )?,
+                placement_iterator: Handle::create(
+                    ghostty_kitty_graphics_placement_iterator_new,
+                    ghostty_kitty_graphics_placement_iterator_free,
+                )?,
                 key_encoder: Handle::create(ghostty_key_encoder_new, ghostty_key_encoder_free)?,
                 key_event: Handle::create(ghostty_key_event_new, ghostty_key_event_free)?,
                 mouse_encoder: Handle::create(
@@ -1218,6 +1553,8 @@ impl GhosttyTerminal {
                 events: Rc::new(CallbackState::default()),
             }
         };
+        this.events.cols.set(cols);
+        this.events.rows.set(rows);
 
         // SAFETY: userdata and callbacks are passed by value. No callback
         // borrows the Rust wrapper itself.
@@ -1249,6 +1586,11 @@ impl GhosttyTerminal {
             ))?;
             check(ghostty_terminal_set(
                 raw,
+                abi::TERMINAL_OPT_SIZE,
+                size_callback as *const () as *const c_void,
+            ))?;
+            check(ghostty_terminal_set(
+                raw,
                 abi::TERMINAL_OPT_COLOR_SCHEME,
                 color_scheme_callback as *const () as *const c_void,
             ))?;
@@ -1274,19 +1616,9 @@ impl GhosttyTerminal {
             ))?;
         }
 
-        // Disable Kitty graphics so support queries get no reply; plugins can
-        // still handle Kitty graphics APC sequences via TermRequest.
-        let kitty_limit = 0u64;
-        let kitty_res = unsafe {
-            ghostty_terminal_set(
-                raw,
-                abi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-                (&kitty_limit as *const u64).cast(),
-            )
-        };
-        if kitty_res != abi::RESULT_UNSUPPORTED {
-            check(kitty_res)?;
-        }
+        // Disable Kitty graphics by default so support queries get no reply until
+        // a host renderer enables it; plugins can still handle APC via TermRequest.
+        this.set_kitty_image_storage_limit(0)?;
 
         // Set grapheme cluster mode 2027 as the reset default so RIS preserves it.
         this.set_option(
@@ -1366,8 +1698,118 @@ impl GhosttyTerminal {
         Ok(Some(stop))
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
-        check(unsafe { ghostty_terminal_resize(self.terminal.raw(), cols, rows, 0, 0) })
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<(), Error> {
+        self.events.cols.set(cols);
+        self.events.rows.set(rows);
+        self.events.cell_width_px.set(cell_width_px);
+        self.events.cell_height_px.set(cell_height_px);
+        check(unsafe {
+            ghostty_terminal_resize(
+                self.terminal.raw(),
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+            )
+        })
+    }
+
+    pub fn set_kitty_image_storage_limit(&mut self, limit_bytes: u64) -> Result<bool, Error> {
+        let res = unsafe {
+            ghostty_terminal_set(
+                self.terminal.raw(),
+                abi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&limit_bytes as *const u64).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED {
+            return Ok(false);
+        }
+        check(res)?;
+        Ok(true)
+    }
+
+    #[allow(dead_code)]
+    pub fn kitty_image_storage_limit(&self) -> Result<Option<u64>, Error> {
+        let mut limit = 0u64;
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT,
+                (&mut limit as *mut u64).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED {
+            return Ok(None);
+        }
+        check(res)?;
+        Ok(Some(limit))
+    }
+
+    #[allow(dead_code)]
+    pub fn set_kitty_image_mediums(
+        &mut self,
+        file: bool,
+        temp_file_dir: Option<&[u8]>,
+        shared_mem: bool,
+    ) -> Result<bool, Error> {
+        let file_res = unsafe {
+            ghostty_terminal_set(
+                self.terminal.raw(),
+                abi::TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+                (&file as *const bool).cast(),
+            )
+        };
+        if file_res == abi::RESULT_UNSUPPORTED {
+            return Ok(false);
+        }
+        check(file_res)?;
+
+        let temp_res = match temp_file_dir {
+            Some(dir) => {
+                let s = NativeString {
+                    ptr: dir.as_ptr(),
+                    len: dir.len(),
+                };
+                unsafe {
+                    ghostty_terminal_set(
+                        self.terminal.raw(),
+                        abi::TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                        (&s as *const NativeString).cast(),
+                    )
+                }
+            }
+            None => unsafe {
+                ghostty_terminal_set(
+                    self.terminal.raw(),
+                    abi::TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                    ptr::null(),
+                )
+            },
+        };
+        if temp_res == abi::RESULT_UNSUPPORTED {
+            return Ok(false);
+        }
+        check(temp_res)?;
+
+        let shm_res = unsafe {
+            ghostty_terminal_set(
+                self.terminal.raw(),
+                abi::TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+                (&shared_mem as *const bool).cast(),
+            )
+        };
+        if shm_res == abi::RESULT_UNSUPPORTED {
+            return Ok(false);
+        }
+        check(shm_res)?;
+        Ok(true)
     }
 
     pub fn cols(&self) -> Result<u16, Error> {
@@ -1508,12 +1950,494 @@ impl GhosttyTerminal {
                 Some(range) => range.end = row + 1,
             }
         }
+        let mut image_placements_generation = 0u64;
+        let gen_res = unsafe {
+            ghostty_render_state_get(
+                self.render.raw(),
+                abi::RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
+                (&mut image_placements_generation as *mut u64).cast(),
+            )
+        };
+        if gen_res != abi::RESULT_UNSUPPORTED {
+            check(gen_res)?;
+        }
         check(unsafe { ghostty_render_state_clean(self.render.raw()) })?;
         Ok(RenderUpdate {
             cursor,
             in_altscreen,
             dirty_rows,
+            image_placements_generation,
         })
+    }
+
+    /// Read all Kitty image placements from the current render state, sorted by `(layer, z)`.
+    pub fn render_image_placements(&self) -> Result<Vec<RenderImagePlacement>, Error> {
+        let mut raw_iter = self.image_iterator.raw();
+        let res = unsafe {
+            ghostty_render_state_get(
+                self.render.raw(),
+                abi::RENDER_STATE_DATA_IMAGE_ITERATOR,
+                (&mut raw_iter as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED {
+            return Ok(Vec::new());
+        }
+        check(res)?;
+
+        let mut placements = Vec::new();
+        while unsafe { ghostty_render_state_image_iterator_next(self.image_iterator.raw()) } {
+            let iter = self.image_iterator.raw();
+            let mut protocol = 0u32;
+            check(unsafe {
+                ghostty_render_state_image_get(
+                    iter,
+                    abi::RENDER_STATE_IMAGE_DATA_PROTOCOL,
+                    (&mut protocol as *mut u32).cast(),
+                )
+            })?;
+            if protocol != abi::IMAGE_PROTOCOL_KITTY {
+                continue;
+            }
+            let read_u32 = |key: u32| -> Result<u32, Error> {
+                let mut v = 0u32;
+                check(unsafe {
+                    ghostty_render_state_image_get(iter, key, (&mut v as *mut u32).cast())
+                })?;
+                Ok(v)
+            };
+            let read_i32 = |key: u32| -> Result<i32, Error> {
+                let mut v = 0i32;
+                check(unsafe {
+                    ghostty_render_state_image_get(iter, key, (&mut v as *mut i32).cast())
+                })?;
+                Ok(v)
+            };
+            let mut image_generation = 0u64;
+            check(unsafe {
+                ghostty_render_state_image_get(
+                    iter,
+                    abi::RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+                    (&mut image_generation as *mut u64).cast(),
+                )
+            })?;
+
+            placements.push(RenderImagePlacement {
+                image_id: read_u32(abi::RENDER_STATE_IMAGE_DATA_IMAGE_ID)?,
+                image_generation,
+                placement_id: read_u32(abi::RENDER_STATE_IMAGE_DATA_KITTY_PLACEMENT_ID)?,
+                kind: read_u32(abi::RENDER_STATE_IMAGE_DATA_KITTY_KIND)?,
+                layer: read_u32(abi::RENDER_STATE_IMAGE_DATA_LAYER)?,
+                z: read_i32(abi::RENDER_STATE_IMAGE_DATA_Z)?,
+                viewport_col: read_i32(abi::RENDER_STATE_IMAGE_DATA_VIEWPORT_COL)?,
+                viewport_row: read_i32(abi::RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW)?,
+                grid_cols: read_u32(abi::RENDER_STATE_IMAGE_DATA_GRID_COLS)?,
+                grid_rows: read_u32(abi::RENDER_STATE_IMAGE_DATA_GRID_ROWS)?,
+                source_x: read_u32(abi::RENDER_STATE_IMAGE_DATA_SOURCE_X)?,
+                source_y: read_u32(abi::RENDER_STATE_IMAGE_DATA_SOURCE_Y)?,
+                source_width: read_u32(abi::RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH)?,
+                source_height: read_u32(abi::RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT)?,
+            });
+        }
+        placements.sort_by_key(|p| (p.layer, p.z));
+        Ok(placements)
+    }
+
+    /// Return the monotonic storage generation for Kitty graphics, or 0 if unsupported/empty.
+    pub fn kitty_graphics_generation(&self) -> Result<u64, Error> {
+        let mut graphics: Raw = ptr::null_mut();
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut graphics as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED {
+            return Ok(0);
+        }
+        check(res)?;
+        if graphics.is_null() {
+            return Ok(0);
+        }
+        let mut gen_val = 0u64;
+        let gen_res = unsafe {
+            ghostty_kitty_graphics_get(
+                graphics,
+                abi::KITTY_GRAPHICS_DATA_GENERATION,
+                (&mut gen_val as *mut u64).cast(),
+            )
+        };
+        if gen_res == abi::RESULT_UNSUPPORTED {
+            return Ok(0);
+        }
+        check(gen_res)?;
+        Ok(gen_val)
+    }
+
+    /// Advance playing Kitty graphics animations to `now_ms` (monotonic ms clock) and
+    /// return the next due timestamp in ms, or `None` if no animations are playing.
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
+        let mut graphics: Raw = ptr::null_mut();
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut graphics as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED || graphics.is_null() {
+            return Ok(None);
+        }
+        check(res)?;
+        let mut next_ms = 0u64;
+        let tick_res =
+            unsafe { ghostty_kitty_graphics_animation_tick(graphics, now_ms, &mut next_ms) };
+        if tick_res == abi::RESULT_NO_VALUE || tick_res == abi::RESULT_UNSUPPORTED {
+            return Ok(None);
+        }
+        check(tick_res)?;
+        Ok(Some(next_ms))
+    }
+
+    /// Read non-virtual Kitty placements currently outside the viewport (in scrollback).
+    /// `viewport_row` in returned entries is the absolute 0-indexed `screen_row`.
+    pub fn scrollback_image_placements(&self) -> Result<Vec<RenderImagePlacement>, Error> {
+        let mut graphics: Raw = ptr::null_mut();
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut graphics as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED {
+            return Ok(Vec::new());
+        }
+        check(res)?;
+        if graphics.is_null() {
+            return Ok(Vec::new());
+        }
+
+        let mut raw_iter = self.placement_iterator.raw();
+        let iter_res = unsafe {
+            ghostty_kitty_graphics_get(
+                graphics,
+                abi::KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+                (&mut raw_iter as *mut Raw).cast(),
+            )
+        };
+        if iter_res == abi::RESULT_UNSUPPORTED {
+            return Ok(Vec::new());
+        }
+        check(iter_res)?;
+
+        let mut out = Vec::new();
+        while unsafe { ghostty_kitty_graphics_placement_next(self.placement_iterator.raw()) } {
+            let iter = self.placement_iterator.raw();
+            let mut is_virtual = false;
+            check(unsafe {
+                ghostty_kitty_graphics_placement_get(
+                    iter,
+                    abi::KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
+                    (&mut is_virtual as *mut bool).cast(),
+                )
+            })?;
+            if is_virtual {
+                continue;
+            }
+            let mut image_id = 0u32;
+            check(unsafe {
+                ghostty_kitty_graphics_placement_get(
+                    iter,
+                    abi::KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
+                    (&mut image_id as *mut u32).cast(),
+                )
+            })?;
+            let mut placement_id = 0u32;
+            check(unsafe {
+                ghostty_kitty_graphics_placement_get(
+                    iter,
+                    abi::KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
+                    (&mut placement_id as *mut u32).cast(),
+                )
+            })?;
+            let mut z = 0i32;
+            check(unsafe {
+                ghostty_kitty_graphics_placement_get(
+                    iter,
+                    abi::KITTY_GRAPHICS_PLACEMENT_DATA_Z,
+                    (&mut z as *mut i32).cast(),
+                )
+            })?;
+
+            let image = unsafe { ghostty_kitty_graphics_image(graphics, image_id) };
+            if image.is_null() {
+                continue;
+            }
+            let mut image_generation = 0u64;
+            check(unsafe {
+                ghostty_kitty_graphics_image_get(
+                    image,
+                    abi::KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+                    (&mut image_generation as *mut u64).cast(),
+                )
+            })?;
+
+            let mut info = RawKittyPlacementRenderInfo::default();
+            let info_res = unsafe {
+                ghostty_kitty_graphics_placement_render_info(
+                    iter,
+                    image,
+                    self.terminal.raw(),
+                    &mut info,
+                )
+            };
+            if info_res == abi::RESULT_UNSUPPORTED || info_res == abi::RESULT_NO_VALUE {
+                continue;
+            }
+            check(info_res)?;
+            if info.viewport_visible || info.grid_cols == 0 || info.grid_rows == 0 {
+                continue;
+            }
+
+            let mut selection = RawSelection::default();
+            let rect_res = unsafe {
+                ghostty_kitty_graphics_placement_rect(
+                    iter,
+                    image,
+                    self.terminal.raw(),
+                    &mut selection,
+                )
+            };
+            if rect_res == abi::RESULT_NO_VALUE || rect_res == abi::RESULT_UNSUPPORTED {
+                continue;
+            }
+            check(rect_res)?;
+
+            let mut top_left = PointCoordinate::default();
+            let pt_res = unsafe {
+                ghostty_terminal_point_from_grid_ref(
+                    self.terminal.raw(),
+                    &selection.start,
+                    abi::POINT_TAG_SCREEN,
+                    &mut top_left,
+                )
+            };
+            if pt_res == abi::RESULT_NO_VALUE || pt_res == abi::RESULT_UNSUPPORTED {
+                continue;
+            }
+            check(pt_res)?;
+
+            let layer = if z < i32::MIN / 2 {
+                0
+            } else if z < 0 {
+                1
+            } else {
+                2
+            };
+            out.push(RenderImagePlacement {
+                image_id,
+                image_generation,
+                placement_id,
+                kind: 2,
+                layer,
+                z,
+                viewport_col: i32::from(top_left.x),
+                viewport_row: top_left.y as i32,
+                grid_cols: info.grid_cols,
+                grid_rows: info.grid_rows,
+                source_x: info.source_x,
+                source_y: info.source_y,
+                source_width: info.source_width,
+                source_height: info.source_height,
+            });
+        }
+        out.sort_by_key(|p| (p.layer, p.z));
+        Ok(out)
+    }
+
+    pub fn cell_pixel_size(&self) -> (u32, u32) {
+        (
+            self.events.cell_width_px.get(),
+            self.events.cell_height_px.get(),
+        )
+    }
+
+    /// Enumerate all virtual (`U=1`) Kitty placement definitions in storage.
+    pub fn virtual_placement_targets(&self) -> Result<Vec<VirtualPlacementTarget>, Error> {
+        let mut graphics: Raw = ptr::null_mut();
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut graphics as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED || graphics.is_null() {
+            return Ok(Vec::new());
+        }
+        check(res)?;
+
+        let mut raw_iter = self.placement_iterator.raw();
+        let iter_res = unsafe {
+            ghostty_kitty_graphics_get(
+                graphics,
+                abi::KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+                (&mut raw_iter as *mut Raw).cast(),
+            )
+        };
+        if iter_res == abi::RESULT_UNSUPPORTED {
+            return Ok(Vec::new());
+        }
+        check(iter_res)?;
+
+        let mut out = Vec::new();
+        while unsafe { ghostty_kitty_graphics_placement_next(self.placement_iterator.raw()) } {
+            let iter = self.placement_iterator.raw();
+            let mut is_virtual = false;
+            check(unsafe {
+                ghostty_kitty_graphics_placement_get(
+                    iter,
+                    abi::KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
+                    (&mut is_virtual as *mut bool).cast(),
+                )
+            })?;
+            if !is_virtual {
+                continue;
+            }
+            let read_u32 = |key: u32| -> Result<u32, Error> {
+                let mut v = 0u32;
+                check(unsafe {
+                    ghostty_kitty_graphics_placement_get(iter, key, (&mut v as *mut u32).cast())
+                })?;
+                Ok(v)
+            };
+            out.push(VirtualPlacementTarget {
+                image_id: read_u32(abi::KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID)?,
+                placement_id: read_u32(abi::KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID)?,
+                columns: read_u32(abi::KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS)?,
+                rows: read_u32(abi::KITTY_GRAPHICS_PLACEMENT_DATA_ROWS)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return `(width, height)` in pixels for a stored Kitty image without copying pixels.
+    pub fn kitty_image_dimensions(&self, image_id: u32) -> Result<Option<(u32, u32)>, Error> {
+        let mut graphics: Raw = ptr::null_mut();
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut graphics as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED || graphics.is_null() {
+            return Ok(None);
+        }
+        check(res)?;
+        let image = unsafe { ghostty_kitty_graphics_image(graphics, image_id) };
+        if image.is_null() {
+            return Ok(None);
+        }
+        let read_u32 = |key: u32| -> Result<u32, Error> {
+            let mut v = 0u32;
+            check(unsafe {
+                ghostty_kitty_graphics_image_get(image, key, (&mut v as *mut u32).cast())
+            })?;
+            Ok(v)
+        };
+        let width = read_u32(abi::KITTY_GRAPHICS_IMAGE_DATA_WIDTH)?;
+        let height = read_u32(abi::KITTY_GRAPHICS_IMAGE_DATA_HEIGHT)?;
+        Ok(Some((width, height)))
+    }
+
+    /// Copy UTF-8 graphemes of a single cell in the current render state into `dst`.
+    pub fn render_cell_grapheme_utf8(
+        &self,
+        viewport_row: u16,
+        viewport_col: u16,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        let res = self.with_render_row_cells(viewport_row, |cells| {
+            if cells.select(viewport_col).is_err() {
+                return None;
+            }
+            match cells.graphemes_utf8(dst) {
+                Ok(Ok(len)) => Some(len),
+                _ => None,
+            }
+        })?;
+        Ok(res.flatten())
+    }
+
+    /// Copy the decoded pixel data and metadata for a stored Kitty image.
+    pub fn kitty_image_data(&self, image_id: u32) -> Result<Option<KittyImageData>, Error> {
+        let mut graphics: Raw = ptr::null_mut();
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.raw(),
+                abi::TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut graphics as *mut Raw).cast(),
+            )
+        };
+        if res == abi::RESULT_UNSUPPORTED {
+            return Ok(None);
+        }
+        check(res)?;
+        if graphics.is_null() {
+            return Ok(None);
+        }
+        let image = unsafe { ghostty_kitty_graphics_image(graphics, image_id) };
+        if image.is_null() {
+            return Ok(None);
+        }
+        let read_u32 = |key: u32| -> Result<u32, Error> {
+            let mut v = 0u32;
+            check(unsafe {
+                ghostty_kitty_graphics_image_get(image, key, (&mut v as *mut u32).cast())
+            })?;
+            Ok(v)
+        };
+        let width = read_u32(abi::KITTY_GRAPHICS_IMAGE_DATA_WIDTH)?;
+        let height = read_u32(abi::KITTY_GRAPHICS_IMAGE_DATA_HEIGHT)?;
+        let format_raw = read_u32(abi::KITTY_GRAPHICS_IMAGE_DATA_FORMAT)?;
+        let format = match format_raw {
+            abi::KITTY_IMAGE_FORMAT_RGB => KittyImageFormat::Rgb,
+            abi::KITTY_IMAGE_FORMAT_RGBA => KittyImageFormat::Rgba,
+            abi::KITTY_IMAGE_FORMAT_GRAY_ALPHA => KittyImageFormat::GrayAlpha,
+            abi::KITTY_IMAGE_FORMAT_GRAY => KittyImageFormat::Gray,
+            _ => return Ok(None),
+        };
+        let mut generation = 0u64;
+        check(unsafe {
+            ghostty_kitty_graphics_image_get(
+                image,
+                abi::KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+                (&mut generation as *mut u64).cast(),
+            )
+        })?;
+        let mut pixels = NativeString::default();
+        let px_res = unsafe {
+            ghostty_kitty_graphics_image_get(
+                image,
+                abi::KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                (&mut pixels as *mut NativeString).cast(),
+            )
+        };
+        if px_res == abi::RESULT_NO_VALUE {
+            return Ok(None);
+        }
+        check(px_res)?;
+        let pixels = unsafe { pixels.copy() };
+        Ok(Some(KittyImageData {
+            width,
+            height,
+            format,
+            generation,
+            pixels,
+        }))
     }
 
     /// Refresh the render state without collecting damage (used during viewport scrolling).
@@ -1855,6 +2779,24 @@ unsafe fn push(user: Raw, event: Event) {
         .push(event);
 }
 
+unsafe extern "C" fn size_callback(_: Raw, user: Raw, out: *mut SizeReportSize) -> bool {
+    callback_ret(|| unsafe {
+        let state = &*user.cast::<CallbackState>();
+        let cell_width = state.cell_width_px.get();
+        let cell_height = state.cell_height_px.get();
+        if cell_width == 0 || cell_height == 0 {
+            return false;
+        }
+        *out = SizeReportSize {
+            rows: state.rows.get(),
+            columns: state.cols.get(),
+            cell_width,
+            cell_height,
+        };
+        true
+    })
+}
+
 unsafe extern "C" fn color_scheme_callback(_: Raw, user: Raw, out: *mut u32) -> bool {
     callback_ret(|| unsafe {
         let state = &*user.cast::<CallbackState>();
@@ -1981,6 +2923,8 @@ mod tests {
         let expected_colors =
             (size_of::<usize>() + 3 + 3 + 3 + 1 + 256 * 3).next_multiple_of(align_of::<usize>());
         assert_eq!(size_of::<RenderStateColors>(), expected_colors);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<RawSelection>(), 40);
         assert_eq!(Rgb::from_rgb_i32(0x123456).to_rgb_i32(), 0x123456);
     }
 
@@ -2205,5 +3149,166 @@ mod tests {
         drop(terminal);
         assert!(!anchor.has_value());
         assert_eq!(anchor.point(abi::POINT_TAG_SCREEN).unwrap(), None);
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if i + 1 < input.len() {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if i + 2 < input.len() {
+                TABLE[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            i += 3;
+        }
+        out
+    }
+
+    fn encode_test_png(
+        color_type: png::ColorType,
+        palette: Option<&[u8]>,
+        trns: Option<&[u8]>,
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut buf, 2, 2);
+            enc.set_color(color_type);
+            enc.set_depth(png::BitDepth::Eight);
+            if let Some(p) = palette {
+                enc.set_palette(p);
+            }
+            if let Some(t) = trns {
+                enc.set_trns(t);
+            }
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn kitty_png_decode_supports_all_color_types_and_rejects_corrupt_data() {
+        let mut terminal = GhosttyTerminal::new(20, 4).unwrap();
+        if kitty_graphics_available() != Some(true) {
+            return;
+        }
+        assert!(
+            terminal
+                .set_kitty_image_storage_limit(64 * 1024 * 1024)
+                .unwrap()
+        );
+        assert_eq!(
+            terminal.kitty_image_storage_limit().unwrap(),
+            Some(64 * 1024 * 1024)
+        );
+
+        let cases: &[(u32, Vec<u8>)] = &[
+            (
+                1,
+                encode_test_png(
+                    png::ColorType::Rgba,
+                    None,
+                    None,
+                    &[
+                        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 255, 255, 0, 0,
+                    ],
+                ),
+            ),
+            (
+                2,
+                encode_test_png(
+                    png::ColorType::Rgb,
+                    None,
+                    None,
+                    &[255, 0, 0, 0, 255, 0, 0, 0, 255, 12, 34, 56],
+                ),
+            ),
+            (
+                3,
+                encode_test_png(png::ColorType::Grayscale, None, None, &[0, 85, 170, 255]),
+            ),
+            (
+                4,
+                encode_test_png(
+                    png::ColorType::GrayscaleAlpha,
+                    None,
+                    None,
+                    &[0, 255, 85, 128, 170, 64, 255, 0],
+                ),
+            ),
+            (
+                5,
+                encode_test_png(
+                    png::ColorType::Indexed,
+                    Some(&[255, 0, 0, 0, 255, 0]),
+                    Some(&[255, 128]),
+                    &[0, 1, 1, 0],
+                ),
+            ),
+        ];
+
+        for (id, png_bytes) in cases {
+            let b64 = base64_encode(png_bytes);
+            let seq = format!("\x1b_Gf=100,a=t,t=d,i={id};{b64}\x1b\\");
+            terminal.write(seq.as_bytes());
+            let expected = format!("\x1b_Gi={id};OK\x1b\\");
+            assert_eq!(
+                terminal.take_events(),
+                vec![Event::Output(expected.into_bytes())],
+                "failed for PNG test image id={id}"
+            );
+        }
+        assert!(terminal.memory_usage().unwrap().primary_image_bytes >= 5 * 2 * 2 * 4);
+
+        let bad_b64 = base64_encode(b"not a valid png payload");
+        let bad_seq = format!("\x1b_Gf=100,a=t,t=d,i=99;{bad_b64}\x1b\\");
+        terminal.write(bad_seq.as_bytes());
+        let events = terminal.take_events();
+        assert_eq!(events.len(), 1);
+        let Event::Output(reply) = &events[0] else {
+            panic!("expected Kitty error output");
+        };
+        assert!(reply.starts_with(b"\x1b_Gi=99;"));
+        assert!(!reply.ends_with(b";OK\x1b\\"));
+
+        assert!(terminal.set_kitty_image_storage_limit(0).unwrap());
+        assert_eq!(terminal.memory_usage().unwrap().primary_image_bytes, 0);
+        terminal.write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        assert!(terminal.take_events().is_empty());
+    }
+
+    #[test]
+    fn size_callback_reports_csi_14t_and_16t_only_when_cell_px_known() {
+        let mut terminal = GhosttyTerminal::new(20, 10).unwrap();
+        terminal.write(b"\x1b[16t\x1b[14t");
+        assert!(terminal.take_events().is_empty());
+
+        terminal.resize(20, 10, 9, 18).unwrap();
+        terminal.write(b"\x1b[16t\x1b[14t");
+        assert_eq!(
+            terminal.take_events(),
+            vec![
+                Event::Output(b"\x1b[6;18;9t".to_vec()),
+                Event::Output(b"\x1b[4;180;180t".to_vec()),
+            ]
+        );
+
+        terminal.resize(20, 10, 0, 0).unwrap();
+        terminal.write(b"\x1b[16t");
+        assert!(terminal.take_events().is_empty());
     }
 }

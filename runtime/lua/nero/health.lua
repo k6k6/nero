@@ -52,7 +52,11 @@ function M.check()
         .. (g.kitty_graphics == nil and 'unknown' or tostring(g.kitty_graphics))
     )
   end
-  health.info('Image rendering in Nero: unavailable')
+  if info.image_rendering then
+    health.ok('Image rendering in Nero: available (Kitty Unicode placeholders)')
+  else
+    health.info('Image rendering in Nero: unavailable')
+  end
 end
 
 return M

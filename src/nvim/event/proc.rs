@@ -58,6 +58,8 @@ pub struct ProcState {
     pub events: Cell<MultiQueue>,
     pub width: Cell<u16>,
     pub height: Cell<u16>,
+    pub cell_width_px: Cell<u32>,
+    pub cell_height_px: Cell<u32>,
     pub(super) uv: CallbackHandle<ProcState, 40>,
     pub(super) spawned: Cell<bool>,
     #[cfg(unix)]
@@ -109,6 +111,8 @@ impl Proc {
             events: Cell::new(MultiQueue::NULL),
             width: Cell::new(0),
             height: Cell::new(0),
+            cell_width_px: Cell::new(0),
+            cell_height_px: Cell::new(0),
             uv: CallbackHandle::new(),
             spawned: Cell::new(false),
             #[cfg(unix)]

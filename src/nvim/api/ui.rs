@@ -257,6 +257,10 @@ pub fn nvim_ui_attach(
         term_colors: 0,
         stdin_tty: false,
         stdout_tty: false,
+        cell_width_px: 0,
+        cell_height_px: 0,
+        kitty_graphics: false,
+        kitty_unicode_placeholders: false,
         channel_id,
         packer: crate::msgpack_rpc::packer::PackerBuffer::new(),
         hl_id: 0,
@@ -436,6 +440,8 @@ fn ui_set_option_rc(
 ) -> Result<(), Error> {
     let mut need_refresh = false;
     let mut need_ext: Option<(UIExtension, bool)> = None;
+    let mut rgb_changed = false;
+    let mut became_rgb = false;
     let mut res = Ok(());
     {
         let mut ui = ui_rc.borrow_mut();
@@ -448,6 +454,10 @@ fn ui_set_option_rc(
                     Some(api_typename(value.obj_type())),
                 ));
             };
+            if ui.rgb != *enabled {
+                rgb_changed = true;
+                became_rgb = !ui.rgb && *enabled;
+            }
             ui.rgb = *enabled;
             if !ui.ui_ext[K_UILINEGRID] {
                 need_refresh = true;
@@ -484,6 +494,9 @@ fn ui_set_option_rc(
                 ui_set_option(&mut ui, false, name, value)?;
             }
         }
+    }
+    if rgb_changed {
+        crate::terminal::terminal_on_ui_graphics_change(became_rgb);
     }
     if need_refresh {
         ui_refresh();
@@ -1372,7 +1385,12 @@ pub fn remote_ui_event(ui: &mut RemoteUI, mut name: &'static CStr, args: Array) 
 /// @param[out] err Error details, if any
 // DLLEXPORT void nvim_ui_send(uint64_t channel_id, String content, Error *err) FUNC_API_SINCE(14);
 pub fn nvim_ui_send(_channel_id: u64, content: NvimString) -> Result<(), Error> {
+    let restore_term_images = crate::ui::ui_kitty_graphics_capable()
+        && crate::terminal::kitty_contains_delete_all_apc(content.as_bytes());
     ui_call_ui_send(content);
+    if restore_term_images {
+        crate::terminal::terminal_reupload_all_kitty_images();
+    }
     Ok(())
 }
 

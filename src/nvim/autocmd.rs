@@ -4136,6 +4136,10 @@ pub fn vimresume_event() {
     AU_STATE.with(|s| s.pending_vimresume.set(K_FALSE));
 }
 
+pub fn is_vim_suspended() -> bool {
+    AU_STATE.with(|s| s.pending_vimresume.get() == K_TRUE)
+}
+
 pub fn may_trigger_vim_suspend_resume(suspend: bool) {
     if suspend && AU_STATE.with(|s| s.pending_vimresume.get()) == K_FALSE {
         AU_STATE.with(|s| s.pending_vimresume.set(K_NONE));

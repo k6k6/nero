@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 use super::converter::{
-    lua_State, lua_createtable_safe, lua_push_bytes, lua_pushboolean_safe, lua_setfield,
+    lua_Integer, lua_State, lua_createtable_safe, lua_push_bytes, lua_pushboolean_safe,
+    lua_pushinteger_safe, lua_setfield,
 };
 use std::ffi::CStr;
 
@@ -25,12 +26,12 @@ pub extern "C-unwind" fn info(lstate: *mut lua_State) -> i32 {
     ] {
         string(lstate, key, value);
     }
-    lua_pushboolean_safe(lstate, false);
+    lua_pushboolean_safe(lstate, crate::ui::ui_kitty_graphics_capable());
     lua_setfield(lstate, -2, c"image_rendering");
     {
         use crate::os::ghostty_vt::{self, GhosttyTerminal};
         string(lstate, c"terminal_backend", "ghostty-vt");
-        lua_createtable_safe(lstate, 0, 5);
+        lua_createtable_safe(lstate, 0, 9);
         string(lstate, c"version", &GhosttyTerminal::version());
         string(lstate, c"link_kind", env!("NERO_GHOSTTY_LINK_KIND"));
         string(lstate, c"link_directory", env!("NERO_GHOSTTY_LINK_DIR"));
@@ -41,6 +42,16 @@ pub extern "C-unwind" fn info(lstate: *mut lua_State) -> i32 {
             lua_pushboolean_safe(lstate, value);
             lua_setfield(lstate, -2, c"kitty_graphics");
         }
+        let (host_kitty, host_kitty_u) = crate::ui::ui_host_kitty_graphics();
+        lua_pushboolean_safe(lstate, host_kitty);
+        lua_setfield(lstate, -2, c"host_kitty_graphics");
+        lua_pushboolean_safe(lstate, host_kitty_u);
+        lua_setfield(lstate, -2, c"host_kitty_unicode_placeholders");
+        let (cell_w, cell_h) = crate::ui::ui_cell_pixel_size();
+        lua_pushinteger_safe(lstate, cell_w as lua_Integer);
+        lua_setfield(lstate, -2, c"cell_width_px");
+        lua_pushinteger_safe(lstate, cell_h as lua_Integer);
+        lua_setfield(lstate, -2, c"cell_height_px");
         lua_setfield(lstate, -2, c"ghostty");
     }
     1

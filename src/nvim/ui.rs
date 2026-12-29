@@ -482,6 +482,7 @@ pub fn ui_attach_impl(ui_rc: &std::rc::Rc<std::cell::RefCell<RemoteUI>>, chanid:
     ui_refresh();
 
     do_autocmd_uienter(chanid, true);
+    crate::terminal::terminal_on_ui_graphics_change(false);
 }
 
 pub fn ui_detach_impl(ui_rc: &std::rc::Rc<std::cell::RefCell<RemoteUI>>, chanid: u64) {
@@ -509,6 +510,114 @@ pub fn ui_detach_impl(ui_rc: &std::rc::Rc<std::cell::RefCell<RemoteUI>>, chanid:
     }
 
     do_autocmd_uienter(chanid, false);
+    crate::terminal::terminal_on_ui_graphics_change(false);
+}
+
+pub fn ui_set_cell_size(channel_id: u64, cell_width_px: u32, cell_height_px: u32) {
+    let changed = ui_state(|st| {
+        let uis = st.uis.borrow();
+        let Some(ui_rc) = uis.iter().find(|u| u.borrow().channel_id == channel_id) else {
+            return false;
+        };
+        let mut ui = ui_rc.borrow_mut();
+        if ui.cell_width_px == cell_width_px && ui.cell_height_px == cell_height_px {
+            return false;
+        }
+        ui.cell_width_px = cell_width_px;
+        ui.cell_height_px = cell_height_px;
+        true
+    });
+    if changed {
+        crate::terminal::terminal_on_ui_graphics_change(false);
+    }
+}
+
+pub fn ui_set_kitty_graphics(channel_id: u64, supported: bool, unicode_placeholders: bool) {
+    let (changed, became_capable) = ui_state(|st| {
+        let uis = st.uis.borrow();
+        let Some(ui_rc) = uis.iter().find(|u| u.borrow().channel_id == channel_id) else {
+            return (false, false);
+        };
+        let mut ui = ui_rc.borrow_mut();
+        if ui.kitty_graphics == supported && ui.kitty_unicode_placeholders == unicode_placeholders {
+            return (false, false);
+        }
+        let was_capable = ui.kitty_graphics && ui.kitty_unicode_placeholders;
+        ui.kitty_graphics = supported;
+        ui.kitty_unicode_placeholders = unicode_placeholders;
+        let now_capable = supported && unicode_placeholders;
+        (true, !was_capable && now_capable)
+    });
+    if changed {
+        crate::terminal::terminal_on_ui_graphics_change(became_capable);
+    }
+}
+
+pub fn ui_cell_pixel_size() -> (u32, u32) {
+    ui_state(|st| {
+        for ui_rc in st.uis.borrow().iter() {
+            let ui = ui_rc.borrow();
+            if ui.cell_width_px > 0 && ui.cell_height_px > 0 {
+                return (ui.cell_width_px, ui.cell_height_px);
+            }
+        }
+        (0, 0)
+    })
+}
+
+pub fn ui_host_kitty_graphics() -> (bool, bool) {
+    ui_state(|st| {
+        let mut any_supported = false;
+        let mut any_unicode_placeholders = false;
+        for ui_rc in st.uis.borrow().iter() {
+            let ui = ui_rc.borrow();
+            if !ui.stdout_tty || !ui.rgb {
+                continue;
+            }
+            if ui.kitty_graphics {
+                any_supported = true;
+                if ui.kitty_unicode_placeholders {
+                    any_unicode_placeholders = true;
+                }
+            }
+        }
+        (any_supported, any_unicode_placeholders)
+    })
+}
+
+pub fn ui_kitty_graphics_capable() -> bool {
+    crate::os::ghostty_vt::kitty_graphics_available() == Some(true)
+        && ui_host_kitty_graphics() == (true, true)
+}
+
+/// Whether local temp-file (`t=t`) image transport to the host terminal is safe.
+pub fn ui_kitty_temp_file_allowed() -> bool {
+    #[cfg(unix)]
+    {
+        if crate::os::env::os_env_exists(c"SSH_CONNECTION", true)
+            || crate::os::env::os_env_exists(c"SSH_TTY", true)
+            || crate::os::env::os_env_exists(c"SSH_CLIENT", true)
+        {
+            return false;
+        }
+        ui_state(|st| {
+            let uis = st.uis.borrow();
+            let mut count = 0usize;
+            let mut is_stdio = false;
+            for ui_rc in uis.iter() {
+                let ui = ui_rc.borrow();
+                if ui.stdout_tty && ui.rgb && ui.kitty_graphics && ui.kitty_unicode_placeholders {
+                    count += 1;
+                    is_stdio = ui.channel_id == crate::api::ui::CHAN_STDIO;
+                }
+            }
+            count == 1 && is_stdio
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 pub fn ui_set_ext_option(
@@ -1215,6 +1324,16 @@ pub fn ui_call_ui_send(content: NvimString) {
     ui_call_loop!(true, c"ui_send", |ui| {
         remote_ui_ui_send(ui, content.clone())
     });
+}
+
+/// Emits a `ui_send` event only to attached UIs capable of Kitty Unicode placeholders.
+pub fn ui_call_kitty_send(content: NvimString) {
+    for ui_rc in ui_rcs() {
+        let mut ui = ui_rc.borrow_mut();
+        if ui.stdout_tty && ui.kitty_graphics && ui.kitty_unicode_placeholders {
+            remote_ui_ui_send(&mut ui, content.clone());
+        }
+    }
 }
 
 pub fn ui_call_default_colors_set(
