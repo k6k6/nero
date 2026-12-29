@@ -3236,8 +3236,6 @@ fn refresh_size(term_id: TermId, buf: &FileBuf, anchors: &mut Vec<TerminalViewAn
             .expect("set_scrollback_max_bytes");
         gt.resize(width, height, cell_w, cell_h)
             .expect("ghostty resize");
-        gt.set_mouse_encoder_size(width, height)
-            .expect("set_mouse_encoder_size");
     });
     // Flush any DEC 2048 in-band resize report generated synchronously by `gt.resize()`.
     drain_ghostty_events(term_id);

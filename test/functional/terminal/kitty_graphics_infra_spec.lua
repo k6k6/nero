@@ -127,4 +127,63 @@ describe('kitty graphics infrastructure', function()
       eq(0, detached.ghostty.cell_height_px)
     end
   )
+
+  it('encodes SGR-Pixels (1016) mouse events using host cell pixel size', function()
+    local pipe = n.new_pipename()
+    fn.serverstart(pipe)
+    local ui_sess = n.connect(pipe)
+    finally(function()
+      pcall(function()
+        ui_sess:close()
+      end)
+    end)
+
+    ui_sess:request('nvim_ui_attach', 40, 12, { ext_linegrid = true, stdout_tty = true })
+    ui_sess:request('nvim_ui_term_event', '_nero_cell_size', { 9, 18 })
+
+    local term = exec_lua(function()
+      _G.input_data = ''
+      local id = vim.api.nvim_open_term(0, {
+        on_input = function(_, _, _, data)
+          _G.input_data = _G.input_data .. data
+        end,
+      })
+      vim.cmd('startinsert')
+      return id
+    end)
+    eq('t', exec_lua('return vim.fn.mode(1)'))
+
+    api.nvim_chan_send(term, '\027[?1003h\027[?1006h\027[?1016h')
+
+    exec_lua('_G.input_data = ""')
+    api.nvim_input_mouse('left', 'press', '', 0, 3, 5)
+    api.nvim_input_mouse('left', 'release', '', 0, 3, 5)
+    retry(nil, 1000, function()
+      local data = exec_lua('return _G.input_data')
+      t.ok(data:find('\027[<0;49;63M', 1, true) ~= nil, 'expected 1016 press', data)
+      t.ok(data:find('\027[<0;49;63m', 1, true) ~= nil, 'expected 1016 release', data)
+    end)
+
+    -- Update cell pixel size on the live terminal.
+    ui_sess:request('nvim_ui_term_event', '_nero_cell_size', { 10, 20 })
+    exec_lua('_G.input_data = ""')
+    api.nvim_input_mouse('left', 'press', '', 0, 3, 5)
+    api.nvim_input_mouse('left', 'release', '', 0, 3, 5)
+    retry(nil, 1000, function()
+      local data = exec_lua('return _G.input_data')
+      t.ok(data:find('\027[<0;55;70M', 1, true) ~= nil, 'expected updated 1016 press', data)
+      t.ok(data:find('\027[<0;55;70m', 1, true) ~= nil, 'expected updated 1016 release', data)
+    end)
+
+    -- Switch back to SGR cell mode (1006) while cell pixel size is still 10x20.
+    api.nvim_chan_send(term, '\027[?1016l\027[?1006h')
+    exec_lua('_G.input_data = ""')
+    api.nvim_input_mouse('left', 'press', '', 0, 3, 5)
+    api.nvim_input_mouse('left', 'release', '', 0, 3, 5)
+    retry(nil, 1000, function()
+      local data = exec_lua('return _G.input_data')
+      t.ok(data:find('\027[<0;6;4M', 1, true) ~= nil, 'expected 1006 press', data)
+      t.ok(data:find('\027[<0;6;4m', 1, true) ~= nil, 'expected 1006 release', data)
+    end)
+  end)
 end)

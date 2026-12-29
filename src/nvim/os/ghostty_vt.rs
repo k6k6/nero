@@ -1369,7 +1369,7 @@ pub struct GhosttyTerminal {
     mouse_encoder: Handle,
     mouse_event: Handle,
     mouse_modes: Option<u32>,
-    mouse_size: Option<(u16, u16)>,
+    mouse_size: Option<(u16, u16, u32, u32)>,
     // The key event borrows UTF-8. This owned buffer keeps that borrow valid
     // across encoding and clears the pointer afterwards.
     key_text: String,
@@ -1717,7 +1717,8 @@ impl GhosttyTerminal {
                 cell_width_px,
                 cell_height_px,
             )
-        })
+        })?;
+        self.set_mouse_encoder_size(cols, rows)
     }
 
     pub fn set_kitty_image_storage_limit(&mut self, limit_bytes: u64) -> Result<bool, Error> {
@@ -2588,18 +2589,24 @@ impl GhosttyTerminal {
         std::mem::take(&mut *self.events.events.borrow_mut())
     }
 
-    pub fn set_mouse_encoder_size(&mut self, width: u16, height: u16) -> Result<(), Error> {
+    fn effective_mouse_cell_size(&self) -> (u32, u32) {
+        let (cw, ch) = self.cell_pixel_size();
+        if cw > 0 && ch > 0 { (cw, ch) } else { (1, 1) }
+    }
+
+    fn set_mouse_encoder_size(&mut self, width: u16, height: u16) -> Result<(), Error> {
         let w = width.max(1);
         let h = height.max(1);
-        if self.mouse_size == Some((w, h)) {
+        let (cw, ch) = self.effective_mouse_cell_size();
+        if self.mouse_size == Some((w, h, cw, ch)) {
             return Ok(());
         }
         let size = MouseSize {
             size: size_of::<MouseSize>(),
-            screen_width: u32::from(w),
-            screen_height: u32::from(h),
-            cell_width: 1,
-            cell_height: 1,
+            screen_width: u32::from(w).saturating_mul(cw),
+            screen_height: u32::from(h).saturating_mul(ch),
+            cell_width: cw,
+            cell_height: ch,
             padding_top: 0,
             padding_bottom: 0,
             padding_right: 0,
@@ -2612,7 +2619,7 @@ impl GhosttyTerminal {
                 (&size as *const MouseSize).cast(),
             )
         })?;
-        self.mouse_size = Some((w, h));
+        self.mouse_size = Some((w, h, cw, ch));
         Ok(())
     }
 
@@ -2725,12 +2732,12 @@ impl GhosttyTerminal {
                 check(ghostty_mouse_event_clear_button(self.mouse_event.raw()))?;
             }
             check(ghostty_mouse_event_set_mods(self.mouse_event.raw(), mods))?;
+            let (cw, ch) = self.effective_mouse_cell_size();
+            let x = u32::from(col).saturating_mul(cw).saturating_add(cw / 2) as f32;
+            let y = u32::from(row).saturating_mul(ch).saturating_add(ch / 2) as f32;
             check(ghostty_mouse_event_set_position(
                 self.mouse_event.raw(),
-                MousePosition {
-                    x: f32::from(col),
-                    y: f32::from(row),
-                },
+                MousePosition { x, y },
             ))?;
         }
         encode_buffer(|buf, len, count| unsafe {
@@ -3310,5 +3317,143 @@ mod tests {
         terminal.resize(20, 10, 0, 0).unwrap();
         terminal.write(b"\x1b[16t");
         assert!(terminal.take_events().is_empty());
+    }
+
+    #[test]
+    fn mouse_encoder_uses_cell_pixel_size_for_sgr_pixels_and_preserves_cell_modes() {
+        let mut terminal = GhosttyTerminal::new(100, 40).unwrap();
+        terminal.write(b"\x1b[?1003h\x1b[?1006h\x1b[?1016h\x1b[?1016$p");
+        assert!(
+            terminal
+                .take_events()
+                .contains(&Event::Output(b"\x1b[?1016;1$y".to_vec()))
+        );
+
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;50;20M"
+        );
+
+        terminal.resize(100, 40, 9, 18).unwrap();
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;454;369M"
+        );
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_RELEASE,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    false,
+                )
+                .unwrap(),
+            b"\x1b[<0;454;369m"
+        );
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    0,
+                    0,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;4;9M"
+        );
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    39,
+                    99,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;895;711M"
+        );
+
+        terminal.write(b"\x1b[?1016l\x1b[?1006h");
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;51;21M"
+        );
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_RELEASE,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    false,
+                )
+                .unwrap(),
+            b"\x1b[<0;51;21m"
+        );
+
+        terminal.write(b"\x1b[?1016h");
+        terminal.resize(100, 40, 10, 20).unwrap();
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;505;410M"
+        );
+
+        terminal.resize(100, 40, 0, 0).unwrap();
+        assert_eq!(
+            terminal
+                .encode_mouse(
+                    abi::MOUSE_ACTION_PRESS,
+                    Some(abi::MOUSE_BUTTON_LEFT),
+                    20,
+                    50,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            b"\x1b[<0;50;20M"
+        );
     }
 }
